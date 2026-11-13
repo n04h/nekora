@@ -1,8 +1,90 @@
+mod branch_tree;
+mod diff;
 mod git;
 mod graph;
-mod diff;
-mod branch_tree;
-mod state;
 mod input;
+mod state;
+mod ui;
+use gpui::*;
+use rust_embed::RustEmbed;
+use std::{borrow::Cow, path::PathBuf};
 
-fn main() {}
+#[derive(RustEmbed)]
+#[folder = "assets/"]
+struct Assets;
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        Ok(Self::get(path).map(|f| f.data))
+    }
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        Ok(Self::iter()
+            .filter(|p| p.starts_with(path))
+            .map(|p| p.to_string().into())
+            .collect())
+    }
+}
+fn main() {
+    let mut session = true;
+    let paths: Vec<PathBuf> = std::env::args()
+        .skip(1)
+        .filter(|arg| {
+            if arg == "--no-session" {
+                session = false;
+                false
+            } else {
+                true
+            }
+        })
+        .map(PathBuf::from)
+        .collect();
+    Application::new()
+        .with_assets(Assets)
+        .run(move |cx: &mut App| {
+            input::bind_keys(cx);
+            cx.bind_keys([
+                KeyBinding::new("tab", ui::FocusNext, None),
+                KeyBinding::new("shift-tab", ui::FocusPrevious, None),
+                KeyBinding::new("escape", ui::Escape, None),
+                KeyBinding::new("cmd-,", ui::OpenSettings, None),
+                KeyBinding::new("cmd-o", ui::OpenRepository, None),
+                KeyBinding::new("cmd-r", ui::Refresh, None),
+                KeyBinding::new("cmd-b", ui::ToggleSidebar, None),
+                KeyBinding::new("cmd-f", ui::Search, None),
+                KeyBinding::new("cmd-1", ui::GoHome, None),
+                KeyBinding::new("cmd-w", ui::CloseTab, None),
+                KeyBinding::new("cmd-q", ui::Quit, None),
+            ]);
+            cx.on_action(|_: &ui::Quit, cx| cx.quit());
+            cx.set_menus(vec![Menu {
+                name: "Nekora".into(),
+                items: vec![
+                    MenuItem::action("リポジトリを開く", ui::OpenRepository),
+                    MenuItem::action("設定…", ui::OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("Nekoraを終了", ui::Quit),
+                ],
+            }]);
+            let bounds = Bounds::centered(None, size(px(1440.), px(960.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(1100.), px(700.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Nekora".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(16.), px(16.))),
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| ui::Nekora::new(paths, session, window, cx)),
+            )
+            .expect("ウィンドウを開けませんでした");
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+}
