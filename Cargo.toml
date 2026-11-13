@@ -1,0 +1,27 @@
+[package]
+name = "nekora"
+version = "0.1.0"
+edition = "2024"
+description = "A native macOS Git workspace built with Rust and GPUI"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+dirs = "6"
+gpui = "=0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rust-embed = { version = "8", features = ["debug-embed"] }
+unicode-segmentation = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+lto = "thin"
+strip = true
+
