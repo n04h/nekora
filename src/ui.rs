@@ -297,7 +297,7 @@ fn diff_meta(line: &DiffLine) -> Div {
     let (bg, fg) = diff_colors(line.kind);
     div()
         .w_full()
-        .min_h(px(22.))
+        .min_h(rems(22. / 16.))
         .px(px(16.))
         .font_family("Menlo")
         .text_size(rems(12. / 16.))
@@ -312,7 +312,7 @@ fn split_cell(line: Option<&DiffLine>, old: bool) -> Div {
         .items_start()
         .w(relative(0.5))
         .min_w_0()
-        .min_h(px(22.))
+        .min_h(rems(22. / 16.))
         .border_r_1()
         .border_color(rgb(LINE))
         .bg(rgb(bg))
@@ -348,9 +348,9 @@ fn button(id: impl Into<ElementId>, label: &str, name: &str) -> Stateful<Div> {
         .border_1()
         .border_color(gpui::transparent_black())
         .focus(|s| s.border_color(rgb(MINT)))
-        .h(px(28.))
+        .h(rems(28. / 16.))
         .px(px(10.))
-        .gap(px(7.))
+        .gap(rems(7. / 16.))
         .rounded(px(5.))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x34383a)))
@@ -365,7 +365,7 @@ fn primary(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
         .border_1()
         .border_color(gpui::transparent_black())
         .focus(|s| s.border_color(rgb(TEXT)))
-        .h(px(32.))
+        .h(rems(32. / 16.))
         .px(px(16.))
         .justify_center()
         .rounded(px(6.))
@@ -381,7 +381,7 @@ impl Render for ToolbarHint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .px(px(10.))
-            .py(px(7.))
+            .py(rems(7. / 16.))
             .bg(rgb(CONTROL))
             .text_color(rgb(TEXT))
             .text_size(rems(12. / 16.))
@@ -983,7 +983,7 @@ impl Nekora {
                     .max_h(relative(0.85))
                     .overflow_y_scroll()
                     .p(px(28.))
-                    .gap(px(24.))
+                    .gap(rems(24. / 16.))
                     .bg(rgb(PANEL))
                     .border_1()
                     .border_color(rgb(LINE))
@@ -997,25 +997,25 @@ impl Nekora {
                                 window.focus(&this.focus);
                                 cx.notify();
                             }))))
-                    .child(column().gap(px(8.))
+                    .child(column().gap(rems(8. / 16.))
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MINT)).child("外観"))
                         .child(muted("文字サイズを変更すると、画面全体にすぐ反映されます。")))
                     .child(column().gap(px(14.))
                         .child(row().justify_between()
                             .child(div().font_weight(FontWeight::MEDIUM).child("文字サイズ"))
                             .child(muted(format!("{font_size} px"))))
-                        .child(row().gap(px(6.)).children((11u8..=18).map(|value| {
+                        .child(row().gap(rems(6. / 16.)).children((11u8..=18).map(|value| {
                             button(("font-size", usize::from(value)), &value.to_string(), "")
                                 .w(px(62.))
-                                .h(px(36.))
+                                .h(rems(36. / 16.))
                                 .justify_center()
                                 .when(value == font_size, |s| s.bg(rgb(SELECT)).text_color(rgb(MINT)).border_color(rgb(MINT)))
                                 .on_click(cx.listener(move |this, _, _, cx| this.set_font_size(value, cx)))
                         })))
                         .child(muted("標準は13 pxです。サイドバー・履歴・コミット詳細・差分に適用します。")))
-                    .child(column().gap(px(12.)).p(px(18.)).rounded(px(8.)).bg(rgb(BG)).border_1().border_color(rgb(LINE))
+                    .child(column().gap(rems(12. / 16.)).p(px(18.)).rounded(px(8.)).bg(rgb(BG)).border_1().border_color(rgb(LINE))
                         .child(muted("プレビュー"))
-                        .child(row().gap(px(10.)).child(icon("git-branch")).child("feature/新しい機能"))
+                        .child(row().gap(rems(10. / 16.)).child(icon("git-branch")).child("feature/新しい機能"))
                         .child(div().child("feat: コミット履歴を見やすくする"))
                         .child(div().font_family("Menlo").text_size(rems(12. / 16.)).text_color(rgb(0xa8dcb7)).child("+ let font_size = 13;")))
                     .child(row().justify_between()
@@ -1102,7 +1102,7 @@ impl Nekora {
                             .h_full()
                             .flex_none()
                             .px(px(14.))
-                            .gap(px(9.))
+                            .gap(rems(9. / 16.))
                             .border_t_2()
                             .border_color(rgb(if self.active == Some(id) { MINT } else { BG }))
                             .bg(rgb(if self.active == Some(id) { BAR } else { BG }))
@@ -1136,10 +1136,10 @@ impl Nekora {
     }
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         row()
-            .h(px(44.))
+            .h(rems(44. / 16.))
             .flex_none()
             .px(px(12.))
-            .gap(px(12.))
+            .gap(rems(12. / 16.))
             .bg(rgb(BAR))
             .border_b_1()
             .border_color(rgb(LINE))
@@ -1166,7 +1166,7 @@ impl Nekora {
                 )
             })
             .when(self.active.is_none(), |s| {
-                s.child(row().gap(px(8.)).child(icon("home")).child("ホーム"))
+                s.child(row().gap(rems(8. / 16.)).child(icon("home")).child("ホーム"))
             })
             .child(div().flex_1())
             .when_some(self.current(), |s, tab| {
@@ -1175,7 +1175,7 @@ impl Nekora {
                 let has_changes = tab.repo.as_ref().is_some_and(|r| !r.changes.is_empty());
                 let has_stash = tab.repo.as_ref().is_some_and(|r| !r.stashes.is_empty());
                 s.child(
-                    row().flex_none().gap(px(2.)).children(
+                    row().flex_none().gap(rems(2. / 16.)).children(
                         [
                             (
                                 "undo",
@@ -1236,9 +1236,9 @@ impl Nekora {
                     .w(px(250.))
                     .min_w(px(140.))
                     .flex_shrink()
-                    .h(px(32.))
+                    .h(rems(32. / 16.))
                     .px(px(9.))
-                    .gap(px(8.))
+                    .gap(rems(8. / 16.))
                     .bg(rgb(BG))
                     .border_1()
                     .border_color(rgb(LINE))
@@ -1257,8 +1257,8 @@ impl Nekora {
             .filter(|r| r.path.to_string_lossy().to_lowercase().contains(&query))
             .cloned()
             .collect();
-        column().id("home-scroll").flex_1().min_h_0().overflow_y_scroll().px(px(64.)).py(px(36.)).gap(px(32.))
-            .child(row().justify_between().child(column().gap(px(8.)).child(div().text_size(rems(30. / 16.)).font_weight(FontWeight::SEMIBOLD).child("ホーム"))
+        column().id("home-scroll").flex_1().min_h_0().overflow_y_scroll().px(px(64.)).py(rems(36. / 16.)).gap(rems(32. / 16.))
+            .child(row().justify_between().child(column().gap(rems(8. / 16.)).child(div().text_size(rems(30. / 16.)).font_weight(FontWeight::SEMIBOLD).child("ホーム"))
                 .child(div().text_color(rgb(SECOND)).child("いつものリポジトリから、続きを始めましょう。")))
                 .child(primary("open-repository","リポジトリを開く").on_click(cx.listener(|this,_,w,cx|this.pick(&OpenRepository,w,cx)))))
             .child(row().items_start().gap(px(48.)).child(column().flex_1().min_w_0().gap(px(16.))
@@ -1270,19 +1270,19 @@ impl Nekora {
                     let p=r.path.clone();let name=p.file_name().unwrap_or_default().to_string_lossy().to_string();
                     row().id(("recent",i)).h(px(84.)).border_b_1().border_color(rgb(LINE)).gap(px(16.)).px(px(12.)).rounded(px(6.))
                         .cursor_pointer().hover(|s|s.bg(rgb(BAR))).on_click(cx.listener(move|this,_,_,cx|this.open(p.clone(),cx)))
-                        .child(icon("folder").size(px(24.))).child(column().flex_1().min_w_0().gap(px(6.))
+                        .child(icon("folder").size(px(24.))).child(column().flex_1().min_w_0().gap(rems(6. / 16.))
                             .child(div().text_size(rems(17. / 16.)).font_weight(FontWeight::MEDIUM).child(name)).child(muted(shorten_path(&r.path)))
-                            .child(row().gap(px(6.)).child(icon("git-branch").size(px(12.))).child(muted(r.branch))))
+                            .child(row().gap(rems(6. / 16.)).child(icon("git-branch").size(px(12.))).child(muted(r.branch))))
                         .child(muted(relative_time(r.opened)))
                 })))
-                .child(column().w(px(300.)).flex_none().gap(px(22.)).child(div().text_size(rems(1.)).font_weight(FontWeight::MEDIUM).child("前回の作業"))
+                .child(column().w(px(300.)).flex_none().gap(rems(22. / 16.)).child(div().text_size(rems(1.)).font_weight(FontWeight::MEDIUM).child("前回の作業"))
                     .when_some(self.session.recent.first(),|s,r|{
-                        let p=r.path.clone();s.child(column().gap(px(10.)).child(row().gap(px(9.)).child(icon("folder")).child(div().text_size(rems(19. / 16.)).child(r.path.file_name().unwrap_or_default().to_string_lossy().to_string())))
-                            .child(row().gap(px(8.)).child(icon("git-branch")).child(r.branch.clone())).child(muted(shorten_path(&r.path))))
-                            .child(column().gap(px(8.)).child(muted("最新のコミット")).child(div().line_height(rems(22. / 16.)).child(r.subject.clone())))
+                        let p=r.path.clone();s.child(column().gap(rems(10. / 16.)).child(row().gap(rems(9. / 16.)).child(icon("folder")).child(div().text_size(rems(19. / 16.)).child(r.path.file_name().unwrap_or_default().to_string_lossy().to_string())))
+                            .child(row().gap(rems(8. / 16.)).child(icon("git-branch")).child(r.branch.clone())).child(muted(shorten_path(&r.path))))
+                            .child(column().gap(rems(8. / 16.)).child(muted("最新のコミット")).child(div().line_height(rems(22. / 16.)).child(r.subject.clone())))
                             .child(primary("resume","作業を再開").on_click(cx.listener(move|this,_,_,cx|this.open(p.clone(),cx))))
                     }).when(self.session.recent.is_empty(),|s|s.child(muted("開いたリポジトリがここに表示されます。")))
-                    .child(column().gap(px(12.)).mt(px(24.)).child(muted("ショートカット")).child(shortcut("リポジトリを開く","⌘O")).child(shortcut("ホームへ戻る","⌘1")).child(shortcut("更新","⌘R")))))
+                    .child(column().gap(rems(12. / 16.)).mt(rems(24. / 16.)).child(muted("ショートカット")).child(shortcut("リポジトリを開く","⌘O")).child(shortcut("ホームへ戻る","⌘1")).child(shortcut("更新","⌘R")))))
             .into_any_element()
     }
     fn section(&self, title: &str, count: usize, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1295,10 +1295,10 @@ impl Nekora {
         };
         row()
             .id(SharedString::from(format!("section-{title}")))
-            .h(px(28.))
-            .mb(px(4.))
+            .h(rems(28. / 16.))
+            .mb(rems(4. / 16.))
             .px(px(8.))
-            .gap(px(6.))
+            .gap(rems(6. / 16.))
             .bg(rgb(CONTROL))
             .border_b_1()
             .border_color(rgb(LINE))
@@ -1357,10 +1357,10 @@ impl Nekora {
                         "branch-tree-{id}-{remote}-{}",
                         entry.path
                     )))
-                    .h(px(28.))
+                    .h(rems(28. / 16.))
                     .pl(px(18. + entry.depth as f32 * 12.))
                     .pr(px(8.))
-                    .gap(px(6.))
+                    .gap(rems(6. / 16.))
                     .rounded(px(5.))
                     .tab_index(0)
                     .border_1()
@@ -1431,12 +1431,12 @@ impl Nekora {
             .border_r_1()
             .border_color(rgb(LINE))
             .px(px(12.))
-            .py(px(8.))
-            .gap(px(8.))
+            .py(rems(8. / 16.))
+            .gap(rems(8. / 16.))
             .children([(false, "ローカル"), (true, "リモート")].into_iter().map(
                 |(remote, title)| {
                     column()
-                        .gap(px(1.))
+                        .gap(rems(1. / 16.))
                         .child(self.section(
                             title,
                             repo.branches.iter().filter(|b| b.remote == remote).count(),
@@ -1463,7 +1463,7 @@ impl Nekora {
             )
             .child(
                 column()
-                    .gap(px(3.))
+                    .gap(rems(3. / 16.))
                     .child(self.section("Stash", repo.stashes.len(), cx))
                     .when(!self.collapsed.contains("Stash"), |s| {
                         s.when(repo.stashes.is_empty(), |s| {
@@ -1471,7 +1471,7 @@ impl Nekora {
                                 muted("保存した作業はありません")
                                     .pl(px(18.))
                                     .pr(px(8.))
-                                    .py(px(4.)),
+                                    .py(rems(4. / 16.)),
                             )
                         })
                         .children(repo.stashes.iter().enumerate().map(|(i, stash)| {
@@ -1482,7 +1482,7 @@ impl Nekora {
                                 .flex_none()
                                 .pl(px(18.))
                                 .pr(px(8.))
-                                .gap(px(8.))
+                                .gap(rems(8. / 16.))
                                 .rounded(px(5.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(CONTROL)))
@@ -1490,7 +1490,7 @@ impl Nekora {
                                 .child(
                                     column()
                                         .min_w_0()
-                                        .gap(px(3.))
+                                        .gap(rems(3. / 16.))
                                         .child(div().truncate().child(stash.subject.clone()))
                                         .child(muted(stash.name.clone())),
                                 )
@@ -1502,7 +1502,7 @@ impl Nekora {
             )
             .child(
                 column()
-                    .gap(px(3.))
+                    .gap(rems(3. / 16.))
                     .child(self.section("Worktree", repo.worktrees.len(), cx))
                     .when(!self.collapsed.contains("Worktree"), |s| {
                         s.children(repo.worktrees.iter().enumerate().map(|(i, wt)| {
@@ -1514,7 +1514,7 @@ impl Nekora {
                                 .flex_none()
                                 .pl(px(18.))
                                 .pr(px(8.))
-                                .gap(px(8.))
+                                .gap(rems(8. / 16.))
                                 .rounded(px(5.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(CONTROL)))
@@ -1522,10 +1522,10 @@ impl Nekora {
                                 .child(
                                     column()
                                         .min_w_0()
-                                        .gap(px(4.))
+                                        .gap(rems(4. / 16.))
                                         .child(
                                             row()
-                                                .gap(px(6.))
+                                                .gap(rems(6. / 16.))
                                                 .child(
                                                     div().flex_1().truncate().child(
                                                         path.file_name()
@@ -1865,7 +1865,7 @@ impl Nekora {
                             .h(px(22.))
                             .w(px(142.))
                             .px(px(7.))
-                            .gap(px(5.))
+                            .gap(rems(5. / 16.))
                             .rounded(px(4.))
                             .bg(rgba((color << 8) | 0x35))
                             .when(expanded, |s| {
@@ -1968,7 +1968,7 @@ impl Nekora {
                     .h_full()
                     .child(
                         row()
-                            .h(px(30.))
+                            .h(rems(30. / 16.))
                             .flex_none()
                             .border_b_1()
                             .border_color(rgb(LINE))
@@ -1979,7 +1979,7 @@ impl Nekora {
                                     .w(px(graph_width))
                                     .flex_none()
                                     .px(px(14.))
-                                    .gap(px(6.))
+                                    .gap(rems(6. / 16.))
                                     .child("ブランチ / グラフ")
                                     .on_scroll_wheel(cx.listener(Self::scroll_graph)),
                             )
@@ -1990,7 +1990,7 @@ impl Nekora {
                         s.child(
                             column()
                                 .p(px(24.))
-                                .gap(px(8.))
+                                .gap(rems(8. / 16.))
                                 .child("コミットがありません")
                                 .child(muted(if self.query.is_empty() {
                                     "変更をステージして、最初のコミットを作成できます。"
@@ -2058,7 +2058,7 @@ impl Nekora {
                                     .left(px(4.))
                                     .top(px(6.))
                                     .w(px(1.))
-                                    .h(px(18.))
+                                    .h(rems(18. / 16.))
                                     .bg(rgb(MUTED)),
                             )
                             .tooltip(|_, cx| {
@@ -2108,7 +2108,7 @@ impl Nekora {
                         .flex_none()
                         .h_full()
                         .bg(rgb(PANEL))
-                        .child(div().h(px(30.)).flex_none())
+                        .child(div().h(rems(30. / 16.)).flex_none())
                         .child(
                             div()
                                 .id(("history-vertical-scrollbar", tab.id))
@@ -2226,10 +2226,10 @@ impl Nekora {
             .bg(rgb(BG))
             .child(
                 row()
-                    .h(px(40.))
+                    .h(rems(40. / 16.))
                     .flex_none()
                     .px(px(12.))
-                    .gap(px(12.))
+                    .gap(rems(12. / 16.))
                     .bg(rgb(BAR))
                     .border_b_1()
                     .border_color(rgb(LINE))
@@ -2240,7 +2240,7 @@ impl Nekora {
                     .child(div().flex_1())
                     .child(
                         row()
-                            .gap(px(3.))
+                            .gap(rems(3. / 16.))
                             .p(px(3.))
                             .rounded(px(6.))
                             .bg(rgb(BG))
@@ -2251,7 +2251,7 @@ impl Nekora {
                                         row()
                                             .id(mode.label())
                                             .tab_index(0)
-                                            .h(px(28.))
+                                            .h(rems(28. / 16.))
                                             .px(px(14.))
                                             .rounded(px(4.))
                                             .border_1()
@@ -2272,10 +2272,10 @@ impl Nekora {
             )
             .child(
                 row()
-                    .h(px(36.))
+                    .h(rems(36. / 16.))
                     .flex_none()
                     .px(px(16.))
-                    .gap(px(8.))
+                    .gap(rems(8. / 16.))
                     .border_b_1()
                     .border_color(rgb(LINE))
                     .child(icon("file-code"))
@@ -2319,7 +2319,7 @@ impl Nekora {
             )
             .child(
                 row()
-                    .h(px(28.))
+                    .h(rems(28. / 16.))
                     .flex_none()
                     .bg(rgb(PANEL))
                     .border_b_1()
@@ -2359,7 +2359,7 @@ impl Nekora {
                         .flex_1()
                         .justify_center()
                         .items_center()
-                        .gap(px(12.))
+                        .gap(rems(12. / 16.))
                         .child(icon("file-code").size(px(28.)))
                         .child(muted(if tab.patch_loading {
                             "差分を読み込み中…"
@@ -2401,7 +2401,7 @@ impl Nekora {
                                     let l = &tab.lines[i];
                                     let (bg, fg) = diff_colors(l.kind);
                                     row()
-                                        .h(px(22.))
+                                        .h(rems(22. / 16.))
                                         .w_full()
                                         .font_family("Menlo")
                                         .text_size(rems(12. / 16.))
@@ -2441,7 +2441,7 @@ impl Nekora {
                 .h_full()
                 .w(px(width))
                 .px(px(16.))
-                .py(px(12.))
+                .py(rems(12. / 16.))
                 .child(muted("読み込み中…"))
                 .into_any_element();
         };
@@ -2457,12 +2457,12 @@ impl Nekora {
             .border_l_1()
             .border_color(rgb(LINE))
             .px(px(16.))
-            .py(px(12.))
-            .gap(px(12.))
+            .py(rems(12. / 16.))
+            .gap(rems(12. / 16.))
             .child(
                 row()
-                    .h(px(28.))
-                    .gap(px(8.))
+                    .h(rems(28. / 16.))
+                    .gap(rems(8. / 16.))
                     .child(
                         div()
                             .text_size(rems(14. / 16.))
@@ -2494,8 +2494,8 @@ impl Nekora {
             .when(!working, |s| {
                 s.child(
                     column()
-                        .gap(px(5.))
-                        .pb(px(8.))
+                        .gap(rems(5. / 16.))
+                        .pb(rems(8. / 16.))
                         .border_b_1()
                         .border_color(rgb(LINE))
                         .text_size(rems(11. / 16.))
@@ -2584,10 +2584,10 @@ impl Nekora {
             })
             .child(
                 column()
-                    .gap(px(4.))
+                    .gap(rems(4. / 16.))
                     .child(
                         row()
-                            .py(px(4.))
+                            .py(rems(4. / 16.))
                             .justify_between()
                             .child(div().font_weight(FontWeight::MEDIUM).child("変更ファイル"))
                             .child(muted(format!("{} files", detail.files.len()))),
@@ -2599,7 +2599,7 @@ impl Nekora {
                             } else {
                                 "変更ファイルはありません"
                             })
-                            .py(px(12.)),
+                            .py(rems(12. / 16.)),
                         )
                     })
                     .children(detail.files.iter().enumerate().map(|(i, f)| {
@@ -2744,7 +2744,7 @@ impl Nekora {
             .max_h(px(400.))
             .overflow_y_scroll()
             .p(px(8.))
-            .gap(px(3.))
+            .gap(rems(3. / 16.))
             .bg(rgb(CONTROL))
             .border_1()
             .border_color(rgb(LINE))
@@ -2897,10 +2897,10 @@ impl Render for Nekora {
             })
             .child(
                 row()
-                    .h(px(32.))
+                    .h(rems(32. / 16.))
                     .flex_none()
                     .px(px(12.))
-                    .gap(px(12.))
+                    .gap(rems(12. / 16.))
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .bg(rgb(BAR))
@@ -2940,7 +2940,7 @@ impl Render for Nekora {
                         .right(px(18.))
                         .max_w(px(640.))
                         .p(px(14.))
-                        .gap(px(12.))
+                        .gap(rems(12. / 16.))
                         .bg(rgb(if error { 0x422e32 } else { 0x30443b }))
                         .border_1()
                         .border_color(rgb(if error { 0x87595f } else { 0x638b79 }))
