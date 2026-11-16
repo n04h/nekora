@@ -109,12 +109,17 @@ struct Tab {
     undo: Option<git::CommitEdit>,
     redo: Option<git::CommitEdit>,
     patch_loading: bool,
+    detail_loading: bool,
     history_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
     message_editor: Option<MessageEditor>,
     commit_input: Entity<TextInput>,
     working_patch: Option<git::HunkPatch>,
     restore_file: Option<(String, bool)>,
+    auto_refresh_pending: bool,
+    background_reload: bool,
+    preserve_diff_scroll: bool,
+    restore_split_scroll: Option<ListOffset>,
 }
 struct MessageEditor {
     oid: String,
@@ -632,6 +637,15 @@ impl Nekora {
         for p in restore {
             app.open(p, cx);
         }
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                for tab in &mut this.tabs {
+                    tab.auto_refresh_pending = true;
+                }
+                this.refresh_pending_tabs(cx);
+            }
+        })
+        .detach();
         cx.spawn(async move |weak, cx| {
             loop {
                 Timer::after(Duration::from_millis(80)).await;
@@ -702,12 +716,17 @@ impl Nekora {
             undo: None,
             redo: None,
             patch_loading: false,
+            detail_loading: false,
             history_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
             message_editor: None,
             commit_input,
             working_patch: None,
             restore_file: None,
+            auto_refresh_pending: false,
+            background_reload: false,
+            preserve_diff_scroll: false,
+            restore_split_scroll: None,
         });
         self.active = Some(id);
         self.reload(id, cx);
@@ -731,34 +750,95 @@ impl Nekora {
         .detach();
     }
     fn reload(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.load_repository(id, false, cx);
+    }
+    fn refresh_pending_tabs(&mut self, cx: &mut Context<Self>) {
+        if self.git_action_menu.is_some()
+            || self.settings_open
+            || self.panel_resize.is_some()
+            || self.graph_resize.is_some()
+            || self.history_scroll_drag.is_some()
+        {
+            return;
+        }
+        let ids: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.auto_refresh_pending
+                    && !tab.busy
+                    && !tab.loading
+                    && !tab.patch_loading
+                    && !tab.detail_loading
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for id in ids {
+            self.load_repository(id, true, cx);
+        }
+    }
+    fn load_repository(&mut self, id: usize, background: bool, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-            if tab.loading {
+            if tab.loading || tab.busy {
                 return;
             }
             tab.loading = true;
+            tab.auto_refresh_pending = false;
+            tab.background_reload = background;
             tab.pending_reveal = false;
             let path = tab.path.clone();
             let tx = self.tx.clone();
+            let selection = tab.selection.clone();
+            let old_head = tab.repo.as_ref().map(|repo| repo.head.clone());
             std::thread::spawn(move || {
                 let _ = tx.send(Message::Loaded(
                     id,
-                    git::load(&path).map_err(|e| e.to_string()),
+                    git::load(&path)
+                        .map(|mut repo| {
+                            // Keep a selected historical commit in view when returning to the app.
+                            if background
+                                && let Some(Selection::Commit(oid) | Selection::Stash(oid)) =
+                                    selection
+                                && Some(&oid) != old_head.as_ref()
+                                && !repo.commits.iter().any(|c| c.oid == oid)
+                                && let Ok(history) = git::history_at(&path, &oid)
+                            {
+                                repo.commits = history;
+                            }
+                            repo
+                        })
+                        .map_err(|e| e.to_string()),
                 ));
             });
             cx.notify();
         }
     }
     fn choose(&mut self, id: usize, selection: Selection, cx: &mut Context<Self>) {
-        if self.active == Some(id) && selection != Selection::Working {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.restore_file = None;
+            tab.preserve_diff_scroll = false;
+            tab.restore_split_scroll = None;
+        }
+        self.load_detail(id, selection, false, cx);
+    }
+    fn load_detail(
+        &mut self,
+        id: usize,
+        selection: Selection,
+        background: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !background && self.active == Some(id) && selection != Selection::Working {
             self.restore_focus = true;
         }
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             tab.pending_reveal = false;
             tab.selection = Some(selection.clone());
-            tab.show_diff = false;
+            tab.show_diff &= background;
             tab.generation += 1;
             tab.patch_generation += 1;
             tab.detail = None;
+            tab.detail_loading = true;
             tab.lines.clear();
             tab.working_patch = None;
             tab.split_rows.clear();
@@ -817,9 +897,14 @@ impl Nekora {
             tab.lines.clear();
             tab.working_patch = None;
             tab.split_rows.clear();
-            tab.split_scroll.reset(0);
+            let preserve_scroll = std::mem::take(&mut tab.preserve_diff_scroll);
+            if preserve_scroll {
+                tab.restore_split_scroll = Some(tab.split_scroll.logical_scroll_top());
+            } else {
+                tab.split_scroll.reset(0);
+                tab.diff_scroll = UniformListScrollHandle::new();
+            }
             tab.patch_loading = true;
-            tab.diff_scroll = UniformListScrollHandle::new();
             let mode = tab.diff_mode;
             let (path, generation, tx) = (tab.path.clone(), tab.patch_generation, self.tx.clone());
             std::thread::spawn(move || {
@@ -953,6 +1038,21 @@ impl Nekora {
                                     .unwrap_or("まだコミットがありません"),
                             );
                             let tab = self.tabs.iter_mut().find(|t| t.id == id).unwrap();
+                            let background = std::mem::take(&mut tab.background_reload);
+                            if background && tab.show_diff {
+                                tab.restore_file = tab
+                                    .detail
+                                    .as_ref()
+                                    .and_then(|d| d.files.get(tab.file))
+                                    .map(|file| (file.path.clone(), tab.staged));
+                                tab.preserve_diff_scroll = true;
+                            }
+                            let follow_head = background
+                                && !tab.show_diff
+                                && tab.message_editor.is_none()
+                                && tab.repo.as_ref().is_some_and(|old| {
+                                    tab.selection == Some(Selection::Commit(old.head.clone()))
+                                });
                             if tab
                                 .repo
                                 .as_ref()
@@ -978,27 +1078,34 @@ impl Nekora {
                                 .collect();
                             tab.history_query = None;
                             tab.message_width = None;
-                            let selected = tab
-                                .selection
-                                .clone()
-                                .or_else(|| {
-                                    if !repo.changes.is_empty() {
-                                        Some(Selection::Working)
-                                    } else {
-                                        repo.commits
-                                            .iter()
-                                            .find(|c| c.oid == repo.head)
-                                            .map(|c| Selection::Commit(c.oid.clone()))
-                                    }
-                                })
-                                .unwrap_or(Selection::Working);
+                            let selected = if follow_head
+                                || (background
+                                    && tab.selection == Some(Selection::Working)
+                                    && repo.changes.is_empty())
+                            {
+                                None
+                            } else {
+                                tab.selection.clone()
+                            }
+                            .or_else(|| {
+                                if !repo.changes.is_empty() {
+                                    Some(Selection::Working)
+                                } else {
+                                    repo.commits
+                                        .iter()
+                                        .find(|c| c.oid == repo.head)
+                                        .map(|c| Selection::Commit(c.oid.clone()))
+                                }
+                            })
+                            .unwrap_or(Selection::Working);
                             tab.repo = Some(repo);
-                            self.choose(id, selected, cx);
+                            self.load_detail(id, selected, background, cx);
                             self.save();
                         }
                         Err(e) => {
                             let tab = self.tabs.iter_mut().find(|t| t.id == id).unwrap();
                             tab.loading = false;
+                            tab.background_reload = false;
                             self.notice =
                                 Some((format!("リポジトリを開けませんでした: {e}"), true));
                             if tab.repo.is_none() {
@@ -1016,6 +1123,7 @@ impl Nekora {
                         .iter_mut()
                         .find(|t| t.id == id && t.generation == g)
                     {
+                        tab.detail_loading = false;
                         match result {
                             Ok(detail) => {
                                 if matches!(
@@ -1044,7 +1152,9 @@ impl Nekora {
                                         });
                                     }
                                 }
-                                let restore = tab.restore_file.take().and_then(|(path, staged)| {
+                                let restore_file = tab.restore_file.take();
+                                let had_file = restore_file.is_some();
+                                let restore = restore_file.and_then(|(path, staged)| {
                                     detail.files.iter().position(|f| f.path == path).map(|i| {
                                         let f = &detail.files[i];
                                         (
@@ -1060,6 +1170,9 @@ impl Nekora {
                                 tab.detail = Some(detail);
                                 if let Some((index, staged)) = restore {
                                     self.choose_file(id, index, staged, cx);
+                                } else if had_file {
+                                    tab.show_diff = false;
+                                    tab.preserve_diff_scroll = false;
                                 }
                             }
                             Err(e) => {
@@ -1118,6 +1231,9 @@ impl Nekora {
                                 tab.widest_line = diff::widest_line(&tab.lines);
                                 tab.split_rows = diff::split_rows(&tab.lines);
                                 tab.split_scroll.reset(tab.split_rows.len());
+                                if let Some(offset) = tab.restore_split_scroll.take() {
+                                    tab.split_scroll.scroll_to(offset);
+                                }
                             }
                             Err(e) => self.notice = Some((e, true)),
                         }
@@ -1222,6 +1338,7 @@ impl Nekora {
             }
             cx.notify();
         }
+        self.refresh_pending_tabs(cx);
     }
     fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.active {
