@@ -48,12 +48,16 @@ enum Message {
     Loaded(usize, Result<Repository, String>),
     Detail(usize, u64, Result<Detail, String>),
     History(usize, u64, Result<Vec<git::Commit>, String>),
-    Patch(usize, u64, Result<String, String>),
+    Patch(usize, u64, Result<PatchPreview, String>),
     Operated(
         usize,
         Operation,
         Result<(String, Option<git::CommitEdit>), String>,
     ),
+}
+struct PatchPreview {
+    preview: String,
+    staging: Option<git::HunkPatch>,
 }
 struct Tab {
     id: usize,
@@ -86,6 +90,16 @@ struct Tab {
     patch_loading: bool,
     history_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
+    message_editor: Option<MessageEditor>,
+    commit_input: Entity<TextInput>,
+    working_patch: Option<git::HunkPatch>,
+    restore_file: Option<(String, bool)>,
+}
+struct MessageEditor {
+    oid: String,
+    branch: String,
+    original: String,
+    input: Entity<TextInput>,
 }
 impl Tab {
     fn graph_width(&self) -> f32 {
@@ -131,6 +145,18 @@ enum PanelSide {
     Inspector,
 }
 
+#[derive(Clone)]
+struct GitActionMenu {
+    tab_id: usize,
+    position: Point<Pixels>,
+    title: String,
+    oid: String,
+    branch: Option<(String, bool)>,
+    delete_branches: Vec<(String, bool)>,
+    confirmation: Option<Operation>,
+    worktree: Option<git::Worktree>,
+}
+
 pub struct Nekora {
     tabs: Vec<Tab>,
     active: Option<usize>,
@@ -141,12 +167,12 @@ pub struct Nekora {
     rx: Receiver<Message>,
     focus: FocusHandle,
     search: Entity<TextInput>,
-    commit_input: Entity<TextInput>,
     query: String,
     sidebar: bool,
     collapsed: HashSet<String>,
     notice: Option<(String, bool)>,
     branch_menu: bool,
+    git_action_menu: Option<GitActionMenu>,
     settings_open: bool,
     restore_focus: bool,
     graph_resize: Option<(usize, f32, f32)>,
@@ -391,6 +417,113 @@ impl Render for ToolbarHint {
             .child(self.0.clone())
     }
 }
+
+struct WorktreeHint(Vec<git::Worktree>);
+impl Render for WorktreeHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        column()
+            .max_w(px(540.))
+            .p(px(10.))
+            .gap(rems(8. / 16.))
+            .bg(rgb(CONTROL))
+            .text_color(rgb(TEXT))
+            .text_size(rems(12. / 16.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Worktree · {}件", self.0.len())),
+            )
+            .children(self.0.iter().take(5).map(|tree| {
+                column()
+                    .gap(rems(3. / 16.))
+                    .child(div().child(format!(
+                        "{}{}{}",
+                        tree.branch,
+                        if tree.main { " · メイン" } else { "" },
+                        if tree.locked { " · ロック中" } else { "" }
+                    )))
+                    .child(muted(tree.path.display().to_string()))
+            }))
+            .when(self.0.len() > 5, |s| {
+                s.child(muted("ほかのWorktreeはアイコンをクリックして確認"))
+            })
+    }
+}
+
+struct SignatureHint(git::CommitSignature);
+impl Render for SignatureHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let signature = &self.0;
+        let mut fields = vec![];
+        for (label, value) in [
+            ("方式", &signature.format),
+            ("署名者", &signature.signer),
+            ("鍵", &signature.key),
+            ("フィンガープリント", &signature.fingerprint),
+            ("主鍵のフィンガープリント", &signature.primary_fingerprint),
+            ("Gitの信頼度", &signature.trust),
+        ] {
+            if !value.is_empty() {
+                fields.push(format!("{label}: {value}"));
+            }
+        }
+        column()
+            .max_w(px(520.))
+            .p(px(12.))
+            .gap(rems(6. / 16.))
+            .bg(rgb(CONTROL))
+            .text_color(rgb(TEXT))
+            .border_1()
+            .border_color(rgb(LINE))
+            .rounded(px(6.))
+            .shadow_lg()
+            .text_size(rems(11. / 16.))
+            .whitespace_normal()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(signature.status.label()),
+            )
+            .children(fields.into_iter().map(|field| div().child(field)))
+            .when(!signature.details.is_empty(), |s| {
+                s.child(
+                    div()
+                        .mt(rems(4. / 16.))
+                        .text_color(rgb(SECOND))
+                        .child(signature.details.clone()),
+                )
+            })
+    }
+}
+
+fn signature_badge(signature: &git::CommitSignature) -> AnyElement {
+    use git::SignatureStatus;
+    let color = match signature.status {
+        SignatureStatus::Verified => MINT,
+        SignatureStatus::Unsigned | SignatureStatus::Unknown => MUTED,
+        SignatureStatus::Bad | SignatureStatus::RevokedKey => 0xee9a98,
+        _ => 0xe4c780,
+    };
+    let signature = signature.clone();
+    div()
+        .id("commit-signature")
+        .flex_none()
+        .px(px(5.))
+        .py(rems(2. / 16.))
+        .rounded(px(4.))
+        .bg(rgb(BG))
+        .text_size(rems(10. / 16.))
+        .text_color(rgb(color))
+        .child(signature.status.label())
+        .when(signature.status != SignatureStatus::Unsigned, |s| {
+            s.cursor(CursorStyle::PointingHand)
+                .tooltip(move |_, cx| cx.new(|_| SignatureHint(signature.clone())).into())
+        })
+        .into_any_element()
+}
 fn initials(name: &str) -> String {
     let parts: Vec<_> = name.split_whitespace().collect();
     if parts.len() > 1 {
@@ -432,7 +565,6 @@ impl Nekora {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let search = cx.new(|cx| TextInput::new("コミットを検索…", cx));
-        let commit_input = cx.new(|cx| TextInput::new("コミットメッセージ", cx));
         cx.observe(&search, |this, search, cx| {
             this.query = search.read(cx).content.to_string();
             if !this.query.is_empty() {
@@ -457,12 +589,12 @@ impl Nekora {
             rx,
             focus: cx.focus_handle(),
             search,
-            commit_input,
             query: String::new(),
             sidebar: true,
             collapsed: HashSet::new(),
             notice: None,
             branch_menu: false,
+            git_action_menu: None,
             settings_open: false,
             restore_focus: false,
             graph_resize: None,
@@ -509,6 +641,7 @@ impl Nekora {
         }
     }
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.git_action_menu = None;
         let path = path.canonicalize().unwrap_or(path);
         if let Some(t) = self.tabs.iter().find(|t| t.path == path) {
             self.active = Some(t.id);
@@ -517,6 +650,8 @@ impl Nekora {
         }
         let id = self.next_id;
         self.next_id += 1;
+        let commit_input = cx.new(|cx| TextInput::new("変更内容を入力…", cx).multiline());
+        cx.observe(&commit_input, |_, _, cx| cx.notify()).detach();
         self.tabs.push(Tab {
             id,
             path,
@@ -548,6 +683,10 @@ impl Nekora {
             patch_loading: false,
             history_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
+            message_editor: None,
+            commit_input,
+            working_patch: None,
+            restore_file: None,
         });
         self.active = Some(id);
         self.reload(id, cx);
@@ -600,6 +739,7 @@ impl Nekora {
             tab.patch_generation += 1;
             tab.detail = None;
             tab.lines.clear();
+            tab.working_patch = None;
             tab.split_rows.clear();
             tab.file = 0;
             tab.staged = false;
@@ -620,7 +760,18 @@ impl Nekora {
             input.reset();
             cx.notify();
         });
-        self.choose(id, Selection::Commit(oid.clone()), cx);
+        let selection = if self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.repo.as_ref())
+            .is_some_and(|repo| repo.stashes.iter().any(|stash| stash.oid == oid))
+        {
+            Selection::Stash(oid.clone())
+        } else {
+            Selection::Commit(oid.clone())
+        };
+        self.choose(id, selection, cx);
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             tab.pending_reveal = !tab.reveal_commit(&oid);
         }
@@ -643,6 +794,7 @@ impl Nekora {
             tab.staged = staged;
             tab.patch_generation += 1;
             tab.lines.clear();
+            tab.working_patch = None;
             tab.split_rows.clear();
             tab.split_scroll.reset(0);
             tab.patch_loading = true;
@@ -653,11 +805,25 @@ impl Nekora {
                 let _ = tx.send(Message::Patch(
                     id,
                     generation,
-                    if mode == DiffMode::Hunk {
-                        git::patch(&path, &selection, &file, staged)
-                    } else {
-                        git::patch_with_context(&path, &selection, &file, staged, mode.context())
-                    }
+                    (|| -> anyhow::Result<PatchPreview> {
+                        let preview = if mode == DiffMode::Hunk {
+                            git::patch(&path, &selection, &file, staged)?
+                        } else {
+                            git::patch_with_context(
+                                &path,
+                                &selection,
+                                &file,
+                                staged,
+                                mode.context(),
+                            )?
+                        };
+                        let staging = if selection == Selection::Working {
+                            Some(git::hunk_patch(&path, &file, staged)?)
+                        } else {
+                            None
+                        };
+                        Ok(PatchPreview { preview, staging })
+                    })()
                     .map_err(|e| e.to_string()),
                 ));
             });
@@ -689,6 +855,20 @@ impl Nekora {
         }
     }
     fn operate(&mut self, id: usize, op: Operation, cx: &mut Context<Self>) {
+        self.git_action_menu = None;
+        if let Operation::Worktree { target, action } = &op {
+            let target_open = self
+                .tabs
+                .iter()
+                .find(|tab| git::same_path(&tab.path, &target.path));
+            if target_open.is_some_and(|tab| tab.busy || tab.loading)
+                || (matches!(action, git::WorktreeAction::Remove) && target_open.is_some())
+            {
+                self.notice = Some(("対象のWorktreeを開いているタブの操作を終え、削除する場合はそのタブを閉じてください".into(), true));
+                cx.notify();
+                return;
+            }
+        }
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             if tab.busy || tab.loading {
                 return;
@@ -704,7 +884,15 @@ impl Nekora {
                 return;
             }
             tab.busy = true;
-            self.notice = Some(("Gitを実行中…".into(), false));
+            self.notice = Some((
+                match &op {
+                    Operation::UpdateLocalFromRemote(name) => {
+                        format!("{name} からFetchしてローカルブランチを更新中…")
+                    }
+                    _ => "Gitを実行中…".into(),
+                },
+                false,
+            ));
             let (path, tx) = (tab.path.clone(), self.tx.clone());
             std::thread::spawn(move || {
                 let result = git::operate_recorded(&path, &op).map_err(|e| e.to_string());
@@ -721,7 +909,7 @@ impl Nekora {
                         continue;
                     }
                     match result {
-                        Ok(repo) => {
+                        Ok(mut repo) => {
                             if let Some(existing) = self
                                 .tabs
                                 .iter()
@@ -771,10 +959,14 @@ impl Nekora {
                                 .selection
                                 .clone()
                                 .or_else(|| {
-                                    repo.commits
-                                        .iter()
-                                        .find(|c| c.oid == repo.head)
-                                        .map(|c| Selection::Commit(c.oid.clone()))
+                                    if !repo.changes.is_empty() {
+                                        Some(Selection::Working)
+                                    } else {
+                                        repo.commits
+                                            .iter()
+                                            .find(|c| c.oid == repo.head)
+                                            .map(|c| Selection::Commit(c.oid.clone()))
+                                    }
                                 })
                                 .unwrap_or(Selection::Working);
                             tab.repo = Some(repo);
@@ -803,10 +995,19 @@ impl Nekora {
                     {
                         match result {
                             Ok(detail) => {
-                                if matches!(tab.selection, Some(Selection::Commit(_))) {
+                                if matches!(
+                                    tab.selection,
+                                    Some(Selection::Commit(_) | Selection::Stash(_))
+                                ) {
                                     // Annotated tags resolve to their commit, not the tag object.
                                     let oid = detail.commit.oid.clone();
-                                    tab.selection = Some(Selection::Commit(oid.clone()));
+                                    tab.selection = Some(
+                                        if matches!(tab.selection, Some(Selection::Stash(_))) {
+                                            Selection::Stash(oid.clone())
+                                        } else {
+                                            Selection::Commit(oid.clone())
+                                        },
+                                    );
                                     if tab.pending_reveal && !tab.reveal_commit(&oid) {
                                         let path = tab.path.clone();
                                         let tx = self.tx.clone();
@@ -820,7 +1021,23 @@ impl Nekora {
                                         });
                                     }
                                 }
+                                let restore = tab.restore_file.take().and_then(|(path, staged)| {
+                                    detail.files.iter().position(|f| f.path == path).map(|i| {
+                                        let f = &detail.files[i];
+                                        (
+                                            i,
+                                            if staged {
+                                                f.staged
+                                            } else {
+                                                !f.unstaged && f.staged
+                                            },
+                                        )
+                                    })
+                                });
                                 tab.detail = Some(detail);
+                                if let Some((index, staged)) = restore {
+                                    self.choose_file(id, index, staged, cx);
+                                }
                             }
                             Err(e) => {
                                 tab.pending_reveal = false;
@@ -845,7 +1062,9 @@ impl Nekora {
                                 if let Some(repo) = tab.repo.as_mut() {
                                     repo.commits = commits;
                                 }
-                                if let Some(Selection::Commit(oid)) = tab.selection.clone() {
+                                if let Some(Selection::Commit(oid) | Selection::Stash(oid)) =
+                                    tab.selection.clone()
+                                {
                                     tab.reveal_commit(&oid);
                                 }
                                 self.notice = Some((
@@ -866,7 +1085,8 @@ impl Nekora {
                         tab.patch_loading = false;
                         match result {
                             Ok(p) => {
-                                tab.lines = git::diff_lines(&p);
+                                tab.lines = git::diff_lines(&p.preview);
+                                tab.working_patch = p.staging;
                                 tab.widest_line = diff::widest_line(&tab.lines);
                                 tab.split_rows = diff::split_rows(&tab.lines);
                                 tab.split_scroll.reset(tab.split_rows.len());
@@ -879,7 +1099,7 @@ impl Nekora {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                         tab.busy = false;
                         match result {
-                            Ok((_, edit)) => {
+                            Ok((output, edit)) => {
                                 match &op {
                                     Operation::Undo(record) => {
                                         tab.undo = None;
@@ -901,16 +1121,43 @@ impl Nekora {
                                         tab.redo = None;
                                     }
                                 }
+                                if matches!(
+                                    op,
+                                    Operation::Stage(_)
+                                        | Operation::Unstage(_)
+                                        | Operation::ApplyHunk { .. }
+                                ) && tab.show_diff
+                                {
+                                    tab.restore_file = tab
+                                        .detail
+                                        .as_ref()
+                                        .and_then(|d| d.files.get(tab.file))
+                                        .map(|f| (f.path.clone(), tab.staged));
+                                }
                                 self.notice = Some((match op {
                                     Operation::Undo(_) => "コミットを取り消しました。変更内容はステージに残っています。",
                                     Operation::Redo(_) => "コミットを復元しました。",
+                                    Operation::UpdateLocalFromRemote(_) | Operation::DeleteBranch { .. } | Operation::Worktree { .. } => &output,
                                     _ => "完了しました",
                                 }.into(), false));
-                                if matches!(op, Operation::Commit(_)) {
-                                    self.commit_input.update(cx, |input, cx| {
-                                        input.reset();
+                                if let Operation::Commit(message) = &op {
+                                    tab.commit_input.update(cx, |input, cx| {
+                                        if input.content.as_ref() == message {
+                                            input.reset();
+                                        }
                                         cx.notify();
                                     });
+                                    tab.selection = None;
+                                    tab.detail = None;
+                                    tab.lines.clear();
+                                }
+                                if matches!(op, Operation::AmendMessage { .. }) {
+                                    tab.message_editor = None;
+                                    tab.selection = None;
+                                    tab.detail = None;
+                                    tab.lines.clear();
+                                }
+                                if matches!(op, Operation::UpdateLocalFromRemote(_)) {
                                     tab.selection = None;
                                     tab.detail = None;
                                     tab.lines.clear();
@@ -919,6 +1166,29 @@ impl Nekora {
                             Err(e) => self.notice = Some((e, true)),
                         };
                         self.reload(id, cx);
+                        if let Operation::Worktree { target, .. } = &op {
+                            let affected: Vec<_> = self
+                                .tabs
+                                .iter()
+                                .filter(|tab| {
+                                    tab.id != id
+                                        && tab.repo.as_ref().is_some_and(|repo| {
+                                            repo.worktrees.iter().any(|tree| {
+                                                git::same_path(&tree.path, &target.path)
+                                            })
+                                        })
+                                })
+                                .map(|tab| tab.id)
+                                .collect();
+                            for other in affected {
+                                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == other)
+                                {
+                                    tab.undo = None;
+                                    tab.redo = None;
+                                }
+                                self.reload(other, cx);
+                            }
+                        }
                     }
                 }
             }
@@ -938,6 +1208,7 @@ impl Nekora {
         window.focus(&self.search.focus_handle(cx));
     }
     fn home(&mut self, _: &GoHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.git_action_menu = None;
         self.active = None;
         self.query.clear();
         self.search.update(cx, |s, cx| {
@@ -948,6 +1219,7 @@ impl Nekora {
         cx.notify();
     }
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.git_action_menu = None;
         self.settings_open = true;
         self.branch_menu = false;
         self.finish_resize(cx);
@@ -959,9 +1231,12 @@ impl Nekora {
         self.session.appearance.font_size = value.clamp(11, 18);
         for tab in &mut self.tabs {
             tab.message_width = None;
+            tab.commit_input.update(cx, |_, cx| cx.notify());
+            if let Some(editor) = &tab.message_editor {
+                editor.input.update(cx, |_, cx| cx.notify());
+            }
         }
         self.search.update(cx, |_, cx| cx.notify());
-        self.commit_input.update(cx, |_, cx| cx.notify());
         self.save();
         cx.notify();
     }
@@ -999,8 +1274,8 @@ impl Nekora {
                             }))))
                     .child(column().gap(rems(8. / 16.))
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MINT)).child("外観"))
-                        .child(muted("文字サイズを変更すると、画面全体にすぐ反映されます。")))
-                    .child(column().gap(px(14.))
+                        .child(muted("文字サイズに合わせて、文字と行間が画面全体にすぐ反映されます。")))
+                    .child(column().gap(rems(14. / 16.))
                         .child(row().justify_between()
                             .child(div().font_weight(FontWeight::MEDIUM).child("文字サイズ"))
                             .child(muted(format!("{font_size} px"))))
@@ -1037,6 +1312,7 @@ impl Nekora {
         }
     }
     fn close_id(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.git_action_menu = None;
         if self.tabs.iter().any(|t| t.id == id && t.busy) {
             self.notice = Some(("Git操作が終わってからタブを閉じてください".into(), false));
             cx.notify();
@@ -1247,6 +1523,15 @@ impl Nekora {
                     .child(self.search.clone())
                     .child(muted("⌘F")),
             )
+            .when_some(self.current().filter(|t| t.repo.as_ref().is_some_and(|r| r.cherry_pick_in_progress)), |s, tab| {
+                let id = tab.id;
+                let oid = tab.repo.as_ref().unwrap().head.clone();
+                s.child(button("cherry-pick-progress", "Cherry-pick中", "git-branch")
+                    .text_color(rgb(MINT))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        this.open_git_actions(id, "進行中のCherry-pick".into(), oid.clone(), None, event.position(), cx);
+                    })))
+            })
     }
     fn dashboard(&self, cx: &mut Context<Self>) -> AnyElement {
         let query = self.query.to_lowercase();
@@ -1261,14 +1546,14 @@ impl Nekora {
             .child(row().justify_between().child(column().gap(rems(8. / 16.)).child(div().text_size(rems(30. / 16.)).font_weight(FontWeight::SEMIBOLD).child("ホーム"))
                 .child(div().text_color(rgb(SECOND)).child("いつものリポジトリから、続きを始めましょう。")))
                 .child(primary("open-repository","リポジトリを開く").on_click(cx.listener(|this,_,w,cx|this.pick(&OpenRepository,w,cx)))))
-            .child(row().items_start().gap(px(48.)).child(column().flex_1().min_w_0().gap(px(16.))
+            .child(row().items_start().gap(rems(48. / 16.)).child(column().flex_1().min_w_0().gap(rems(1.))
                 .child(row().justify_between().child(div().text_size(rems(1.)).font_weight(FontWeight::MEDIUM).child("最近のリポジトリ")).child(muted(format!("{}件",recent.len()))))
-                .when(recent.is_empty(),|s|s.child(column().py(px(56.)).gap(px(16.)).child(icon("folder").size(px(32.)))
+                .when(recent.is_empty(),|s|s.child(column().py(rems(56. / 16.)).gap(rems(1.)).child(icon("folder").size(px(32.)))
                     .child(div().text_size(rems(19. / 16.)).child(if self.query.is_empty(){"最初のリポジトリを開きましょう"}else{"一致するリポジトリがありません"}))
                     .child(muted(if self.query.is_empty(){"ローカルにあるGitリポジトリを選択してください。⌘Oでも開けます。"}else{"検索条件を変えてください。"}))))
                 .children(recent.into_iter().enumerate().map(|(i,r)|{
                     let p=r.path.clone();let name=p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                    row().id(("recent",i)).h(px(84.)).border_b_1().border_color(rgb(LINE)).gap(px(16.)).px(px(12.)).rounded(px(6.))
+                    row().id(("recent",i)).h(rems(84. / 16.)).border_b_1().border_color(rgb(LINE)).gap(rems(1.)).px(px(12.)).rounded(px(6.))
                         .cursor_pointer().hover(|s|s.bg(rgb(BAR))).on_click(cx.listener(move|this,_,_,cx|this.open(p.clone(),cx)))
                         .child(icon("folder").size(px(24.))).child(column().flex_1().min_w_0().gap(rems(6. / 16.))
                             .child(div().text_size(rems(17. / 16.)).font_weight(FontWeight::MEDIUM).child(name)).child(muted(shorten_path(&r.path)))
@@ -1351,7 +1636,14 @@ impl Nekora {
                 let contains_current =
                     !remote && folder && repo.branch.starts_with(&format!("{}/", entry.path));
                 let oid = entry.branch.map(|i| repo.branches[i].oid.clone());
-                let hint: SharedString = entry.path.clone().into();
+                let branch_name = entry.path.clone();
+                let update_branch = branch_name.clone();
+                let click_oid = oid.clone();
+                let hint: SharedString = if remote && !folder {
+                    format!("{} · ダブルクリックでローカルを更新してCheckout", entry.path).into()
+                } else {
+                    entry.path.clone().into()
+                };
                 row()
                     .id(SharedString::from(format!(
                         "branch-tree-{id}-{remote}-{}",
@@ -1399,9 +1691,13 @@ impl Nekora {
                     .when(current || (contains_current && !expanded), |s| {
                         s.child(div().text_color(rgb(MINT)).child("✓"))
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(oid) = &oid {
-                            this.jump_to_commit(id, oid.clone(), cx);
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if let Some(oid) = &click_oid {
+                            if remote && matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Left && e.up.click_count == 2) {
+                                this.operate(id, Operation::UpdateLocalFromRemote(update_branch.clone()), cx);
+                            } else {
+                                this.jump_to_commit(id, oid.clone(), cx);
+                            }
                         } else if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
                             if !tab.expanded_branches.remove(&key) {
                                 tab.expanded_branches.insert(key.clone());
@@ -1409,6 +1705,23 @@ impl Nekora {
                             cx.notify();
                         }
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if let Some(oid) = &oid {
+                                cx.stop_propagation();
+                                this.jump_to_commit(id, oid.clone(), cx);
+                                this.open_git_actions(
+                                    id,
+                                    branch_name.clone(),
+                                    oid.clone(),
+                                    Some((branch_name.clone(), remote)),
+                                    event.position,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
                     .into_any_element()
             })
             .collect()
@@ -1453,11 +1766,28 @@ impl Nekora {
                     .when(!self.collapsed.contains("タグ"), |s| {
                         s.children(repo.tags.iter().enumerate().map(|(i, (name, oid))| {
                             let oid = oid.clone();
-                            button(("tag", i), name, "tag")
+                            let name = name.clone();
+                            let click_oid = oid.clone();
+                            button(("tag", i), &name, "tag")
                                 .ml(px(10.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.jump_to_commit(id, oid.clone(), cx)
+                                    this.jump_to_commit(id, click_oid.clone(), cx)
                                 }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.jump_to_commit(id, oid.clone(), cx);
+                                        this.open_git_actions(
+                                            id,
+                                            name.clone(),
+                                            oid.clone(),
+                                            None,
+                                            event.position,
+                                            cx,
+                                        );
+                                    }),
+                                )
                         }))
                     }),
             )
@@ -1487,6 +1817,10 @@ impl Nekora {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(CONTROL)))
                                 .child(icon("archive"))
+                                .when(
+                                    tab.selection == Some(Selection::Stash(stash.oid.clone())),
+                                    |s| s.bg(rgb(SELECT)),
+                                )
                                 .child(
                                     column()
                                         .min_w_0()
@@ -1495,7 +1829,7 @@ impl Nekora {
                                         .child(muted(stash.name.clone())),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.choose(id, Selection::Stash(oid.clone()), cx)
+                                    this.jump_to_commit(id, oid.clone(), cx)
                                 }))
                         }))
                     }),
@@ -1507,6 +1841,7 @@ impl Nekora {
                     .when(!self.collapsed.contains("Worktree"), |s| {
                         s.children(repo.worktrees.iter().enumerate().map(|(i, wt)| {
                             let path = wt.path.clone();
+                            let target = wt.clone();
                             let current = wt.path == repo.path;
                             row()
                                 .id(("worktree", i))
@@ -1543,6 +1878,16 @@ impl Nekora {
                                                     )
                                                 }),
                                         )
+                                        .when(wt.locked || wt.prunable, |s| {
+                                            s.child(
+                                                muted(if wt.locked {
+                                                    "ロック中"
+                                                } else {
+                                                    "フォルダなし"
+                                                })
+                                                .text_size(rems(10. / 16.)),
+                                            )
+                                        })
                                         .child(muted(wt.branch.clone()).truncate())
                                         .child(
                                             muted(shorten_path(&path))
@@ -1550,16 +1895,38 @@ impl Nekora {
                                                 .truncate(),
                                         ),
                                 )
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.open(path.clone(), cx)),
+                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                    if !matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Left && e.up.click_count == 2) { return; }
+                                    if path.is_dir() { this.open(path.clone(), cx); }
+                                    else { this.notice = Some(("Worktreeのフォルダがありません。右クリックから登録を削除できます".into(), true)); cx.notify(); }
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_worktree_actions(
+                                            id,
+                                            target.clone(),
+                                            event.position,
+                                            cx,
+                                        );
+                                        window.focus(&this.focus);
+                                    }),
                                 )
                         }))
                     }),
             )
             .into_any_element()
     }
-    fn scroll_graph(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let delta = event.delta.pixel_delta(px(HISTORY_ROW_HEIGHT));
+    fn scroll_graph(
+        &mut self,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = event
+            .delta
+            .pixel_delta(window.rem_size() * (HISTORY_ROW_HEIGHT / 16.));
         let dx: f32 = if event.modifiers.shift && delta.x == px(0.) {
             delta.y.into()
         } else {
@@ -1768,7 +2135,7 @@ impl Nekora {
             }
         }
     }
-    fn history_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn history_row(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.current().unwrap();
         let repo = tab.repo.as_ref().unwrap();
         let commit = &repo.commits[index];
@@ -1776,34 +2143,101 @@ impl Nekora {
         let draw_edges = self.query.is_empty();
         let id = tab.id;
         let oid = commit.oid.clone();
-        let selected = tab.selection == Some(Selection::Commit(oid.clone()));
+        let is_stash = commit.stash.is_some();
+        let selection = if is_stash {
+            Selection::Stash(oid.clone())
+        } else {
+            Selection::Commit(oid.clone())
+        };
+        let selected = tab.selection.as_ref() == Some(&selection);
         let color = graph::color(g.color);
-        let label = commit
-            .refs
+        let worktrees: Vec<_> = repo
+            .worktrees
             .iter()
-            .find(|s| s.starts_with("HEAD"))
-            .or(commit.refs.first())
+            .filter(|tree| !tree.prunable && tree.head == commit.oid)
             .cloned()
-            .unwrap_or_default()
-            .replace("HEAD -> ", "");
+            .collect();
+        let has_worktrees = !worktrees.is_empty();
+        let mut label = commit.stash.clone().unwrap_or_else(|| {
+            commit
+                .refs
+                .iter()
+                .find(|s| s.starts_with("HEAD"))
+                .or(commit.refs.first())
+                .cloned()
+                .unwrap_or_default()
+                .replace("HEAD -> ", "")
+        });
+        if label.is_empty()
+            && let Some(tree) = worktrees.first()
+        {
+            label = format!(
+                "Worktree: {}",
+                tree.path.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+        let label_branch = repo
+            .branches
+            .iter()
+            .find(|b| b.name == label)
+            .map(|b| (b.name.clone(), b.remote));
+        let branches_at_commit = |remote| {
+            repo.branches
+                .iter()
+                .filter(|branch| branch.oid == commit.oid && branch.remote == remote)
+                .map(|branch| branch.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let local_names = branches_at_commit(false);
+        let remote_names = branches_at_commit(true);
+        let has_local = !local_names.is_empty();
+        let has_remote = !remote_names.is_empty();
+        let local_hint: SharedString = format!("ローカルブランチ\n{local_names}").into();
+        let remote_hint: SharedString = format!("リモートブランチ\n{remote_names}").into();
+        let label_oid = oid.clone();
+        let label_title = label.clone();
+        let update_branch = label_branch.clone();
+        let click_selection = selection.clone();
+        let label_selection = selection.clone();
+        let update_selection = selection.clone();
+        let commit_title = commit.subject.clone();
         let graph_width = tab.graph_width();
         let has_label = !label.is_empty();
+        let is_tag = label.starts_with("tag: ");
         let expanded = self.hovered_graph_ref == Some((id, index));
         let label_max_width = (f32::from(tab.history_x.bounds().size.width) - 24.).max(142.);
         let lane = g.lane;
         let node_x = graph::LANE_ORIGIN + lane as f32 * graph::LANE_SPACING;
-        let merge = commit.parents.len() > 1;
+        let merge = !is_stash && commit.parents.len() > 1;
+        let scale = f32::from(window.rem_size()) / 16.;
+        let row_height = HISTORY_ROW_HEIGHT * scale;
         row()
             .id(("commit", index))
             .on_scroll_wheel(cx.listener(Self::scroll_graph))
-            .h(px(HISTORY_ROW_HEIGHT))
+            .h(px(row_height))
             .w_full()
             .cursor_pointer()
             .bg(rgb(if selected { 0x2b3834 } else { BG }))
             .hover(|s| s.bg(rgb(0x2a2d30)))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.choose(id, Selection::Commit(oid.clone()), cx)
+                this.choose(id, click_selection.clone(), cx)
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.choose(id, selection.clone(), cx);
+                    this.open_graph_git_actions(
+                        id,
+                        commit_title.clone(),
+                        oid.clone(),
+                        None,
+                        event.position,
+                        cx,
+                    );
+                }),
+            )
             .child(
                 div()
                     .relative()
@@ -1829,7 +2263,7 @@ impl Nekora {
                                         Bounds::new(
                                             point(
                                                 bounds.left() + px(154.),
-                                                bounds.top() + px(HISTORY_ROW_HEIGHT / 2. - 0.5),
+                                                bounds.top() + px(row_height / 2. - 0.5),
                                             ),
                                             size(px(node_x.max(154.) - 154.), px(1.)),
                                         ),
@@ -1861,8 +2295,8 @@ impl Nekora {
                             .id(("graph-ref", index))
                             .absolute()
                             .left(px(12.))
-                            .top(px((HISTORY_ROW_HEIGHT - 22.) / 2.))
-                            .h(px(22.))
+                            .top(px((row_height - 22. * scale) / 2.))
+                            .h(rems(22. / 16.))
                             .w(px(142.))
                             .px(px(7.))
                             .gap(rems(5. / 16.))
@@ -1875,6 +2309,31 @@ impl Nekora {
                                     .bg(rgb(BG).blend(rgba((color << 8) | 0x70)))
                                     .shadow_sm()
                             })
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                if let Some((name, true)) = &update_branch
+                                    && matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Left && e.up.click_count == 2)
+                                {
+                                    this.operate(id, Operation::UpdateLocalFromRemote(name.clone()), cx);
+                                } else {
+                                    this.choose(id, update_selection.clone(), cx);
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.choose(id, label_selection.clone(), cx);
+                                    this.open_graph_git_actions(
+                                        id,
+                                        label_title.clone(),
+                                        label_oid.clone(),
+                                        label_branch.clone(),
+                                        event.position,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .on_hover(cx.listener(move |this, hovered, _, cx| {
                                 let before = this.hovered_graph_ref;
                                 if *hovered {
@@ -1893,7 +2352,50 @@ impl Nekora {
                                     .text_size(rems(11. / 16.))
                                     .child(label),
                             )
-                            .child(icon("git-branch").size(px(11.)));
+                            .when(has_local, |s| {
+                                s.child(
+                                    div()
+                                        .id(("graph-local-icon", index))
+                                        .flex_none()
+                                        .child(icon("git-branch").size(px(11.)))
+                                        .tooltip(move |_, cx| cx.new(|_| ToolbarHint(local_hint.clone())).into()),
+                                )
+                            })
+                            .when(has_remote, |s| {
+                                s.child(
+                                    div()
+                                        .id(("graph-remote-icon", index))
+                                        .flex_none()
+                                        .child(icon("cloud").size(px(11.)))
+                                        .tooltip(move |_, cx| cx.new(|_| ToolbarHint(remote_hint.clone())).into()),
+                                )
+                            })
+                            .when(!has_local && !has_remote && (!has_worktrees || is_stash || is_tag), |s| {
+                                s.child(icon(if is_stash { "archive" } else if is_tag { "tag" } else { "git-branch" }).size(px(11.)))
+                            })
+                            .when(has_worktrees, |s| {
+                                let hint = worktrees.clone();
+                                let click_targets = worktrees.clone();
+                                let right_targets = worktrees.clone();
+                                let click_oid = commit.oid.clone();
+                                let right_oid = commit.oid.clone();
+                                s.child(row().id(("graph-worktree", index)).flex_none().gap(px(2.)).cursor_pointer()
+                                    .child(icon("monitor").size(px(12.)))
+                                    .when(worktrees.len() > 1, |s| s.child(div().text_size(rems(9. / 16.)).child(worktrees.len().to_string())))
+                                    .tooltip(move |_, cx| cx.new(|_| WorktreeHint(hint.clone())).into())
+                                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if click_targets.len() == 1 { this.open_worktree_actions(id, click_targets[0].clone(), event.position(), cx); }
+                                        else { this.open_graph_git_actions(id, "Worktree".into(), click_oid.clone(), None, event.position(), cx); }
+                                        window.focus(&this.focus);
+                                    }))
+                                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if right_targets.len() == 1 { this.open_worktree_actions(id, right_targets[0].clone(), event.position, cx); }
+                                        else { this.open_graph_git_actions(id, "Worktree".into(), right_oid.clone(), None, event.position, cx); }
+                                        window.focus(&this.focus);
+                                    })))
+                            });
                         if expanded {
                             s.child(deferred(label).with_priority(1))
                         } else {
@@ -1912,23 +2414,25 @@ impl Nekora {
                                 row()
                                     .absolute()
                                     .left(px(node_x - GRAPH_LEFT - if merge { 6. } else { 12. }))
-                                    .top(px(HISTORY_ROW_HEIGHT / 2. - if merge { 6. } else { 12. }))
+                                    .top(px(row_height / 2. - if merge { 6. } else { 12. }))
                                     .size(px(if merge { 12. } else { 24. }))
                                     .rounded_full()
+                                    .when(is_stash, |s| s.rounded(px(5.)))
                                     .border_2()
                                     .border_color(rgb(color))
                                     .bg(rgb(if merge { color } else { 0x34383b }))
                                     .justify_center()
                                     .text_size(rems(8. / 16.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .when(!merge, |s| s.child(initials(&commit.author))),
+                                    .when(is_stash, |s| s.child(icon("archive").size(px(12.)).text_color(rgb(color))))
+                                    .when(!merge && !is_stash, |s| s.child(initials(&commit.author))),
                             ),
                     ),
             )
             .child(
                 div()
                     .w(px(3.))
-                    .h(px(HISTORY_ROW_HEIGHT - 6.))
+                    .h(px(row_height - 6. * scale))
                     .flex_none()
                     .bg(rgb(color)),
             )
@@ -2033,7 +2537,9 @@ impl Nekora {
                                                 }
                                             });
                                         }
-                                        range.map(|i| this.history_row(indices[i], cx)).collect()
+                                        range
+                                            .map(|i| this.history_row(indices[i], window, cx))
+                                            .collect()
                                     },
                                 ),
                             )
@@ -2124,12 +2630,13 @@ impl Nekora {
                                     }),
                                 )
                                 .on_scroll_wheel(cx.listener(
-                                    |this, event: &ScrollWheelEvent, _, cx| {
+                                    |this, event: &ScrollWheelEvent, window, cx| {
                                         if let Some(tab) = this.current() {
                                             let handle =
                                                 tab.history_scroll.0.borrow().base_handle.clone();
-                                            let delta =
-                                                event.delta.pixel_delta(px(HISTORY_ROW_HEIGHT));
+                                            let delta = event.delta.pixel_delta(
+                                                window.rem_size() * (HISTORY_ROW_HEIGHT / 16.),
+                                            );
                                             let y = (handle.offset().y + delta.y)
                                                 .clamp(-handle.max_offset().height, px(0.));
                                             handle.set_offset(point(handle.offset().x, y));
@@ -2431,6 +2938,98 @@ impl Nekora {
             })
             .into_any_element()
     }
+    fn begin_message_edit(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id && !tab.busy && !tab.loading)
+        else {
+            return;
+        };
+        let (Some(repo), Some(detail)) = (&tab.repo, &tab.detail) else {
+            return;
+        };
+        if tab.selection != Some(Selection::Commit(repo.head.clone()))
+            || detail.commit.oid != repo.head
+        {
+            return;
+        }
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("件名と本文を入力…", cx).multiline();
+            input.set_content(&detail.message);
+            input
+        });
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        window.focus(&input.focus_handle(cx));
+        tab.message_editor = Some(MessageEditor {
+            oid: repo.head.clone(),
+            branch: repo.branch.clone(),
+            original: detail.message.clone(),
+            input,
+        });
+        cx.notify();
+    }
+
+    fn message_content(&self, tab: &Tab, detail: &Detail, cx: &mut Context<Self>) -> AnyElement {
+        let id = tab.id;
+        let commit = &detail.commit;
+        if let Some(editor) = tab
+            .message_editor
+            .as_ref()
+            .filter(|editor| editor.oid == commit.oid)
+        {
+            let text = editor.input.read(cx).content.to_string();
+            let ready = !tab.busy
+                && !tab.loading
+                && tab
+                    .repo
+                    .as_ref()
+                    .is_some_and(|repo| repo.head == editor.oid && repo.branch == editor.branch)
+                && !text.trim().is_empty()
+                && !text.lines().next().unwrap_or_default().trim().is_empty()
+                && text != editor.original;
+            let op = Operation::AmendMessage {
+                expected_head: editor.oid.clone(),
+                expected_branch: editor.branch.clone(),
+                message: text.clone(),
+            };
+            return column().gap(rems(10. / 16.))
+                .child(muted("コミットメッセージを編集"))
+                .child(div().p(px(8.)).bg(rgb(BG)).border_1().border_color(rgb(MINT)).rounded(px(6.))
+                    .child(if tab.busy { div().whitespace_normal().child(text).into_any_element() } else { editor.input.clone().into_any_element() }))
+                .child(muted("保存するとコミットIDが変わります。ステージ済みの変更は含めません。署名はGit設定に従います。"))
+                .child(row().gap(rems(6. / 16.))
+                    .child(primary("save-message", "メッセージを更新").opacity(if ready { 1. } else { 0.4 })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if ready { window.focus(&this.focus); this.operate(id, op.clone(), cx); }
+                        })))
+                    .child(button("cancel-message", "キャンセル", "x").opacity(if tab.busy { 0.4 } else { 1. })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id && !tab.busy) { tab.message_editor = None; window.focus(&this.focus); cx.notify(); }
+                        }))))
+                .into_any_element();
+        }
+        column()
+            .gap(rems(12. / 16.))
+            .child(
+                div()
+                    .text_size(rems(22. / 16.))
+                    .line_height(rems(28. / 16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(commit.subject.clone()),
+            )
+            .when(!commit.body.is_empty(), |s| {
+                s.child(
+                    div()
+                        .text_size(rems(14. / 16.))
+                        .line_height(rems(21. / 16.))
+                        .text_color(rgb(SECOND))
+                        .child(commit.body.clone()),
+                )
+            })
+            .into_any_element()
+    }
+
     fn inspector(&self, tab: &Tab, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let id = tab.id;
         let working = tab.selection == Some(Selection::Working);
@@ -2447,6 +3046,15 @@ impl Nekora {
         };
         let commit = &detail.commit;
         let oid = commit.oid.clone();
+        let commit_input = tab.commit_input.clone();
+        let can_edit = !working
+            && !stash
+            && !tab.busy
+            && !tab.loading
+            && tab
+                .repo
+                .as_ref()
+                .is_some_and(|repo| repo.head == commit.oid && !repo.cherry_pick_in_progress);
         column()
             .id("inspector-scroll")
             .w(px(width))
@@ -2476,6 +3084,31 @@ impl Nekora {
                             }),
                     )
                     .child(div().flex_1())
+                    .when(!working && !stash, |s| {
+                        s.child(
+                            button("edit-commit-message", "編集", "")
+                                .text_size(rems(11. / 16.))
+                                .opacity(if can_edit { 1. } else { 0.4 })
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| {
+                                        ToolbarHint(
+                                            if can_edit {
+                                                "最新コミットのメッセージを編集"
+                                            } else {
+                                                "現在の最新コミット（HEAD）のみ編集できます"
+                                            }
+                                            .into(),
+                                        )
+                                    })
+                                    .into()
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if can_edit {
+                                        this.begin_message_edit(id, window, cx);
+                                    }
+                                })),
+                        )
+                    })
                     .when(!working, |s| {
                         s.child(
                             button(
@@ -2501,9 +3134,18 @@ impl Nekora {
                         .text_size(rems(11. / 16.))
                         .text_color(rgb(SECOND))
                         .child(
-                            div()
-                                .truncate()
-                                .child(format!("{}  <{}>", commit.author, commit.email)),
+                            row()
+                                .gap(rems(6. / 16.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(format!("{}  <{}>", commit.author, commit.email)),
+                                )
+                                .when_some(detail.signature.as_ref(), |s, signature| {
+                                    s.child(signature_badge(signature))
+                                }),
                         )
                         .child(
                             muted(format!(
@@ -2518,22 +3160,7 @@ impl Nekora {
                             .text_size(rems(11. / 16.)),
                         ),
                 )
-                .child(
-                    div()
-                        .text_size(rems(22. / 16.))
-                        .line_height(rems(28. / 16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(commit.subject.clone()),
-                )
-                .when(!commit.body.is_empty(), |s| {
-                    s.child(
-                        div()
-                            .text_size(rems(14. / 16.))
-                            .line_height(rems(21. / 16.))
-                            .text_color(rgb(SECOND))
-                            .child(commit.body.clone()),
-                    )
-                })
+                .child(self.message_content(tab, detail, cx))
             })
             .when(working, |s| {
                 s.child(
@@ -2553,13 +3180,13 @@ impl Nekora {
                                 .border_1()
                                 .border_color(rgb(LINE))
                                 .rounded(px(6.))
-                                .child(self.commit_input.clone()),
+                                .child(tab.commit_input.clone()),
                         )
                         .child(
                             primary("commit", "ステージした変更をコミット")
                                 .opacity(if tab.busy { 0.4 } else { 1. })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let message = this.commit_input.read(cx).content.to_string();
+                                    let message = commit_input.read(cx).content.to_string();
                                     this.operate(id, Operation::Commit(message), cx);
                                 })),
                         )
@@ -2727,6 +3354,661 @@ impl Nekora {
             .child(self.panel_divider(PanelSide::Inspector, widths.inspector, cx))
             .into_any_element()
     }
+    fn open_worktree_actions(
+        &mut self,
+        tab_id: usize,
+        target: git::Worktree,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.branch_menu = false;
+        self.hovered_graph_ref = None;
+        self.git_action_menu = Some(GitActionMenu {
+            tab_id,
+            position,
+            title: target.path.display().to_string(),
+            oid: target.head.clone(),
+            branch: None,
+            delete_branches: vec![],
+            confirmation: None,
+            worktree: Some(target),
+        });
+        cx.notify();
+    }
+
+    fn worktree_actions(
+        &self,
+        menu: &GitActionMenu,
+        target: &git::Worktree,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use git::WorktreeAction;
+        let id = menu.tab_id;
+        let Some(owner) = self.current().filter(|tab| tab.id == id) else {
+            return div().into_any_element();
+        };
+        let opened = self
+            .tabs
+            .iter()
+            .find(|tab| git::same_path(&tab.path, &target.path));
+        let ready =
+            !owner.busy && !owner.loading && !opened.is_some_and(|tab| tab.busy || tab.loading);
+        let exists = !target.prunable && target.path.is_dir();
+        if let Some(op @ Operation::Worktree { action, .. }) = &menu.confirmation {
+            let remove = matches!(action, WorktreeAction::Remove);
+            let op = op.clone();
+            let can_run =
+                ready && (!remove || (opened.is_none() && !target.main && !target.locked));
+            return div().id("worktree-confirmation-overlay").absolute().inset_0().occlude()
+                .flex().items_center().justify_center().bg(rgba(0x00000080))
+                .on_click(cx.listener(|this, _, window, cx| { this.git_action_menu = None; window.focus(&this.focus); cx.notify(); }))
+                .child(column().id("worktree-confirmation").w(px(500.)).max_w_full().max_h_full().overflow_y_scroll()
+                    .p(px(24.)).gap(rems(1.)).bg(rgb(PANEL)).border_1().border_color(rgb(LINE)).rounded(px(10.)).shadow_lg().occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(rems(1.)).child(if remove { "Worktreeを削除しますか？" } else { "ブランチを解放しますか？" }))
+                    .child(div().child(target.path.display().to_string()))
+                    .child(muted(format!("{} · {}", target.branch, &target.head[..target.head.len().min(7)])))
+                    .child(div().child(if remove {
+                        if target.prunable { "フォルダが存在しないWorktreeの登録を削除します。ブランチは残ります。" }
+                        else { "このWorktreeのフォルダを削除します。ブランチは残ります。変更や未追跡ファイルがある場合は削除しません。" }
+                    } else { "このWorktreeをdetached HEADにして、ブランチを解放します。同じコミットに留まり、作業中のファイルやステージは保持します。" }))
+                    .child(row().justify_end().gap(rems(8. / 16.))
+                        .child(button("cancel-worktree-action", "キャンセル", "x").on_click(cx.listener(|this, _, window, cx| {
+                            this.git_action_menu = None; window.focus(&this.focus); cx.notify();
+                        })))
+                        .child(button("confirm-worktree-action", if remove { "削除する" } else { "ブランチを解放" }, if remove { "x" } else { "git-branch" })
+                            .text_color(rgb(if remove { 0xff9292 } else { MINT }))
+                            .when(!can_run, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation(); window.focus(&this.focus);
+                                if can_run { this.operate(id, op.clone(), cx); }
+                            }))))
+                ).into_any_element();
+        }
+        let target_open = target.clone();
+        let target_reveal = target.path.clone();
+        let target_copy = target.path.clone();
+        let oid = target.head.clone();
+        let mut actions = vec![(
+            "ブランチを解放（detached HEAD）",
+            "git-branch",
+            WorktreeAction::Detach,
+            ready && exists && !target.branch.is_empty() && target.branch != "detached HEAD",
+        )];
+        if target.locked {
+            actions.push((
+                "ロックを解除",
+                "lock-open",
+                WorktreeAction::Unlock,
+                ready && !target.main,
+            ));
+        } else {
+            actions.push((
+                "Worktreeをロック",
+                "lock",
+                WorktreeAction::Lock,
+                ready && exists && !target.main,
+            ));
+        }
+        actions.push((
+            if target.main {
+                "Worktreeを削除（メインは削除不可）"
+            } else if opened.is_some() {
+                "Worktreeを削除（先にタブを閉じてください）"
+            } else if target.locked {
+                "Worktreeを削除（ロック中）"
+            } else if target.prunable {
+                "存在しないWorktreeの登録を削除"
+            } else {
+                "Worktreeを削除"
+            },
+            "x",
+            WorktreeAction::Remove,
+            ready && !target.main && opened.is_none() && !target.locked,
+        ));
+        let viewport = window.viewport_size();
+        let scale = f32::from(window.rem_size()) / 16.;
+        let width = 410_f32.min(f32::from(viewport.width) - 24.);
+        let x = f32::from(menu.position.x)
+            .clamp(12., (f32::from(viewport.width) - width - 12.).max(12.));
+        let y = f32::from(menu.position.y).clamp(
+            50.,
+            (f32::from(viewport.height) - 430. * scale - 12.).max(50.),
+        );
+        div()
+            .id("worktree-actions-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                if event.standard_click() {
+                    this.git_action_menu = None;
+                    window.focus(&this.focus);
+                    cx.notify();
+                }
+            }))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                column()
+                    .id("worktree-actions")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width))
+                    .max_h(px((f32::from(viewport.height) - y - 12.).max(100.)))
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .gap(rems(4. / 16.))
+                    .bg(rgb(CONTROL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded(px(8.))
+                    .shadow_lg()
+                    .occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        column()
+                            .px(px(10.))
+                            .py(rems(8. / 16.))
+                            .gap(rems(4. / 16.))
+                            .child(muted(if target.main {
+                                "Worktree · メイン"
+                            } else if target.locked {
+                                "Worktree · ロック中"
+                            } else if target.prunable {
+                                "Worktree · フォルダなし"
+                            } else {
+                                "Worktree"
+                            }))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(target.branch.clone()),
+                            )
+                            .child(muted(target.path.display().to_string())),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(LINE)))
+                    .child(
+                        button("open-worktree", "このWorktreeを開く", "folder")
+                            .when(!exists, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if exists {
+                                    this.open(target_open.path.clone(), cx);
+                                    window.focus(&this.focus);
+                                }
+                            })),
+                    )
+                    .child(
+                        button("reveal-worktree-head", "グラフで表示", "git-branch")
+                            .when(oid.is_empty(), |s| {
+                                s.opacity(0.4).cursor_default().tab_index(-1)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !oid.is_empty() {
+                                    this.git_action_menu = None;
+                                    this.jump_to_commit(id, oid.clone(), cx);
+                                    window.focus(&this.focus);
+                                }
+                            })),
+                    )
+                    .child(
+                        button("reveal-worktree", "Finderで表示", "folder")
+                            .when(!exists, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if exists {
+                                    cx.reveal_path(&target_reveal);
+                                    this.git_action_menu = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        button("copy-worktree-path", "パスをコピー", "copy").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    target_copy.display().to_string(),
+                                ));
+                                this.git_action_menu = None;
+                                window.focus(&this.focus);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(LINE)))
+                    .children(actions.into_iter().enumerate().map(
+                        |(index, (label, icon, action, enabled))| {
+                            let confirm =
+                                matches!(action, WorktreeAction::Detach | WorktreeAction::Remove);
+                            let remove = matches!(action, WorktreeAction::Remove);
+                            let op = Operation::Worktree {
+                                target: target.clone(),
+                                action,
+                            };
+                            button(("worktree-action", index), label, icon)
+                                .h_auto()
+                                .min_h(rems(28. / 16.))
+                                .py(rems(4. / 16.))
+                                .when(remove, |s| s.text_color(rgb(0xff9292)))
+                                .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    window.focus(&this.focus);
+                                    if enabled {
+                                        if confirm {
+                                            if let Some(menu) = &mut this.git_action_menu {
+                                                menu.confirmation = Some(op.clone());
+                                                cx.notify();
+                                            }
+                                        } else {
+                                            this.operate(id, op.clone(), cx);
+                                        }
+                                    }
+                                }))
+                        },
+                    ))
+                    .child(
+                        button("close-worktree-actions", "閉じる", "x").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.git_action_menu = None;
+                                window.focus(&this.focus);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn open_git_actions(
+        &mut self,
+        tab_id: usize,
+        title: String,
+        oid: String,
+        branch: Option<(String, bool)>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.branch_menu = false;
+        self.hovered_graph_ref = None;
+        self.git_action_menu = Some(GitActionMenu {
+            tab_id,
+            position,
+            title,
+            oid,
+            delete_branches: branch.clone().into_iter().collect(),
+            branch,
+            confirmation: None,
+            worktree: None,
+        });
+        cx.notify();
+    }
+
+    fn open_graph_git_actions(
+        &mut self,
+        tab_id: usize,
+        title: String,
+        oid: String,
+        branch: Option<(String, bool)>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let branches = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.repo.as_ref())
+            .map(|repo| {
+                repo.branches
+                    .iter()
+                    .filter(|branch| branch.oid == oid)
+                    .map(|branch| (branch.name.clone(), branch.remote))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.open_git_actions(tab_id, title, oid, branch, position, cx);
+        if let Some(menu) = &mut self.git_action_menu {
+            menu.delete_branches = branches;
+        }
+    }
+
+    fn delete_branch_confirmation(
+        &self,
+        menu: &GitActionMenu,
+        op: &Operation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Operation::DeleteBranch {
+            name,
+            remote,
+            expected_oid,
+        } = op
+        else {
+            return div().into_any_element();
+        };
+        let id = menu.tab_id;
+        let op = op.clone();
+        let ready = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .is_some_and(|tab| !tab.busy && !tab.loading);
+        div().id("delete-branch-overlay").absolute().inset_0().occlude()
+            .flex().items_center().justify_center().bg(rgba(0x00000080))
+            .on_click(cx.listener(|this, _, window, cx| { this.git_action_menu = None; window.focus(&this.focus); cx.notify(); }))
+            .child(column().id("delete-branch-confirmation").w(px(460.)).max_w_full().max_h_full().overflow_y_scroll()
+                .p(px(24.)).gap(rems(1.)).bg(rgb(PANEL)).border_1().border_color(rgb(LINE)).rounded(px(10.)).shadow_lg().occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_size(rems(1.)).child(if *remote { "リモートブランチを削除しますか？" } else { "ローカルブランチを削除しますか？" }))
+                .child(row().gap(rems(8. / 16.)).child(icon(if *remote { "cloud" } else { "git-branch" }))
+                    .child(div().min_w_0().child(name.clone())))
+                .child(muted(format!("コミット {}", &expected_oid[..expected_oid.len().min(7)])))
+                .child(div().child(if *remote {
+                    "サーバー上のブランチを削除します。このリモートを利用する他の人にも反映されます。ローカルブランチは残ります。"
+                } else {
+                    "ローカルブランチを削除します。リモートブランチは残ります。未マージのブランチや、Worktreeで使用中のブランチは削除できません。"
+                }))
+                .child(row().justify_end().gap(rems(8. / 16.))
+                    .child(button("cancel-delete-branch", "キャンセル", "x").on_click(cx.listener(|this, _, window, cx| {
+                        this.git_action_menu = None; window.focus(&this.focus); cx.notify();
+                    })))
+                    .child(button("confirm-delete-branch", "削除する", "x").text_color(rgb(0xff9292))
+                        .when(!ready, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.focus);
+                            if ready { this.operate(id, op.clone(), cx); }
+                        }))))
+            ).into_any_element()
+    }
+
+    fn git_actions(
+        &self,
+        menu: &GitActionMenu,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(target) = &menu.worktree {
+            return self.worktree_actions(menu, target, window, cx);
+        }
+        if let Some(op) = &menu.confirmation {
+            return self.delete_branch_confirmation(menu, op, cx);
+        }
+        let Some(tab) = self.current().filter(|tab| tab.id == menu.tab_id) else {
+            return div().into_any_element();
+        };
+        let Some(repo) = &tab.repo else {
+            return div().into_any_element();
+        };
+        let ready = !tab.busy && !tab.loading;
+        let progress = repo.cherry_pick_in_progress;
+        let stash = repo.stashes.iter().find(|stash| stash.oid == menu.oid);
+        let merge = repo
+            .commits
+            .iter()
+            .find(|c| c.oid == menu.oid)
+            .is_some_and(|c| c.parents.len() > 1);
+        let (checkout_label, checkout, current) = match &menu.branch {
+            Some((name, true)) => (
+                "Checkout（追跡ブランチを作成）",
+                Operation::CheckoutRemote(name.clone()),
+                false,
+            ),
+            Some((name, false)) => (
+                "Checkout",
+                Operation::Checkout(name.clone()),
+                name == &repo.branch,
+            ),
+            None => (
+                "Checkout（detached HEAD）",
+                Operation::CheckoutCommit(menu.oid.clone()),
+                false,
+            ),
+        };
+        let mut actions = vec![
+            (
+                checkout_label,
+                "git-branch",
+                checkout,
+                ready && !progress && !current,
+            ),
+            (
+                if merge {
+                    "Cherry-pick（マージコミットは対象外）"
+                } else {
+                    "Cherry-pick → 現在のHEAD"
+                },
+                "copy",
+                Operation::CherryPick(menu.oid.clone()),
+                ready && !progress && !merge && menu.oid != repo.head,
+            ),
+        ];
+        if let Some((name, true)) = &menu.branch {
+            actions.insert(
+                1,
+                (
+                    "ローカルを更新してCheckout",
+                    "arrow-down",
+                    Operation::UpdateLocalFromRemote(name.clone()),
+                    ready && !progress,
+                ),
+            );
+        }
+        if progress {
+            actions.push((
+                "Cherry-pickを続行",
+                "circle-check",
+                Operation::ContinueCherryPick,
+                ready,
+            ));
+            actions.push(("Cherry-pickを中断", "x", Operation::AbortCherryPick, ready));
+        }
+        if stash.is_some() {
+            actions = vec![(
+                "Stashを適用",
+                "archive",
+                Operation::ApplyStash(menu.oid.clone()),
+                ready && !progress,
+            )];
+        }
+        let delete_actions: Vec<_> = menu
+            .delete_branches
+            .iter()
+            .filter_map(|(name, remote)| {
+                let branch = repo
+                    .branches
+                    .iter()
+                    .find(|branch| branch.name == *name && branch.remote == *remote)?;
+                let used = !remote && repo.worktrees.iter().any(|tree| tree.branch == *name);
+                let enabled = ready && !progress && !used;
+                let op = Operation::DeleteBranch {
+                    name: name.clone(),
+                    remote: *remote,
+                    expected_oid: branch.oid.clone(),
+                };
+                Some(
+                    button(
+                        SharedString::from(format!("delete-branch-{remote}-{name}")),
+                        &format!(
+                            "{}を削除: {name}{}",
+                            if *remote {
+                                "リモート"
+                            } else {
+                                "ローカル"
+                            },
+                            if used { "（使用中）" } else { "" }
+                        ),
+                        if *remote { "cloud" } else { "git-branch" },
+                    )
+                    .text_color(rgb(0xff9292))
+                    .min_h(rems(28. / 16.))
+                    .h_auto()
+                    .py(rems(4. / 16.))
+                    .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if enabled && let Some(menu) = &mut this.git_action_menu {
+                            menu.confirmation = Some(op.clone());
+                            window.focus(&this.focus);
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
+            .collect();
+        let worktree_buttons: Vec<_> = repo
+            .worktrees
+            .iter()
+            .filter(|tree| !tree.prunable && tree.head == menu.oid)
+            .enumerate()
+            .map(|(index, tree)| {
+                let target = tree.clone();
+                let tab_id = menu.tab_id;
+                let hint: SharedString = format!("{}\n{}", tree.branch, tree.path.display()).into();
+                button(
+                    ("graph-worktree-action", index),
+                    &format!("Worktreeを操作: {}", shorten_path(&tree.path)),
+                    "monitor",
+                )
+                .h_auto()
+                .min_h(rems(28. / 16.))
+                .py(rems(4. / 16.))
+                .tooltip(move |_, cx| cx.new(|_| ToolbarHint(hint.clone())).into())
+                .on_click(cx.listener(
+                    move |this, event: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_worktree_actions(tab_id, target.clone(), event.position(), cx);
+                        window.focus(&this.focus);
+                    },
+                ))
+            })
+            .collect();
+        let scale = f32::from(window.rem_size()) / 16.;
+        let viewport = window.viewport_size();
+        let width = 380_f32.min(f32::from(viewport.width) - 24.);
+        let x = f32::from(menu.position.x)
+            .clamp(12., (f32::from(viewport.width) - width - 12.).max(12.));
+        let y = f32::from(menu.position.y).clamp(
+            50.,
+            (f32::from(viewport.height)
+                - ((if progress || menu.branch.as_ref().is_some_and(|(_, remote)| *remote) {
+                    300.
+                } else {
+                    230.
+                }) + delete_actions.len() as f32 * 36.
+                    + worktree_buttons.len() as f32 * 52.)
+                    * scale
+                - 12.)
+                .max(50.),
+        );
+        let id = menu.tab_id;
+        let oid = menu.oid.clone();
+        div()
+            .id("git-actions-dismiss-layer")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.standard_click() {
+                    this.git_action_menu = None;
+                    cx.notify();
+                }
+            }))
+            .on_scroll_wheel(|_: &ScrollWheelEvent, _, cx| {
+                // Trackpads may deliver momentum/ended events after the menu
+                // opens. Consume them without dismissing or scrolling history.
+                cx.stop_propagation();
+            })
+            .child(
+                column()
+                    .id("git-action-menu")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width))
+                    .max_h(px((f32::from(viewport.height) - y - 12.).max(100.)))
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .gap(rems(4. / 16.))
+                    .bg(rgb(CONTROL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded(px(8.))
+                    .shadow_lg()
+                    .occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        column()
+                            .px(px(10.))
+                            .py(rems(8. / 16.))
+                            .gap(rems(4. / 16.))
+                            .child(muted(if stash.is_some() {
+                                "Stash"
+                            } else {
+                                match menu.branch {
+                                    Some((_, true)) => "リモートブランチ",
+                                    Some((_, false)) => "ローカルブランチ",
+                                    None => "コミット / タグ",
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(menu.title.clone()),
+                            )
+                            .child(muted(format!(
+                                "{} · 適用先: {}",
+                                &menu.oid[..menu.oid.len().min(7)],
+                                repo.branch
+                            ))),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(LINE)))
+                    .children(actions.into_iter().enumerate().map(
+                        |(index, (label, icon, op, enabled))| {
+                            button(("git-action", index), label, icon)
+                                .min_h(rems(28. / 16.))
+                                .h_auto()
+                                .py(rems(4. / 16.))
+                                .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if enabled {
+                                        this.operate(id, op.clone(), cx);
+                                    }
+                                }))
+                        },
+                    ))
+                    .when(!delete_actions.is_empty(), |s| {
+                        s.child(div().h(px(1.)).bg(rgb(LINE)))
+                    })
+                    .children(delete_actions)
+                    .when(!worktree_buttons.is_empty(), |s| {
+                        s.child(div().h(px(1.)).bg(rgb(LINE)))
+                    })
+                    .children(worktree_buttons)
+                    .child(
+                        button("copy-action-oid", "コミットSHAをコピー", "copy").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
+                                this.git_action_menu = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        button("dismiss-git-actions", "閉じる", "x").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.git_action_menu = None;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn branch_popup(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tab) = self.current() else {
             return div().into_any_element();
@@ -2739,7 +4021,9 @@ impl Nekora {
             .id("branch-popup")
             .absolute()
             .left(px(244.))
-            .top(px(88.))
+            .top(px(
+                44. + 44. * f32::from(self.session.appearance.font_size()) / 13.
+            ))
             .w(px(300.))
             .max_h(px(400.))
             .overflow_y_scroll()
@@ -2803,6 +4087,10 @@ impl Render for Nekora {
                                 || commit.subject.to_lowercase().contains(&query)
                                 || commit.author.to_lowercase().contains(&query)
                                 || commit.oid.starts_with(&query)
+                                || commit
+                                    .stash
+                                    .as_ref()
+                                    .is_some_and(|stash| stash.to_lowercase().contains(&query))
                         })
                         .map(|(index, _)| index)
                         .collect(),
@@ -2873,6 +4161,8 @@ impl Render for Nekora {
             .on_action(cx.listener(|this, _: &Escape, w, cx| {
                 if this.settings_open {
                     this.settings_open = false;
+                } else if this.git_action_menu.take().is_some() {
+                    // Keep the selected commit and viewport when closing its menu.
                 } else if !this.branch_menu && this.notice.is_none() {
                     this.back_to_graph(cx);
                 }
@@ -2954,6 +4244,9 @@ impl Render for Nekora {
                             },
                         ))),
                 )
+            })
+            .when_some(self.git_action_menu.as_ref(), |s, menu| {
+                s.child(self.git_actions(menu, window, cx))
             })
             .when(self.settings_open, |s| s.child(self.settings(cx)))
     }
