@@ -78,6 +78,143 @@ pub enum Selection {
 pub struct Detail {
     pub commit: Commit,
     pub files: Vec<FileChange>,
+    pub signature: Option<CommitSignature>,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureStatus {
+    Unsigned,
+    Verified,
+    Untrusted,
+    Bad,
+    ExpiredSignature,
+    ExpiredKey,
+    RevokedKey,
+    Unverifiable,
+    Unknown,
+}
+
+impl SignatureStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unsigned => "未署名",
+            Self::Verified => "署名検証済み",
+            Self::Untrusted => "署名あり・信頼未確認",
+            Self::Bad => "署名不正",
+            Self::ExpiredSignature => "署名期限切れ",
+            Self::ExpiredKey => "署名鍵期限切れ",
+            Self::RevokedKey => "署名鍵失効",
+            Self::Unverifiable => "署名あり・検証不可",
+            Self::Unknown => "署名状態不明",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CommitSignature {
+    pub status: SignatureStatus,
+    pub format: String,
+    pub signer: String,
+    pub key: String,
+    pub fingerprint: String,
+    pub primary_fingerprint: String,
+    pub trust: String,
+    pub details: String,
+}
+
+impl Default for CommitSignature {
+    fn default() -> Self {
+        Self {
+            status: SignatureStatus::Unsigned,
+            format: String::new(),
+            signer: String::new(),
+            key: String::new(),
+            fingerprint: String::new(),
+            primary_fingerprint: String::new(),
+            trust: String::new(),
+            details: String::new(),
+        }
+    }
+}
+
+fn signature(path: &Path, oid: &str) -> Result<CommitSignature> {
+    let raw = text(path, &["cat-file", "commit", oid])?;
+    let headers = raw
+        .split_once("\n\n")
+        .map_or(raw.as_str(), |(headers, _)| headers);
+    // Inspect the object itself: missing verification tools or trust configuration
+    // must never cause a signed commit to be reported as unsigned.
+    if !headers
+        .lines()
+        .any(|line| line.starts_with("gpgsig ") || line.starts_with("gpgsig-sha256 "))
+    {
+        return Ok(CommitSignature::default());
+    }
+    let format = if headers.contains("-----BEGIN SSH SIGNATURE-----") {
+        "SSH"
+    } else if headers.contains("-----BEGIN PGP SIGNATURE-----") {
+        "OpenPGP"
+    } else if headers.contains("-----BEGIN SIGNED MESSAGE-----") {
+        "X.509"
+    } else {
+        "不明"
+    };
+    let mut result = CommitSignature {
+        status: SignatureStatus::Unverifiable,
+        format: format.into(),
+        ..Default::default()
+    };
+    let output = command(
+        path,
+        &[
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--format=%G?%x00%GS%x00%GK%x00%GF%x00%GP%x00%GT%x00%GG",
+            oid,
+        ],
+    )
+    .env("LC_ALL", "C")
+    .output()?;
+    if output.status.success() {
+        let decoded = String::from_utf8_lossy(&output.stdout);
+        let fields: Vec<_> = decoded.splitn(7, '\0').collect();
+        if fields.len() == 7 {
+            result.status = match fields[0].trim() {
+                "G" => SignatureStatus::Verified,
+                "U" => SignatureStatus::Untrusted,
+                "B" => SignatureStatus::Bad,
+                "X" => SignatureStatus::ExpiredSignature,
+                "Y" => SignatureStatus::ExpiredKey,
+                "R" => SignatureStatus::RevokedKey,
+                _ => SignatureStatus::Unverifiable,
+            };
+            result.signer = fields[1].trim().into();
+            result.key = fields[2].trim().into();
+            result.fingerprint = fields[3].trim().into();
+            result.primary_fingerprint = fields[4].trim().into();
+            result.trust = fields[5].trim().into();
+            result.details = fields[6].trim().into();
+        }
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    // SSH verification can return %G?=B even when Git cannot start the
+    // configured verifier. That is a tool failure, not a bad signature.
+    if error.lines().any(|line| {
+        line.starts_with("fatal: cannot exec ")
+            || line.starts_with("error: cannot run ")
+            || line.starts_with("error: cannot spawn ")
+    }) {
+        result.status = SignatureStatus::Unverifiable;
+    }
+    if !error.trim().is_empty() && !result.details.contains(error.trim()) {
+        if !result.details.is_empty() {
+            result.details.push('\n');
+        }
+        result.details.push_str(error.trim());
+    }
+    Ok(result)
 }
 
 fn command(path: &Path, args: &[&str]) -> Command {
@@ -346,6 +483,8 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
         return Ok(Detail {
             commit: Commit::default(),
             files: status(path)?,
+            signature: None,
+            message: String::new(),
         });
     }
     let oid = match selection {
@@ -413,7 +552,20 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
             }
         }
     }
-    Ok(Detail { commit, files })
+    let signature = Some(
+        signature(path, &commit.oid).unwrap_or_else(|e| CommitSignature {
+            status: SignatureStatus::Unknown,
+            details: e.to_string(),
+            ..Default::default()
+        }),
+    );
+    let message = text(path, &["show", "-s", "--format=%B", &commit.oid])?;
+    Ok(Detail {
+        commit,
+        files,
+        signature,
+        message,
+    })
 }
 
 pub fn patch(
@@ -608,6 +760,11 @@ pub enum Operation {
     Stage(String),
     Unstage(String),
     Commit(String),
+    AmendMessage {
+        expected_head: String,
+        expected_branch: String,
+        message: String,
+    },
     Stash,
     PopStash,
     ApplyStash(String),
@@ -671,6 +828,11 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
             }
             text(path, &["commit", "-m", message])
         }
+        Operation::AmendMessage {
+            expected_head,
+            expected_branch,
+            message,
+        } => amend_message(path, expected_head, expected_branch, message),
         Operation::Stash => text(
             path,
             &[
@@ -869,6 +1031,70 @@ fn delete_branch(path: &Path, name: &str, remote: bool, expected_oid: &str) -> R
     }
 }
 
+fn amend_message(
+    path: &Path,
+    expected_head: &str,
+    expected_branch: &str,
+    message: &str,
+) -> Result<String> {
+    use std::io::Write;
+    if message.trim().is_empty()
+        || message
+            .lines()
+            .next()
+            .is_none_or(|line| line.trim().is_empty())
+    {
+        bail!("コミットメッセージの件名を入力してください");
+    }
+    let branch =
+        text(path, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_else(|_| "detached HEAD".into());
+    if text(path, &["rev-parse", "HEAD"])? != expected_head || branch != expected_branch {
+        bail!("HEADまたはブランチが変わりました。更新してから編集し直してください");
+    }
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ] {
+        let marker = text(path, &["rev-parse", "--git-path", marker])?;
+        if path.join(marker).exists() {
+            bail!("進行中のGit操作を完了してからメッセージを編集してください");
+        }
+    }
+    // --only with --amend and no paths reuses HEAD's tree and leaves staged
+    // changes out of the commit. Git retains author/parents and applies its
+    // existing signing and hook configuration to the replacement commit.
+    let mut child = command(
+        path,
+        &[
+            "commit",
+            "--amend",
+            "--only",
+            "--allow-empty",
+            "--cleanup=verbatim",
+            "-F",
+            "-",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("コミットメッセージを渡せませんでした")?
+        .write_all(message.as_bytes())?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim_end().into())
+}
+
 fn cherry_pick_in_progress(path: &Path) -> bool {
     text(path, &["rev-parse", "--git-path", "CHERRY_PICK_HEAD"])
         .is_ok_and(|marker| path.join(marker).exists())
@@ -983,6 +1209,227 @@ mod tests {
         std::fs::write(path.join(file), content).unwrap();
         operate(path, &Operation::Stage(file.into())).unwrap();
         operate(path, &Operation::Commit(message.into())).unwrap();
+    }
+
+    #[test]
+    fn amend_message_preserves_committed_tree_index_worktree_and_author() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "a", "base\n", "base");
+        commit(p, "b", "original\n", "old subject\n\nold body");
+        let head = load(p).unwrap().head;
+        let tree = text(p, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let author_and_parents =
+            text(p, &["show", "-s", "--format=%an%n%ae%n%aI%n%P", "HEAD"]).unwrap();
+        std::fs::write(p.join("a"), "staged\n").unwrap();
+        operate(p, &Operation::Stage("a".into())).unwrap();
+        let index = text(p, &["write-tree"]).unwrap();
+        std::fs::write(p.join("a"), "unstaged\n").unwrap();
+        std::fs::write(p.join("untracked"), "keep\n").unwrap();
+        let message = "fix: 日本語の件名\n\n本文の1行目\n本文の2行目";
+        operate(
+            p,
+            &Operation::AmendMessage {
+                expected_head: head.clone(),
+                expected_branch: "main".into(),
+                message: message.into(),
+            },
+        )
+        .unwrap();
+        let repo = load(p).unwrap();
+        assert_ne!(repo.head, head);
+        assert_eq!(text(p, &["rev-parse", "HEAD^{tree}"]).unwrap(), tree);
+        assert_eq!(text(p, &["write-tree"]).unwrap(), index);
+        assert_eq!(
+            text(p, &["show", "-s", "--format=%an%n%ae%n%aI%n%P", "HEAD"]).unwrap(),
+            author_and_parents
+        );
+        assert_eq!(std::fs::read_to_string(p.join("a")).unwrap(), "unstaged\n");
+        assert_eq!(
+            std::fs::read_to_string(p.join("untracked")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(
+            detail(p, &Selection::Commit(repo.head)).unwrap().message,
+            message
+        );
+    }
+
+    #[test]
+    fn amend_message_rejects_stale_head_branch_empty_subject_and_in_progress_operations() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "a", "base\n", "base");
+        let old = load(p).unwrap().head;
+        let amend = |head: &str, message: &str| Operation::AmendMessage {
+            expected_head: head.into(),
+            expected_branch: "main".into(),
+            message: message.into(),
+        };
+        run(p, &["switch", "-c", "other"]).unwrap();
+        assert!(operate(p, &amend(&old, "changed")).is_err());
+        operate(p, &Operation::Checkout("main".into())).unwrap();
+        commit(p, "a", "new\n", "external");
+        let current = load(p).unwrap().head;
+        assert!(operate(p, &amend(&old, "changed")).is_err());
+        assert!(operate(p, &amend(&current, "\nbody only")).is_err());
+        let marker = text(p, &["rev-parse", "--git-path", "MERGE_HEAD"]).unwrap();
+        std::fs::write(p.join(&marker), &old).unwrap();
+        assert!(operate(p, &amend(&current, "changed")).is_err());
+        std::fs::remove_file(p.join(marker)).unwrap();
+        assert_eq!(load(p).unwrap().head, current);
+    }
+
+    #[test]
+    fn amend_message_supports_root_and_merge_commits_without_changing_parents() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "a", "base\n", "root");
+        for message in ["root renamed", "merge renamed"] {
+            let before = load(p).unwrap().head;
+            let parents = text(p, &["show", "-s", "--format=%P", "HEAD"]).unwrap();
+            operate(
+                p,
+                &Operation::AmendMessage {
+                    expected_head: before,
+                    expected_branch: "main".into(),
+                    message: message.into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                text(p, &["show", "-s", "--format=%P", "HEAD"]).unwrap(),
+                parents
+            );
+            if parents.is_empty() {
+                run(p, &["switch", "-c", "feature"]).unwrap();
+                commit(p, "feature", "feature\n", "feature");
+                operate(p, &Operation::Checkout("main".into())).unwrap();
+                run(p, &["merge", "--no-ff", "feature", "-m", "merge"]).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn unsigned_commit_and_working_tree_have_distinct_signature_states() {
+        let d = fixture();
+        let p = d.path();
+        commit(
+            p,
+            "a",
+            "base\n",
+            "unsigned\n\ngpgsig -----BEGIN SSH SIGNATURE-----",
+        );
+        let selection = Selection::Commit(load(p).unwrap().head);
+        let signature = detail(p, &selection).unwrap().signature.unwrap();
+        assert_eq!(signature.status, SignatureStatus::Unsigned);
+        assert!(signature.signer.is_empty());
+        assert!(detail(p, &Selection::Working).unwrap().signature.is_none());
+    }
+
+    #[test]
+    fn ssh_signatures_report_verification_trust_failures_and_tampering() {
+        let d = fixture();
+        let p = d.path();
+        let keys = tempfile::tempdir().unwrap();
+        let key = keys.path().join("signing-key");
+        let allowed = keys.path().join("allowed-signers");
+        let generated = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(generated.status.success());
+        let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+        let trusted = format!("test@example.invalid namespaces=\"git\" {public}");
+        std::fs::write(&allowed, &trusted).unwrap();
+        for (name, value) in [
+            ("gpg.format", "ssh"),
+            ("gpg.ssh.program", "ssh-keygen"),
+            ("commit.gpgsign", "true"),
+            ("user.signingkey", key.to_str().unwrap()),
+            ("gpg.ssh.allowedSignersFile", allowed.to_str().unwrap()),
+        ] {
+            run(p, &["config", name, value]).unwrap();
+        }
+        commit(p, "a", "signed\n", "signed subject");
+        let oid = load(p).unwrap().head;
+        let signed = detail(p, &Selection::Commit(oid.clone()))
+            .unwrap()
+            .signature
+            .unwrap();
+        assert_eq!(signed.status, SignatureStatus::Verified);
+        assert_eq!(signed.format, "SSH");
+        assert_eq!(signed.signer, "test@example.invalid");
+        assert!(signed.fingerprint.starts_with("SHA256:"));
+        assert!(!signed.details.is_empty());
+
+        std::fs::write(&allowed, "").unwrap();
+        let untrusted = signature(p, &oid).unwrap();
+        assert_ne!(untrusted.status, SignatureStatus::Unsigned);
+        assert_ne!(untrusted.status, SignatureStatus::Verified);
+        std::fs::write(&allowed, trusted).unwrap();
+
+        let raw = text(p, &["cat-file", "commit", &oid]).unwrap();
+        let tampered = keys.path().join("tampered-commit");
+        std::fs::write(
+            &tampered,
+            raw.replace("signed subject", "tampered subject") + "\n",
+        )
+        .unwrap();
+        let tampered_oid = text(
+            p,
+            &[
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                tampered.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            signature(p, &tampered_oid).unwrap().status,
+            SignatureStatus::Bad
+        );
+
+        run(
+            p,
+            &[
+                "config",
+                "gpg.ssh.program",
+                keys.path().join("missing-verifier").to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let unavailable = detail(p, &Selection::Commit(oid))
+            .unwrap()
+            .signature
+            .unwrap();
+        assert_eq!(
+            unavailable.status,
+            SignatureStatus::Unverifiable,
+            "{unavailable:?}"
+        );
+        assert_eq!(unavailable.format, "SSH");
+        assert!(!unavailable.details.is_empty());
+        run(p, &["config", "gpg.ssh.program", "ssh-keygen"]).unwrap();
+        let old = load(p).unwrap().head;
+        operate(
+            p,
+            &Operation::AmendMessage {
+                expected_head: old.clone(),
+                expected_branch: "main".into(),
+                message: "signed amended subject\n\n本文".into(),
+            },
+        )
+        .unwrap();
+        let amended = load(p).unwrap().head;
+        assert_ne!(amended, old);
+        assert_eq!(
+            signature(p, &amended).unwrap().status,
+            SignatureStatus::Verified
+        );
     }
 
     #[test]
