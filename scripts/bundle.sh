@@ -11,6 +11,7 @@ app="dist/Nekora.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "target/$profile/nekora" "$app/Contents/MacOS/Nekora"
 cp packaging/Info.plist "$app/Contents/Info.plist"
+cp packaging/Nekora.icns "$app/Contents/Resources/Nekora.icns"
 cp LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
 cp -R licenses "$app/Contents/Resources/"
 # Development bundles are ad-hoc signed. Distribution needs a Developer ID and notarization.

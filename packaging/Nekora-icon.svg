@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Nekora app icon</title>
+  <desc id="desc">Minimal mint-green cat face with Git branching whiskers against dark graphite rounded square.</desc>
+  <rect x="0" y="0" width="1024" height="1024" rx="210" fill="#12171B"/>
+  <g fill="none" stroke="#79F5C5" stroke-width="27" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Cat ears, cheeks, and chin -->
+    <path d="M 260 598 Q 251 567 261 518 L 263 444 Q 247 394 264 303 Q 274 252 296 255 Q 335 261 426 335 Q 511 309 597 335 Q 686 258 725 255 Q 753 253 761 310 Q 773 397 758 446 L 759 521 Q 771 568 760 601"/>
+    <!-- Smiling eyes -->
+    <path d="M 365 531 Q 407 488 448 530"/>
+    <path d="M 578 530 Q 618 489 661 531"/>
+    <!-- Tiny nose -->
+    <path d="M 498 592 Q 512 586 526 592 Q 522 607 512 610 Q 502 606 498 592 Z" fill="#79F5C5" stroke="none"/>
+    <!-- Smile/chin: short smile curves and broad mouth -->
+    <path d="M 337 694 Q 509 846 686 694"/>
+    <!-- Whisker branch network on left -->
+    <path d="M 361 614 L 265 613 L 214 567"/>
+    <path d="M 361 660 L 280 659 L 169 659"/>
+    <path d="M 280 659 L 210 729"/>
+    <!-- Whisker branch network on right -->
+    <path d="M 663 614 L 759 613 L 810 567"/>
+    <path d="M 663 660 L 744 659 L 855 659"/>
+    <path d="M 744 659 L 814 729"/>
+    <!-- Commit circles -->
+    <circle cx="195" cy="551" r="27" fill="#12171B"/>
+    <circle cx="150" cy="659" r="27" fill="#12171B"/>
+    <circle cx="191" cy="748" r="27" fill="#12171B"/>
+    <circle cx="829" cy="551" r="27" fill="#12171B"/>
+    <circle cx="874" cy="659" r="27" fill="#12171B"/>
+    <circle cx="833" cy="748" r="27" fill="#12171B"/>
+  </g>
+</svg>

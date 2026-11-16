@@ -112,6 +112,12 @@ open dist/Nekora.app
 
 スクロールなどの操作感を確認するときは、最適化を有効にする `sh scripts/bundle.sh`（release）を使ってください。
 
+アプリアイコンの元データは `packaging/Nekora-icon.svg` です。SVGを変更した場合は、次のコマンドで16〜1024 pxの画像を含む `packaging/Nekora.icns` を再生成してからビルドします。
+
+```sh
+swift scripts/generate-icon.swift packaging/Nekora-icon.svg packaging/Nekora.icns
+```
+
 生成する `.app` はローカル開発用のアドホック署名です。配布にはDeveloper ID署名と公証が必要です。
 
 ## 構成
