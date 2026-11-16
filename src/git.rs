@@ -18,21 +18,18 @@ pub struct Commit {
     pub refs: Vec<String>,
     pub stash: Option<String>,
 }
-
 #[derive(Clone, Debug)]
 pub struct Branch {
     pub name: String,
     pub oid: String,
     pub remote: bool,
 }
-
 #[derive(Clone, Debug)]
 pub struct Stash {
     pub name: String,
     pub oid: String,
     pub subject: String,
 }
-
 #[derive(Clone, Debug, Default)]
 pub struct Worktree {
     pub path: PathBuf,
@@ -42,7 +39,6 @@ pub struct Worktree {
     pub main: bool,
     pub prunable: bool,
 }
-
 #[derive(Clone, Debug, Default)]
 pub struct FileChange {
     pub path: String,
@@ -54,7 +50,69 @@ pub struct FileChange {
     pub unstaged: bool,
     pub stash_untracked: bool,
 }
-
+impl FileChange {
+    pub fn conflicted(&self) -> bool {
+        self.status.contains('U') || matches!(self.status.as_str(), "AA" | "DD")
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Hunk {
+    pub header: String,
+    pub preview: String,
+    start: usize,
+    end: usize,
+}
+#[derive(Clone, Debug, Default)]
+pub struct HunkPatch {
+    pub patch: String,
+    pub hunks: Vec<Hunk>,
+}
+impl HunkPatch {
+    fn parse(patch: String) -> Self {
+        let mut hunks: Vec<Hunk> = Vec::new();
+        let mut offset = 0;
+        for line in patch.split_inclusive('\n') {
+            if line.starts_with("diff --git ") && !hunks.is_empty() {
+                // Each request is restricted to one literal file, without rename detection.
+                return Self {
+                    patch,
+                    hunks: Vec::new(),
+                };
+            }
+            if line.starts_with("@@ ") {
+                if let Some(hunk) = hunks.last_mut() {
+                    hunk.end = offset;
+                }
+                hunks.push(Hunk {
+                    header: line.trim_end().into(),
+                    preview: String::new(),
+                    start: offset,
+                    end: 0,
+                });
+            } else if let Some(hunk) = hunks.last_mut()
+                && (line.starts_with('+') || line.starts_with('-'))
+                && hunk.preview.lines().count() < 3
+            {
+                hunk.preview
+                    .extend(line.trim_end_matches('\n').chars().take(120));
+                hunk.preview.push('\n');
+            }
+            offset += line.len();
+        }
+        if let Some(hunk) = hunks.last_mut() {
+            hunk.end = patch.len();
+        }
+        Self { patch, hunks }
+    }
+    fn selected(&self, index: usize) -> Result<String> {
+        let hunk = self.hunks.get(index).context("Hunkが見つかりません")?;
+        Ok(format!(
+            "{}{}",
+            &self.patch[..self.hunks[0].start],
+            &self.patch[hunk.start..hunk.end]
+        ))
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Repository {
     pub path: PathBuf,
@@ -70,14 +128,12 @@ pub struct Repository {
     pub remotes: Vec<String>,
     pub cherry_pick_in_progress: bool,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
     Commit(String),
     Working,
     Stash(String),
 }
-
 #[derive(Clone, Debug)]
 pub struct Detail {
     pub commit: Commit,
@@ -98,7 +154,6 @@ pub enum SignatureStatus {
     Unverifiable,
     Unknown,
 }
-
 impl SignatureStatus {
     pub fn label(self) -> &'static str {
         match self {
@@ -126,7 +181,6 @@ pub struct CommitSignature {
     pub trust: String,
     pub details: String,
 }
-
 impl Default for CommitSignature {
     fn default() -> Self {
         Self {
@@ -241,7 +295,6 @@ fn command(path: &Path, args: &[&str]) -> Command {
     }
     c
 }
-
 pub fn run(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = command(path, args)
         .output()
@@ -251,17 +304,14 @@ pub fn run(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     }
     Ok(output.stdout)
 }
-
 fn text(path: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&run(path, args)?)
         .trim_end()
         .to_string())
 }
-
 fn has_head(path: &Path) -> bool {
     run(path, &["rev-parse", "--verify", "HEAD"]).is_ok()
 }
-
 fn commits(path: &Path, args: &[&str]) -> Result<Vec<Commit>> {
     let raw = run(path, args)?;
     let fields: Vec<_> = raw.split(|c| *c == 0).collect();
@@ -286,7 +336,6 @@ fn commits(path: &Path, args: &[&str]) -> Result<Vec<Commit>> {
     }
     Ok(result)
 }
-
 const FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%b%x00%D%x00";
 
 fn stashes(path: &Path) -> Result<Vec<Stash>> {
@@ -476,6 +525,13 @@ pub fn load(path: &Path) -> Result<Repository> {
         }
     }
     let changes = status(&path)?;
+    // A dirty checkout may be older than the latest 500 commits on other refs.
+    // Keep its actual HEAD available so the WIP node can connect to it.
+    let log = if !changes.is_empty() && !head.is_empty() && !log.iter().any(|c| c.oid == head) {
+        history_at(&path, &head)?
+    } else {
+        log
+    };
     let remotes = text(&path, &["remote"])?
         .lines()
         .map(str::to_owned)
@@ -528,7 +584,6 @@ fn worktrees(path: &Path) -> Result<Vec<Worktree>> {
     }
     Ok(worktrees)
 }
-
 pub fn status(path: &Path) -> Result<Vec<FileChange>> {
     let raw = run(
         path,
@@ -558,7 +613,6 @@ pub fn status(path: &Path) -> Result<Vec<FileChange>> {
     }
     Ok(files)
 }
-
 pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
     if *selection == Selection::Working {
         return Ok(Detail {
@@ -648,7 +702,6 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
         message,
     })
 }
-
 pub fn patch(
     path: &Path,
     selection: &Selection,
@@ -657,7 +710,6 @@ pub fn patch(
 ) -> Result<String> {
     patch_with_context(path, selection, file, staged, 5)
 }
-
 pub fn patch_with_context(
     path: &Path,
     selection: &Selection,
@@ -667,7 +719,7 @@ pub fn patch_with_context(
 ) -> Result<String> {
     let unified = format!("--unified={context}");
     if *selection == Selection::Working {
-        if file.status == "??" {
+        if file.status == "??" && !staged {
             let metadata = std::fs::symlink_metadata(path.join(&file.path))?;
             if metadata.file_type().is_symlink() {
                 return Ok("シンボリックリンク（未追跡）".into());
@@ -737,13 +789,97 @@ pub fn patch_with_context(
         ],
     )
 }
-
 fn limited_patch(path: &Path, args: &[&str]) -> Result<String> {
     let bytes = run(path, args)?;
     if bytes.len() > 2_000_000 {
         return Ok("大きな差分のためプレビューを省略しました（2 MB以上）。".into());
     }
     Ok(String::from_utf8_lossy(&bytes).into())
+}
+
+/// Canonical, independently selectable hunks, unaffected by the preview mode.
+pub fn hunk_patch(path: &Path, file: &FileChange, staged: bool) -> Result<HunkPatch> {
+    let current = status(path)?
+        .into_iter()
+        .find(|f| f.path == file.path)
+        .context("変更ファイルが見つかりません。更新してください")?;
+    if current.conflicted() {
+        return Ok(HunkPatch::default());
+    }
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--unified=5",
+    ];
+    if current.status == "??" {
+        if staged {
+            return Ok(HunkPatch::default());
+        }
+        args.extend(["--no-index", "--", "/dev/null", &file.path]);
+    } else {
+        if staged {
+            args.push("--cached");
+        }
+        args.extend(["--", &file.path]);
+    }
+    let output = command(path, &args).output()?;
+    if !output.status.success() && !(current.status == "??" && output.status.code() == Some(1)) {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    if output.stdout.len() > 2_000_000 {
+        return Ok(HunkPatch::default());
+    }
+    // Invalid UTF-8 cannot be round-tripped safely as an apply patch.
+    let Ok(patch) = String::from_utf8(output.stdout) else {
+        return Ok(HunkPatch::default());
+    };
+    Ok(HunkPatch::parse(patch))
+}
+
+fn apply_hunk(
+    path: &Path,
+    file: &FileChange,
+    staged: bool,
+    expected: &str,
+    index: usize,
+) -> Result<String> {
+    let current = hunk_patch(path, file, staged)?;
+    if current.patch != expected {
+        bail!("差分が変更されました。更新してHunkを選び直してください");
+    }
+    let patch = current.selected(index)?;
+    let mut args = vec!["apply", "--cached", "--whitespace=nowarn"];
+    if staged {
+        args.push("--reverse");
+    }
+    args.push("-");
+    let mut child = command(path, &args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    use std::io::Write;
+    let write_result = child
+        .stdin
+        .take()
+        .context("Gitへ差分を送信できません")?
+        .write_all(patch.as_bytes());
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    write_result?;
+    Ok(if staged {
+        "Hunkのステージを解除しました"
+    } else {
+        "Hunkをステージしました"
+    }
+    .into())
 }
 
 /// A single app-created commit. Both directions preserve the index and worktree.
@@ -852,6 +988,12 @@ pub enum Operation {
     AbortCherryPick,
     Stage(String),
     Unstage(String),
+    ApplyHunk {
+        file: FileChange,
+        staged: bool,
+        expected: String,
+        index: usize,
+    },
     Commit(String),
     AmendMessage {
         expected_head: String,
@@ -864,7 +1006,6 @@ pub enum Operation {
     Undo(CommitEdit),
     Redo(CommitEdit),
 }
-
 pub fn operate(path: &Path, op: &Operation) -> Result<String> {
     match op {
         Operation::Fetch => text(path, &["fetch", "--all"]),
@@ -908,14 +1049,14 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
             }
             text(path, &["cherry-pick", "--abort"])
         }
-        Operation::Stage(file) => text(path, &["add", "--", file]),
-        Operation::Unstage(file) => {
-            if has_head(path) {
-                text(path, &["restore", "--staged", "--", file])
-            } else {
-                text(path, &["rm", "--cached", "--", file])
-            }
-        }
+        Operation::Stage(file) => stage_file(path, file, false),
+        Operation::Unstage(file) => stage_file(path, file, true),
+        Operation::ApplyHunk {
+            file,
+            staged,
+            expected,
+            index,
+        } => apply_hunk(path, file, *staged, expected, *index),
         Operation::Commit(message) => {
             if message.trim().is_empty() {
                 bail!("コミットメッセージを入力してください");
@@ -942,6 +1083,25 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
         Operation::Undo(edit) => restore_commit(path, edit, false),
         Operation::Redo(edit) => restore_commit(path, edit, true),
     }
+}
+
+fn stage_file(path: &Path, file: &str, unstage: bool) -> Result<String> {
+    let current = status(path)?
+        .into_iter()
+        .find(|f| f.path == file)
+        .context("変更ファイルが見つかりません。更新してください")?;
+    let mut args = if !unstage {
+        vec!["add", "--"]
+    } else if has_head(path) {
+        vec!["restore", "--staged", "--"]
+    } else {
+        vec!["rm", "--cached", "-f", "--"]
+    };
+    args.push(file);
+    if let Some(old) = &current.old_path {
+        args.push(old);
+    }
+    text(path, &args)
 }
 
 fn resolve_commit(path: &Path, revision: &str) -> Result<String> {
@@ -1310,7 +1470,6 @@ pub struct DiffLine {
     pub kind: char,
     pub text: String,
 }
-
 pub fn diff_lines(patch: &str) -> Vec<DiffLine> {
     let (mut old, mut new) = (0, 0);
     let mut in_hunk = false;
@@ -1389,11 +1548,179 @@ mod tests {
         run(d.path(), &["config", "commit.gpgsign", "false"]).unwrap();
         d
     }
-
     fn commit(path: &Path, file: &str, content: &str, message: &str) {
         std::fs::write(path.join(file), content).unwrap();
         operate(path, &Operation::Stage(file.into())).unwrap();
         operate(path, &Operation::Commit(message.into())).unwrap();
+    }
+
+    fn apply_test_hunk(path: &Path, name: &str, staged: bool, index: usize) {
+        let file = status(path)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.path == name)
+            .unwrap();
+        let patch = hunk_patch(path, &file, staged).unwrap();
+        operate(
+            path,
+            &Operation::ApplyHunk {
+                file,
+                staged,
+                expected: patch.patch,
+                index,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn staging_and_unstaging_individual_hunks_preserves_other_changes_and_worktree() {
+        let d = fixture();
+        let p = d.path();
+        let base = (1..=70).map(|i| format!("line {i}\n")).collect::<String>();
+        commit(p, "a", &base, "base");
+        let changed = base
+            .replace("line 3\n", "first\nextra\n")
+            .replace("line 35\n", "middle\n")
+            .replace("line 65\n", "last\n");
+        std::fs::write(p.join("a"), &changed).unwrap();
+        let file = status(p).unwrap().remove(0);
+        assert_eq!(hunk_patch(p, &file, false).unwrap().hunks.len(), 3);
+        apply_test_hunk(p, "a", false, 1);
+        let middle = base.replace("line 35\n", "middle\n");
+        assert_eq!(run(p, &["show", ":a"]).unwrap(), middle.as_bytes());
+        apply_test_hunk(p, "a", false, 0);
+        assert_eq!(
+            run(p, &["show", ":a"]).unwrap(),
+            middle.replace("line 3\n", "first\nextra\n").as_bytes()
+        );
+        apply_test_hunk(p, "a", true, 1);
+        assert_eq!(
+            run(p, &["show", ":a"]).unwrap(),
+            base.replace("line 3\n", "first\nextra\n").as_bytes()
+        );
+        assert_eq!(std::fs::read_to_string(p.join("a")).unwrap(), changed);
+        let f = status(p).unwrap().remove(0);
+        assert!(f.staged && f.unstaged);
+    }
+
+    #[test]
+    fn hunk_staging_handles_quoted_untracked_paths_and_missing_final_newline() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "base", "base\n", "base");
+        let name = "日本語 [file] \"quote\"\t.txt";
+        std::fs::write(p.join(name), "追加\nno final newline").unwrap();
+        apply_test_hunk(p, name, false, 0);
+        assert_eq!(
+            run(p, &["show", &format!(":{name}")]).unwrap(),
+            "追加\nno final newline".as_bytes()
+        );
+        apply_test_hunk(p, name, true, 0);
+        assert_eq!(status(p).unwrap()[0].status, "??");
+        assert_eq!(
+            std::fs::read(p.join(name)).unwrap(),
+            "追加\nno final newline".as_bytes()
+        );
+    }
+
+    #[test]
+    fn hunk_staging_rejects_stale_diff_and_invalid_selection_without_changing_index() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "a", "base\n", "base");
+        std::fs::write(p.join("a"), "first\n").unwrap();
+        let file = status(p).unwrap().remove(0);
+        let snapshot = hunk_patch(p, &file, false).unwrap();
+        let tree = text(p, &["write-tree"]).unwrap();
+        assert!(
+            operate(
+                p,
+                &Operation::ApplyHunk {
+                    file: file.clone(),
+                    staged: false,
+                    expected: snapshot.patch.clone(),
+                    index: 99
+                }
+            )
+            .is_err()
+        );
+        std::fs::write(p.join("a"), "second\n").unwrap();
+        assert!(
+            operate(
+                p,
+                &Operation::ApplyHunk {
+                    file,
+                    staged: false,
+                    expected: snapshot.patch,
+                    index: 0
+                }
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("差分が変更")
+        );
+        assert_eq!(text(p, &["write-tree"]).unwrap(), tree);
+        assert_eq!(std::fs::read_to_string(p.join("a")).unwrap(), "second\n");
+    }
+
+    #[test]
+    fn initial_commit_and_deletion_support_staging_without_touching_worktree() {
+        let d = fixture();
+        let p = d.path();
+        std::fs::write(p.join("a"), "first\n").unwrap();
+        apply_test_hunk(p, "a", false, 0);
+        std::fs::write(p.join("a"), "later\n").unwrap();
+        operate(p, &Operation::Unstage("a".into())).unwrap();
+        assert_eq!(status(p).unwrap()[0].status, "??");
+        apply_test_hunk(p, "a", false, 0);
+        operate(p, &Operation::Commit("最初のコミット\n\n本文".into())).unwrap();
+        assert_eq!(
+            text(p, &["show", "-s", "--format=%B", "HEAD"]).unwrap(),
+            "最初のコミット\n\n本文"
+        );
+        std::fs::remove_file(p.join("a")).unwrap();
+        apply_test_hunk(p, "a", false, 0);
+        assert!(status(p).unwrap()[0].staged);
+        apply_test_hunk(p, "a", true, 0);
+        assert!(!p.join("a").exists());
+        assert_eq!(run(p, &["show", ":a"]).unwrap(), b"later\n");
+    }
+
+    #[test]
+    fn commit_uses_only_staged_content_and_binary_files_use_whole_file_actions() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "a", "base\n", "base");
+        std::fs::write(p.join("a"), "staged\n").unwrap();
+        operate(p, &Operation::Stage("a".into())).unwrap();
+        std::fs::write(p.join("a"), "working\n").unwrap();
+        std::fs::write(p.join("binary"), [0, 1, 255]).unwrap();
+        let file = status(p)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.path == "binary")
+            .unwrap();
+        assert!(hunk_patch(p, &file, false).unwrap().hunks.is_empty());
+        operate(p, &Operation::Stage("binary".into())).unwrap();
+        operate(p, &Operation::Commit("staged only".into())).unwrap();
+        assert_eq!(run(p, &["show", "HEAD:a"]).unwrap(), b"staged\n");
+        assert_eq!(std::fs::read(p.join("a")).unwrap(), b"working\n");
+        assert_eq!(run(p, &["show", "HEAD:binary"]).unwrap(), [0, 1, 255]);
+        assert_eq!(status(p).unwrap()[0].status, " M");
+    }
+
+    #[test]
+    fn unstage_rename_restores_both_index_paths_and_keeps_renamed_worktree_file() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "old", "content\n", "base");
+        run(p, &["mv", "old", "new"]).unwrap();
+        operate(p, &Operation::Unstage("new".into())).unwrap();
+        assert_eq!(run(p, &["show", ":old"]).unwrap(), b"content\n");
+        assert!(run(p, &["show", ":new"]).is_err());
+        assert!(!p.join("old").exists());
+        assert_eq!(std::fs::read(p.join("new")).unwrap(), b"content\n");
     }
 
     #[test]
@@ -1616,7 +1943,6 @@ mod tests {
             SignatureStatus::Verified
         );
     }
-
     #[test]
     fn cherry_pick_applies_a_selected_commit_without_switching_branch() {
         let d = fixture();
@@ -2004,7 +2330,6 @@ mod tests {
             latest
         );
     }
-
     #[test]
     fn graph_history_includes_detached_worktree_heads_without_duplicate_commits() {
         let d = fixture();
@@ -2488,6 +2813,9 @@ mod tests {
         assert!(history_at(p, "missing-ref").is_err());
         operate(p, &Operation::Checkout("old".into())).unwrap();
         std::fs::write(p.join("saved.txt"), "old stash\n").unwrap();
+        let dirty_old = load(p).unwrap();
+        assert_eq!(dirty_old.head, target);
+        assert!(dirty_old.commits.iter().any(|c| c.oid == target));
         operate(p, &Operation::Stash).unwrap();
         operate(p, &Operation::Checkout("main".into())).unwrap();
         let repo = load(p).unwrap();
@@ -2505,7 +2833,6 @@ mod tests {
         assert!(snapshot < base);
         assert_eq!(history[snapshot].stash.as_deref(), Some("stash@{0}"));
     }
-
     #[test]
     fn empty_repository_and_initial_commit() {
         let d = fixture();
@@ -2537,7 +2864,6 @@ mod tests {
                 .contains("+こんにちは")
         );
     }
-
     #[test]
     fn literal_paths_staging_and_rename() {
         let d = fixture();
@@ -2577,7 +2903,6 @@ mod tests {
                 .contains("rename")
         );
     }
-
     #[test]
     fn graph_contains_all_stashes_once_and_omits_internal_snapshots() {
         let d = fixture();
@@ -2695,7 +3020,6 @@ mod tests {
         assert_eq!(load(p).unwrap().stashes.len(), 1, "apply must retain stash");
         assert_eq!(load(&wt).unwrap().path, wt.canonicalize().unwrap());
     }
-
     #[test]
     fn full_context_diff_keeps_unchanged_lines_and_header_like_content() {
         let d = fixture();
@@ -2742,7 +3066,6 @@ mod tests {
         let staged = patch_with_context(p, &Selection::Working, &file, true, 1_000_000).unwrap();
         assert_eq!(working, staged);
     }
-
     #[test]
     fn binary_untracked_and_diff_line_numbers() {
         let d = fixture();
@@ -2758,7 +3081,6 @@ mod tests {
         assert_eq!((lines[2].old, lines[2].new), (Some(5), None));
         assert_eq!((lines[3].old, lines[3].new), (None, Some(5)));
     }
-
     #[test]
     fn local_remote_fetch_pull_push() {
         let d = fixture();
