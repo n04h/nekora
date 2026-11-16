@@ -125,3 +125,9 @@ open dist/Nekora.app
 - `assets/icons`: Figmaから取得したLucide SVG
 
 ライセンスと出典: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+
+## GitHub Actions
+
+`main` へのPush、`main` 向けのPull Request、手動実行で、macOS上のフォーマット確認・Clippy・全テスト・リリースアプリのビルドを実行します。Metal Toolchainを必要に応じて準備し、Rustの依存関係とビルド結果をキャッシュします。
+
+成功した実行のArtifactsから `Nekora-macos-arm64` をダウンロードできます。ZIPを展開するとApple Silicon向けの `Nekora.app` が入っています。保持期間は14日です。アプリは開発用のad-hoc署名で、Developer IDによる署名・公証は含みません。
