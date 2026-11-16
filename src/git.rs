@@ -17,24 +17,28 @@ pub struct Commit {
     pub body: String,
     pub refs: Vec<String>,
 }
+
 #[derive(Clone, Debug)]
 pub struct Branch {
     pub name: String,
     pub oid: String,
     pub remote: bool,
 }
+
 #[derive(Clone, Debug)]
 pub struct Stash {
     pub name: String,
     pub oid: String,
     pub subject: String,
 }
+
 #[derive(Clone, Debug, Default)]
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
     pub locked: bool,
 }
+
 #[derive(Clone, Debug, Default)]
 pub struct FileChange {
     pub path: String,
@@ -46,6 +50,7 @@ pub struct FileChange {
     pub unstaged: bool,
     pub stash_untracked: bool,
 }
+
 #[derive(Clone, Debug)]
 pub struct Repository {
     pub path: PathBuf,
@@ -59,13 +64,16 @@ pub struct Repository {
     pub worktrees: Vec<Worktree>,
     pub changes: Vec<FileChange>,
     pub remotes: Vec<String>,
+    pub cherry_pick_in_progress: bool,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
     Commit(String),
     Working,
     Stash(String),
 }
+
 #[derive(Clone, Debug)]
 pub struct Detail {
     pub commit: Commit,
@@ -92,6 +100,7 @@ fn command(path: &Path, args: &[&str]) -> Command {
     }
     c
 }
+
 pub fn run(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = command(path, args)
         .output()
@@ -101,14 +110,17 @@ pub fn run(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     }
     Ok(output.stdout)
 }
+
 fn text(path: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&run(path, args)?)
         .trim_end()
         .to_string())
 }
+
 fn has_head(path: &Path) -> bool {
     run(path, &["rev-parse", "--verify", "HEAD"]).is_ok()
 }
+
 fn commits(path: &Path, args: &[&str]) -> Result<Vec<Commit>> {
     let raw = run(path, args)?;
     let fields: Vec<_> = raw.split(|c| *c == 0).collect();
@@ -132,6 +144,7 @@ fn commits(path: &Path, args: &[&str]) -> Result<Vec<Commit>> {
     }
     Ok(result)
 }
+
 const FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%b%x00%D%x00";
 
 /// Keep a bounded window of the same all-refs graph when a ref is older than
@@ -277,6 +290,7 @@ pub fn load(path: &Path) -> Result<Repository> {
         .lines()
         .map(str::to_owned)
         .collect();
+    let cherry_pick_in_progress = cherry_pick_in_progress(&path);
     Ok(Repository {
         name: path
             .file_name()
@@ -293,8 +307,10 @@ pub fn load(path: &Path) -> Result<Repository> {
         worktrees,
         changes,
         remotes,
+        cherry_pick_in_progress,
     })
 }
+
 pub fn status(path: &Path) -> Result<Vec<FileChange>> {
     let raw = run(
         path,
@@ -324,6 +340,7 @@ pub fn status(path: &Path) -> Result<Vec<FileChange>> {
     }
     Ok(files)
 }
+
 pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
     if *selection == Selection::Working {
         return Ok(Detail {
@@ -398,6 +415,7 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
     }
     Ok(Detail { commit, files })
 }
+
 pub fn patch(
     path: &Path,
     selection: &Selection,
@@ -406,6 +424,7 @@ pub fn patch(
 ) -> Result<String> {
     patch_with_context(path, selection, file, staged, 5)
 }
+
 pub fn patch_with_context(
     path: &Path,
     selection: &Selection,
@@ -485,6 +504,7 @@ pub fn patch_with_context(
         ],
     )
 }
+
 fn limited_patch(path: &Path, args: &[&str]) -> Result<String> {
     let bytes = run(path, args)?;
     if bytes.len() > 2_000_000 {
@@ -574,6 +594,17 @@ pub enum Operation {
     Pull,
     Push,
     Checkout(String),
+    CheckoutRemote(String),
+    UpdateLocalFromRemote(String),
+    DeleteBranch {
+        name: String,
+        remote: bool,
+        expected_oid: String,
+    },
+    CheckoutCommit(String),
+    CherryPick(String),
+    ContinueCherryPick,
+    AbortCherryPick,
     Stage(String),
     Unstage(String),
     Commit(String),
@@ -583,12 +614,49 @@ pub enum Operation {
     Undo(CommitEdit),
     Redo(CommitEdit),
 }
+
 pub fn operate(path: &Path, op: &Operation) -> Result<String> {
     match op {
         Operation::Fetch => text(path, &["fetch", "--all"]),
         Operation::Pull => text(path, &["pull", "--ff-only"]),
         Operation::Push => text(path, &["push"]),
         Operation::Checkout(name) => text(path, &["switch", "--", name]),
+        Operation::CheckoutRemote(name) => text(
+            path,
+            &["switch", "--track", "--", &format!("refs/remotes/{name}")],
+        ),
+        Operation::UpdateLocalFromRemote(name) => update_local_from_remote(path, name),
+        Operation::DeleteBranch {
+            name,
+            remote,
+            expected_oid,
+        } => delete_branch(path, name, *remote, expected_oid),
+        Operation::CheckoutCommit(oid) => {
+            let oid = resolve_commit(path, oid)?;
+            text(path, &["switch", "--detach", "--", &oid])
+        }
+        Operation::CherryPick(oid) => {
+            let oid = resolve_commit(path, oid)?;
+            let parents = text(path, &["show", "-s", "--format=%P", &oid])?;
+            if parents.split_whitespace().count() > 1 {
+                bail!(
+                    "マージコミットのCherry-pickには親の指定が必要です。通常のコミットを選んでください"
+                );
+            }
+            cherry_pick(path, &["cherry-pick", "--no-edit", &oid])
+        }
+        Operation::ContinueCherryPick => {
+            if !cherry_pick_in_progress(path) {
+                bail!("進行中のCherry-pickがありません");
+            }
+            cherry_pick(path, &["cherry-pick", "--continue"])
+        }
+        Operation::AbortCherryPick => {
+            if !cherry_pick_in_progress(path) {
+                bail!("進行中のCherry-pickがありません");
+            }
+            text(path, &["cherry-pick", "--abort"])
+        }
         Operation::Stage(file) => text(path, &["add", "--", file]),
         Operation::Unstage(file) => {
             if has_head(path) {
@@ -620,6 +688,210 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
     }
 }
 
+fn resolve_commit(path: &Path, revision: &str) -> Result<String> {
+    text(
+        path,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{revision}^{{commit}}"),
+        ],
+    )
+}
+
+fn update_local_from_remote(path: &Path, name: &str) -> Result<String> {
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ] {
+        let marker = text(path, &["rev-parse", "--git-path", marker])?;
+        if path.join(marker).exists() {
+            bail!("進行中のGit操作を完了してからブランチを更新してください");
+        }
+    }
+    let remotes = text(path, &["remote"])?;
+    let remote = remotes
+        .lines()
+        .filter(|remote| name.starts_with(&format!("{remote}/")))
+        .max_by_key(|remote| remote.len())
+        .context("対応するリモートが見つかりません")?;
+    let branch = &name[remote.len() + 1..];
+    let remote_ref = format!("refs/remotes/{name}");
+    text(path, &["check-ref-format", &format!("refs/heads/{branch}")])?;
+    if command(path, &["symbolic-ref", "-q", &remote_ref])
+        .output()?
+        .status
+        .success()
+    {
+        bail!("リモートのHEADではなく、ブランチを選択してください");
+    }
+    let branches = String::from_utf8(run(
+        path,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(upstream)",
+            "refs/heads",
+        ],
+    )?)?;
+    let branches: Vec<_> = branches
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect();
+    let tracked: Vec<_> = branches
+        .iter()
+        .filter(|(_, upstream)| *upstream == remote_ref)
+        .collect();
+    if tracked.len() > 1 {
+        bail!("このリモートを追跡するローカルブランチが複数あります。追跡設定を確認してください");
+    }
+    let default_ref = format!("refs/heads/{branch}");
+    let local_ref = tracked
+        .first()
+        .map(|(name, _)| *name)
+        .unwrap_or(&default_ref);
+    let existing = branches.iter().find(|(name, _)| *name == local_ref);
+    if let Some((_, upstream)) = existing
+        && !upstream.is_empty()
+        && *upstream != remote_ref
+    {
+        bail!("同名のローカルブランチは別のリモートを追跡しています。追跡先を確認してください");
+    }
+    // Fetch only the selected branch; a forced remote update never forces the local branch.
+    text(
+        path,
+        &[
+            "fetch",
+            "--no-tags",
+            "--",
+            remote,
+            &format!("+refs/heads/{branch}:{remote_ref}"),
+        ],
+    )?;
+    let target = resolve_commit(path, &remote_ref)?;
+    let local_name = local_ref
+        .strip_prefix("refs/heads/")
+        .context("不正なローカルブランチです")?;
+    if existing.is_none() {
+        text(
+            path,
+            &["switch", "-c", local_name, "--track", "--", &remote_ref],
+        )?;
+    } else {
+        let local = resolve_commit(path, local_ref)?;
+        let ancestor = |a: &str, b: &str| -> Result<bool> {
+            let output = command(path, &["merge-base", "--is-ancestor", a, b]).output()?;
+            match output.status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+            }
+        };
+        if !ancestor(&local, &target)? && !ancestor(&target, &local)? {
+            bail!(
+                "ローカルとリモートの履歴が分岐しています。上書きせず更新を中止しました。マージまたはrebaseで統合してください"
+            );
+        }
+        text(path, &["switch", "--", local_name])?;
+        // Git protects staged/working changes and branches checked out in other worktrees.
+        text(path, &["merge", "--ff-only", "--no-edit", &target])?;
+        if existing.is_some_and(|(_, upstream)| upstream.is_empty()) {
+            text(
+                path,
+                &[
+                    "branch",
+                    &format!("--set-upstream-to={remote_ref}"),
+                    "--",
+                    local_name,
+                ],
+            )?;
+        }
+    }
+    Ok(format!("{local_name} を {name} から更新しました"))
+}
+
+fn delete_branch(path: &Path, name: &str, remote: bool, expected_oid: &str) -> Result<String> {
+    let reference = format!("refs/{}/{name}", if remote { "remotes" } else { "heads" });
+    text(path, &["check-ref-format", &reference])?;
+    if resolve_commit(path, &reference)? != expected_oid {
+        bail!("ブランチの位置が変わりました。更新してから削除し直してください");
+    }
+    if remote {
+        if command(path, &["symbolic-ref", "-q", &reference])
+            .output()?
+            .status
+            .success()
+        {
+            bail!("リモートのHEADは削除できません");
+        }
+        let remotes = text(path, &["remote"])?;
+        let remote_name = remotes
+            .lines()
+            .filter(|remote| name.starts_with(&format!("{remote}/")))
+            .max_by_key(|remote| remote.len())
+            .context("対応するリモートが見つかりません")?;
+        let branch = &name[remote_name.len() + 1..];
+        let remote_ref = format!("refs/heads/{branch}");
+        text(path, &["check-ref-format", &remote_ref])?;
+        // The server must still point at the commit shown in the confirmation.
+        text(
+            path,
+            &[
+                "push",
+                "--porcelain",
+                &format!("--force-with-lease={remote_ref}:{expected_oid}"),
+                "--",
+                remote_name,
+                &format!(":{remote_ref}"),
+            ],
+        )?;
+        // Keep an intervening tracking-ref update from another Git process intact.
+        let _ = text(path, &["update-ref", "-d", &reference, expected_oid]);
+        Ok(format!("リモートブランチ {name} を削除しました"))
+    } else {
+        let worktrees = text(path, &["worktree", "list", "--porcelain"])?;
+        if worktrees
+            .lines()
+            .any(|line| line == format!("branch {reference}"))
+        {
+            bail!(
+                "使用中のブランチは削除できません。別のブランチへ切り替えてください（他のWorktreeも含みます）"
+            );
+        }
+        text(path, &["branch", "-d", "--", name]).context(
+            "ブランチを削除できませんでした。未マージのコミットがある場合は、先に統合してください",
+        )?;
+        Ok(format!("ローカルブランチ {name} を削除しました"))
+    }
+}
+
+fn cherry_pick_in_progress(path: &Path) -> bool {
+    text(path, &["rev-parse", "--git-path", "CHERRY_PICK_HEAD"])
+        .is_ok_and(|marker| path.join(marker).exists())
+}
+
+fn cherry_pick(path: &Path, args: &[&str]) -> Result<String> {
+    let output = command(path, args).env("GIT_EDITOR", "true").output()?;
+    if !output.status.success() {
+        let hint = if cherry_pick_in_progress(path) {
+            "\n競合ファイルを修正してステージ後、操作メニューから「Cherry-pickを続行」を選んでください。「Cherry-pickを中断」で開始前に戻せます。"
+        } else {
+            ""
+        };
+        bail!(
+            "{}{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            hint
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim_end().into())
+}
+
 #[derive(Clone, Debug)]
 pub struct DiffLine {
     pub old: Option<usize>,
@@ -627,6 +899,7 @@ pub struct DiffLine {
     pub kind: char,
     pub text: String,
 }
+
 pub fn diff_lines(patch: &str) -> Vec<DiffLine> {
     let (mut old, mut new) = (0, 0);
     let mut in_hunk = false;
@@ -705,11 +978,401 @@ mod tests {
         run(d.path(), &["config", "commit.gpgsign", "false"]).unwrap();
         d
     }
+
     fn commit(path: &Path, file: &str, content: &str, message: &str) {
         std::fs::write(path.join(file), content).unwrap();
         operate(path, &Operation::Stage(file.into())).unwrap();
         operate(path, &Operation::Commit(message.into())).unwrap();
     }
+
+    #[test]
+    fn cherry_pick_applies_a_selected_commit_without_switching_branch() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "base", "base\n", "base");
+        run(p, &["switch", "-c", "feature/pick"]).unwrap();
+        commit(p, "feature", "picked\n", "feature change");
+        let picked = load(p).unwrap().head;
+        operate(p, &Operation::Checkout("main".into())).unwrap();
+        commit(p, "main", "main\n", "main change");
+        operate(p, &Operation::CherryPick(picked)).unwrap();
+        let repo = load(p).unwrap();
+        assert_eq!(repo.branch, "main");
+        assert_eq!(
+            repo.commits
+                .iter()
+                .find(|c| c.oid == repo.head)
+                .unwrap()
+                .subject,
+            "feature change"
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("feature")).unwrap(),
+            "picked\n"
+        );
+        assert!(!repo.cherry_pick_in_progress);
+    }
+
+    #[test]
+    fn cherry_pick_conflict_can_be_aborted_or_resolved_and_continued() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "shared", "base\n", "base");
+        run(p, &["switch", "-c", "feature"]).unwrap();
+        commit(p, "shared", "feature\n", "feature change");
+        let picked = load(p).unwrap().head;
+        operate(p, &Operation::Checkout("main".into())).unwrap();
+        commit(p, "shared", "main\n", "main change");
+        let before = load(p).unwrap().head;
+        assert!(operate(p, &Operation::CherryPick(picked.clone())).is_err());
+        assert!(load(p).unwrap().cherry_pick_in_progress);
+        operate(p, &Operation::AbortCherryPick).unwrap();
+        assert_eq!(load(p).unwrap().head, before);
+        assert_eq!(std::fs::read_to_string(p.join("shared")).unwrap(), "main\n");
+        assert!(!load(p).unwrap().cherry_pick_in_progress);
+        assert!(operate(p, &Operation::CherryPick(picked)).is_err());
+        std::fs::write(p.join("shared"), "resolved\n").unwrap();
+        operate(p, &Operation::Stage("shared".into())).unwrap();
+        operate(p, &Operation::ContinueCherryPick).unwrap();
+        assert!(!load(p).unwrap().cherry_pick_in_progress);
+        assert_eq!(text(p, &["show", "HEAD:shared"]).unwrap(), "resolved");
+    }
+
+    #[test]
+    fn checkout_remote_tracks_branch_and_commit_checkout_is_detached() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "a", "base\n", "base");
+        let oid = load(p).unwrap().head;
+        run(
+            p,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
+        )
+        .unwrap();
+        run(p, &["update-ref", "refs/remotes/origin/feature/ui", &oid]).unwrap();
+        operate(p, &Operation::CheckoutRemote("origin/feature/ui".into())).unwrap();
+        assert_eq!(load(p).unwrap().branch, "feature/ui");
+        assert_eq!(
+            text(p, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap(),
+            "origin/feature/ui"
+        );
+        operate(p, &Operation::CheckoutCommit(oid.clone())).unwrap();
+        assert_eq!(load(p).unwrap().branch, "detached HEAD");
+        assert_eq!(load(p).unwrap().head, oid);
+        assert!(operate(p, &Operation::CheckoutCommit("--help".into())).is_err());
+        assert!(operate(p, &Operation::CherryPick("--help".into())).is_err());
+    }
+
+    fn remote_update_fixture() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
+        let server = tempfile::tempdir().unwrap();
+        run(server.path(), &["init", "--bare"]).unwrap();
+        let seed = fixture();
+        commit(seed.path(), "shared", "base\n", "base");
+        run(
+            seed.path(),
+            &["remote", "add", "origin", server.path().to_str().unwrap()],
+        )
+        .unwrap();
+        run(seed.path(), &["push", "origin", "main"]).unwrap();
+        run(seed.path(), &["switch", "-c", "feature/ui"]).unwrap();
+        run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
+        let client = tempfile::tempdir().unwrap();
+        run(
+            client.path(),
+            &["clone", "-b", "main", server.path().to_str().unwrap(), "."],
+        )
+        .unwrap();
+        for (key, value) in [
+            ("user.name", "Test User"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run(client.path(), &["config", key, value]).unwrap();
+        }
+        (server, seed, client)
+    }
+
+    #[test]
+    fn remote_double_click_creates_fetches_and_fast_forwards_tracking_branch() {
+        let (_server, seed, client) = remote_update_fixture();
+        let p = client.path();
+        let op = Operation::UpdateLocalFromRemote("origin/feature/ui".into());
+        let main = resolve_commit(p, "main").unwrap();
+        operate(p, &op).unwrap();
+        assert_eq!(load(p).unwrap().branch, "feature/ui");
+        assert_eq!(
+            text(p, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap(),
+            "origin/feature/ui"
+        );
+        commit(seed.path(), "shared", "remote update\n", "remote update");
+        run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
+        std::fs::write(p.join("untracked"), "preserve").unwrap();
+        operate(p, &op).unwrap();
+        assert_eq!(load(p).unwrap().head, load(seed.path()).unwrap().head);
+        assert_eq!(
+            std::fs::read_to_string(p.join("shared")).unwrap(),
+            "remote update\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("untracked")).unwrap(),
+            "preserve"
+        );
+        assert_eq!(resolve_commit(p, "main").unwrap(), main);
+        operate(p, &Operation::Checkout("main".into())).unwrap();
+        commit(seed.path(), "next", "next\n", "next remote update");
+        run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
+        operate(p, &op).unwrap();
+        assert_eq!(load(p).unwrap().branch, "feature/ui");
+        assert_eq!(load(p).unwrap().head, load(seed.path()).unwrap().head);
+        // A differently named tracking branch is preferred; local-only commits are retained.
+        run(p, &["branch", "-m", "custom-local"]).unwrap();
+        commit(p, "local", "keep\n", "local only");
+        let ahead = load(p).unwrap().head;
+        operate(p, &Operation::Checkout("main".into())).unwrap();
+        operate(p, &op).unwrap();
+        assert_eq!(load(p).unwrap().branch, "custom-local");
+        assert_eq!(load(p).unwrap().head, ahead);
+    }
+
+    #[test]
+    fn remote_update_rejects_divergence_and_unrelated_upstream_without_switching() {
+        let (_server, seed, client) = remote_update_fixture();
+        let p = client.path();
+        let op = Operation::UpdateLocalFromRemote("origin/feature/ui".into());
+        operate(p, &op).unwrap();
+        commit(p, "local", "keep\n", "local only");
+        let local = load(p).unwrap().head;
+        operate(p, &Operation::Checkout("main".into())).unwrap();
+        let head = load(p).unwrap().head;
+        commit(seed.path(), "remote", "new\n", "remote only");
+        run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
+        assert!(operate(p, &op).unwrap_err().to_string().contains("分岐"));
+        assert_eq!(load(p).unwrap().branch, "main");
+        assert_eq!(load(p).unwrap().head, head);
+        assert_eq!(resolve_commit(p, "feature/ui").unwrap(), local);
+        run(
+            p,
+            &["branch", "--set-upstream-to=origin/main", "feature/ui"],
+        )
+        .unwrap();
+        assert!(
+            operate(p, &op)
+                .unwrap_err()
+                .to_string()
+                .contains("別のリモート")
+        );
+        assert_eq!(resolve_commit(p, "feature/ui").unwrap(), local);
+    }
+
+    #[test]
+    fn remote_update_preserves_dirty_files_and_blocks_in_progress_operations() {
+        let (_server, seed, client) = remote_update_fixture();
+        let p = client.path();
+        let op = Operation::UpdateLocalFromRemote("origin/feature/ui".into());
+        // Existing same-name branch without an upstream is adopted after a successful update.
+        run(p, &["branch", "feature/ui"]).unwrap();
+        operate(p, &op).unwrap();
+        assert_eq!(
+            text(p, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap(),
+            "origin/feature/ui"
+        );
+        let before = load(p).unwrap().head;
+        std::fs::write(p.join("shared"), "staged\n").unwrap();
+        operate(p, &Operation::Stage("shared".into())).unwrap();
+        std::fs::write(p.join("shared"), "working\n").unwrap();
+        let index = text(p, &["write-tree"]).unwrap();
+        commit(seed.path(), "shared", "remote\n", "remote change");
+        run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
+        assert!(operate(p, &op).is_err());
+        assert_eq!(load(p).unwrap().head, before);
+        assert_eq!(text(p, &["write-tree"]).unwrap(), index);
+        assert_eq!(
+            std::fs::read_to_string(p.join("shared")).unwrap(),
+            "working\n"
+        );
+        std::fs::write(p.join(".git/CHERRY_PICK_HEAD"), &before).unwrap();
+        assert!(operate(p, &op).unwrap_err().to_string().contains("進行中"));
+        assert!(operate(p, &Operation::UpdateLocalFromRemote("--help".into())).is_err());
+    }
+
+    #[test]
+    fn remote_update_does_not_change_branch_checked_out_in_another_worktree() {
+        let (_server, seed, client) = remote_update_fixture();
+        let p = client.path();
+        let op = Operation::UpdateLocalFromRemote("origin/feature/ui".into());
+        operate(p, &op).unwrap();
+        let before = load(p).unwrap().head;
+        operate(p, &Operation::Checkout("main".into())).unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        run(
+            p,
+            &[
+                "worktree",
+                "add",
+                tree.path().to_str().unwrap(),
+                "feature/ui",
+            ],
+        )
+        .unwrap();
+        commit(seed.path(), "next", "next\n", "next remote update");
+        run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
+        assert!(operate(p, &op).is_err());
+        assert_eq!(load(p).unwrap().branch, "main");
+        assert_eq!(resolve_commit(p, "feature/ui").unwrap(), before);
+        assert_eq!(load(tree.path()).unwrap().head, before);
+    }
+
+    #[test]
+    fn delete_local_branch_preserves_files_and_rejects_current_unmerged_and_stale_refs() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "base", "base\n", "base");
+        let base = load(p).unwrap().head;
+        let deletion = |name: &str, oid: &str| Operation::DeleteBranch {
+            name: name.into(),
+            remote: false,
+            expected_oid: oid.into(),
+        };
+        assert!(
+            operate(p, &deletion("main", &base))
+                .unwrap_err()
+                .to_string()
+                .contains("使用中")
+        );
+        run(p, &["branch", "merged"]).unwrap();
+        std::fs::write(p.join("base"), "staged\n").unwrap();
+        operate(p, &Operation::Stage("base".into())).unwrap();
+        std::fs::write(p.join("base"), "working\n").unwrap();
+        let index = text(p, &["write-tree"]).unwrap();
+        operate(p, &deletion("merged", &base)).unwrap();
+        assert!(resolve_commit(p, "refs/heads/merged").is_err());
+        assert_eq!(text(p, &["write-tree"]).unwrap(), index);
+        assert_eq!(
+            std::fs::read_to_string(p.join("base")).unwrap(),
+            "working\n"
+        );
+        run(
+            p,
+            &[
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                "base",
+            ],
+        )
+        .unwrap();
+        run(p, &["switch", "-c", "unmerged"]).unwrap();
+        commit(p, "feature", "feature\n", "unmerged feature");
+        let feature = load(p).unwrap().head;
+        operate(p, &Operation::Checkout("main".into())).unwrap();
+        assert!(
+            operate(p, &deletion("unmerged", &base))
+                .unwrap_err()
+                .to_string()
+                .contains("位置が変わり")
+        );
+        assert!(
+            operate(p, &deletion("unmerged", &feature))
+                .unwrap_err()
+                .to_string()
+                .contains("未マージ")
+        );
+        assert_eq!(resolve_commit(p, "refs/heads/unmerged").unwrap(), feature);
+        assert!(operate(p, &deletion("--help", &base)).is_err());
+    }
+
+    #[test]
+    fn delete_local_branch_rejects_other_worktree() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "base", "base\n", "base");
+        let oid = load(p).unwrap().head;
+        let tree = tempfile::tempdir().unwrap();
+        run(
+            p,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "other",
+                tree.path().to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let op = Operation::DeleteBranch {
+            name: "other".into(),
+            remote: false,
+            expected_oid: oid.clone(),
+        };
+        assert!(operate(p, &op).unwrap_err().to_string().contains("使用中"));
+        assert_eq!(load(tree.path()).unwrap().head, oid);
+        assert_eq!(resolve_commit(p, "refs/heads/other").unwrap(), oid);
+    }
+
+    #[test]
+    fn delete_remote_branch_deletes_server_ref_and_retains_local_branch() {
+        let (server, _seed, client) = remote_update_fixture();
+        let p = client.path();
+        operate(p, &Operation::CheckoutRemote("origin/feature/ui".into())).unwrap();
+        let oid = load(p).unwrap().head;
+        operate(
+            p,
+            &Operation::DeleteBranch {
+                name: "origin/feature/ui".into(),
+                remote: true,
+                expected_oid: oid.clone(),
+            },
+        )
+        .unwrap();
+        assert!(resolve_commit(server.path(), "refs/heads/feature/ui").is_err());
+        assert!(resolve_commit(p, "refs/remotes/origin/feature/ui").is_err());
+        assert_eq!(resolve_commit(p, "refs/heads/feature/ui").unwrap(), oid);
+        assert_eq!(load(p).unwrap().branch, "feature/ui");
+        assert_eq!(load(p).unwrap().head, oid);
+    }
+
+    #[test]
+    fn delete_remote_branch_lease_rejects_new_server_commit() {
+        let (server, seed, client) = remote_update_fixture();
+        let p = client.path();
+        let old = resolve_commit(p, "refs/remotes/origin/feature/ui").unwrap();
+        commit(seed.path(), "next", "next\n", "another user pushed");
+        run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
+        let latest = load(seed.path()).unwrap().head;
+        let op = Operation::DeleteBranch {
+            name: "origin/feature/ui".into(),
+            remote: true,
+            expected_oid: old.clone(),
+        };
+        assert!(operate(p, &op).is_err());
+        assert_eq!(
+            resolve_commit(server.path(), "refs/heads/feature/ui").unwrap(),
+            latest
+        );
+        assert_eq!(
+            resolve_commit(p, "refs/remotes/origin/feature/ui").unwrap(),
+            old
+        );
+        run(p, &["fetch", "origin"]).unwrap();
+        assert!(
+            operate(p, &op)
+                .unwrap_err()
+                .to_string()
+                .contains("位置が変わり")
+        );
+        assert_eq!(
+            resolve_commit(server.path(), "refs/heads/feature/ui").unwrap(),
+            latest
+        );
+    }
+
     #[test]
     fn undo_redo_preserves_staged_and_unstaged_content() {
         let d = fixture();
@@ -865,6 +1528,7 @@ mod tests {
         assert_eq!(history_at(p, "main").unwrap()[0].oid, repo.head);
         assert!(history_at(p, "missing-ref").is_err());
     }
+
     #[test]
     fn empty_repository_and_initial_commit() {
         let d = fixture();
@@ -896,6 +1560,7 @@ mod tests {
                 .contains("+こんにちは")
         );
     }
+
     #[test]
     fn literal_paths_staging_and_rename() {
         let d = fixture();
@@ -935,6 +1600,7 @@ mod tests {
                 .contains("rename")
         );
     }
+
     #[test]
     fn branches_merge_stash_and_worktree() {
         let d = fixture();
@@ -983,6 +1649,7 @@ mod tests {
         assert_eq!(load(p).unwrap().stashes.len(), 1, "apply must retain stash");
         assert_eq!(load(&wt).unwrap().path, wt.canonicalize().unwrap());
     }
+
     #[test]
     fn full_context_diff_keeps_unchanged_lines_and_header_like_content() {
         let d = fixture();
@@ -1029,6 +1696,7 @@ mod tests {
         let staged = patch_with_context(p, &Selection::Working, &file, true, 1_000_000).unwrap();
         assert_eq!(working, staged);
     }
+
     #[test]
     fn binary_untracked_and_diff_line_numbers() {
         let d = fixture();
@@ -1044,6 +1712,7 @@ mod tests {
         assert_eq!((lines[2].old, lines[2].new), (Some(5), None));
         assert_eq!((lines[3].old, lines[3].new), (None, Some(5)));
     }
+
     #[test]
     fn local_remote_fetch_pull_push() {
         let d = fixture();
