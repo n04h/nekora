@@ -822,6 +822,14 @@ fn restore_commit(path: &Path, edit: &CommitEdit, redo: bool) -> Result<String> 
 }
 
 #[derive(Clone, Debug)]
+pub enum WorktreeAction {
+    Detach,
+    Lock,
+    Unlock,
+    Remove,
+}
+
+#[derive(Clone, Debug)]
 pub enum Operation {
     Fetch,
     Pull,
@@ -833,6 +841,10 @@ pub enum Operation {
         name: String,
         remote: bool,
         expected_oid: String,
+    },
+    Worktree {
+        target: Worktree,
+        action: WorktreeAction,
     },
     CheckoutCommit(String),
     CherryPick(String),
@@ -869,6 +881,7 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
             remote,
             expected_oid,
         } => delete_branch(path, name, *remote, expected_oid),
+        Operation::Worktree { target, action } => operate_worktree(path, target, action),
         Operation::CheckoutCommit(oid) => {
             let oid = resolve_commit(path, oid)?;
             text(path, &["switch", "--detach", "--", &oid])
@@ -1109,6 +1122,97 @@ fn delete_branch(path: &Path, name: &str, remote: bool, expected_oid: &str) -> R
             "ブランチを削除できませんでした。未マージのコミットがある場合は、先に統合してください",
         )?;
         Ok(format!("ローカルブランチ {name} を削除しました"))
+    }
+}
+
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a.canonicalize().unwrap_or_else(|_| a.to_path_buf())
+        == b.canonicalize().unwrap_or_else(|_| b.to_path_buf())
+}
+
+fn operate_worktree(path: &Path, target: &Worktree, action: &WorktreeAction) -> Result<String> {
+    let actual = worktrees(path)?
+        .into_iter()
+        .find(|tree| same_path(&tree.path, &target.path))
+        .context("Worktreeが見つかりません。更新してください")?;
+    if actual.head != target.head
+        || actual.branch != target.branch
+        || actual.locked != target.locked
+    {
+        bail!("Worktreeの状態が変わりました。更新してから操作し直してください");
+    }
+    let name = actual
+        .path
+        .to_str()
+        .context("Worktreeのパスを読み取れません")?;
+    match action {
+        WorktreeAction::Detach => {
+            if actual.prunable || !actual.path.is_dir() {
+                bail!("Worktreeのフォルダがありません");
+            }
+            if actual.branch == "detached HEAD" || actual.branch.is_empty() {
+                bail!("ブランチはすでに解放されています");
+            }
+            for marker in [
+                "MERGE_HEAD",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "rebase-merge",
+                "rebase-apply",
+                "sequencer",
+            ] {
+                let marker = text(&actual.path, &["rev-parse", "--git-path", marker])?;
+                if actual.path.join(marker).exists() {
+                    bail!("進行中のGit操作を完了してからブランチを解放してください");
+                }
+            }
+            // With no revision, Git detaches the current HEAD without changing files.
+            text(&actual.path, &["switch", "--detach"])?;
+            Ok(format!(
+                "{} を解放しました。Worktreeは同じコミットのままです",
+                actual.branch
+            ))
+        }
+        WorktreeAction::Lock => {
+            if actual.main {
+                bail!("メインのWorktreeはロックできません");
+            }
+            if actual.locked {
+                bail!("Worktreeはすでにロックされています");
+            }
+            if actual.prunable || !actual.path.is_dir() {
+                bail!("Worktreeのフォルダがありません");
+            }
+            text(
+                path,
+                &["worktree", "lock", "--reason", "Nekoraでロック", "--", name],
+            )?;
+            Ok("Worktreeをロックしました".into())
+        }
+        WorktreeAction::Unlock => {
+            if !actual.locked {
+                bail!("Worktreeはロックされていません");
+            }
+            text(path, &["worktree", "unlock", "--", name])?;
+            Ok("Worktreeのロックを解除しました".into())
+        }
+        WorktreeAction::Remove => {
+            if actual.main {
+                bail!("メインのWorktreeは削除できません");
+            }
+            if same_path(path, &actual.path) {
+                bail!("現在開いているWorktreeは削除できません。別のWorktreeから操作してください");
+            }
+            if actual.locked {
+                bail!("ロックを解除してから削除してください");
+            }
+            // Git refuses modified/untracked files and submodules; never force removal.
+            text(path, &["worktree", "remove", "--", name])
+                .map_err(|error| anyhow::anyhow!("Worktreeを削除できませんでした。変更・未追跡ファイルなどを確認してください。\n{error}"))?;
+            Ok(format!(
+                "Worktreeを削除しました（ブランチは残ります）: {name}"
+            ))
+        }
     }
 }
 
@@ -1956,6 +2060,276 @@ mod tests {
                 .iter()
                 .any(|commit| commit.oid == head)
         );
+    }
+
+    #[test]
+    fn worktree_detach_releases_branch_and_preserves_index_and_working_files() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "file", "base\n", "base");
+        let outer = tempfile::tempdir().unwrap();
+        let linked = outer.path().join("linked worktree");
+        run(
+            p,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        )
+        .unwrap();
+        let target = worktrees(p)
+            .unwrap()
+            .into_iter()
+            .find(|tree| !tree.main)
+            .unwrap();
+        let before = load(p).unwrap().head;
+        std::fs::write(linked.join("file"), "staged\n").unwrap();
+        operate(&linked, &Operation::Stage("file".into())).unwrap();
+        std::fs::write(linked.join("file"), "working\n").unwrap();
+        std::fs::write(linked.join("untracked"), "keep\n").unwrap();
+        let index = text(&linked, &["write-tree"]).unwrap();
+        operate(
+            p,
+            &Operation::Worktree {
+                target: target.clone(),
+                action: WorktreeAction::Detach,
+            },
+        )
+        .unwrap();
+        let updated = load(&linked).unwrap();
+        assert_eq!(updated.branch, "detached HEAD");
+        assert_eq!(updated.head, target.head);
+        assert_eq!(text(&linked, &["write-tree"]).unwrap(), index);
+        assert_eq!(
+            std::fs::read_to_string(linked.join("file")).unwrap(),
+            "working\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(linked.join("untracked")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(load(p).unwrap().head, before);
+        operate(
+            p,
+            &Operation::DeleteBranch {
+                name: "feature".into(),
+                remote: false,
+                expected_oid: target.head,
+            },
+        )
+        .unwrap();
+        assert!(resolve_commit(p, "refs/heads/feature").is_err());
+        assert_eq!(load(&linked).unwrap().branch, "detached HEAD");
+    }
+
+    #[test]
+    fn worktree_lock_unlock_and_remove_keep_the_branch() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "file", "base\n", "base");
+        let outer = tempfile::tempdir().unwrap();
+        let linked = outer.path().join("linked");
+        run(
+            p,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        )
+        .unwrap();
+        let list = worktrees(p).unwrap();
+        let main = list[0].clone();
+        let original = list[1].clone();
+        assert!(main.main && !original.main);
+        assert!(
+            operate(
+                p,
+                &Operation::Worktree {
+                    target: main.clone(),
+                    action: WorktreeAction::Remove
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            operate(
+                p,
+                &Operation::Worktree {
+                    target: main,
+                    action: WorktreeAction::Lock
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            operate(
+                &linked,
+                &Operation::Worktree {
+                    target: original.clone(),
+                    action: WorktreeAction::Remove
+                }
+            )
+            .is_err()
+        );
+        operate(
+            p,
+            &Operation::Worktree {
+                target: original.clone(),
+                action: WorktreeAction::Lock,
+            },
+        )
+        .unwrap();
+        let locked = worktrees(p).unwrap().remove(1);
+        assert!(locked.locked);
+        assert!(
+            operate(
+                p,
+                &Operation::Worktree {
+                    target: locked.clone(),
+                    action: WorktreeAction::Remove
+                }
+            )
+            .is_err()
+        );
+        // A stale snapshot must not silently unlock a lock created by someone else.
+        assert!(
+            operate(
+                p,
+                &Operation::Worktree {
+                    target: original,
+                    action: WorktreeAction::Unlock
+                }
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("状態が変わり")
+        );
+        operate(
+            p,
+            &Operation::Worktree {
+                target: locked,
+                action: WorktreeAction::Unlock,
+            },
+        )
+        .unwrap();
+        let unlocked = worktrees(p).unwrap().remove(1);
+        assert!(!unlocked.locked);
+        let head = unlocked.head.clone();
+        operate(
+            p,
+            &Operation::Worktree {
+                target: unlocked,
+                action: WorktreeAction::Remove,
+            },
+        )
+        .unwrap();
+        assert!(!linked.exists());
+        assert_eq!(worktrees(p).unwrap().len(), 1);
+        assert_eq!(resolve_commit(p, "refs/heads/feature").unwrap(), head);
+    }
+
+    #[test]
+    fn worktree_operations_reject_dirty_removal_stale_head_and_in_progress_detach() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "file", "base\n", "base");
+        let outer = tempfile::tempdir().unwrap();
+        let linked = outer.path().join("linked");
+        run(
+            p,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        )
+        .unwrap();
+        let target = worktrees(p).unwrap().remove(1);
+        std::fs::write(linked.join("file"), "dirty\n").unwrap();
+        std::fs::write(linked.join("untracked"), "keep\n").unwrap();
+        assert!(
+            operate(
+                p,
+                &Operation::Worktree {
+                    target: target.clone(),
+                    action: WorktreeAction::Remove
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(linked.join("file")).unwrap(),
+            "dirty\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(linked.join("untracked")).unwrap(),
+            "keep\n"
+        );
+        let marker = text(&linked, &["rev-parse", "--git-path", "MERGE_HEAD"]).unwrap();
+        std::fs::write(linked.join(&marker), &target.head).unwrap();
+        assert!(
+            operate(
+                p,
+                &Operation::Worktree {
+                    target: target.clone(),
+                    action: WorktreeAction::Detach
+                }
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("進行中")
+        );
+        std::fs::remove_file(linked.join(marker)).unwrap();
+        run(&linked, &["config", "user.name", "Test User"]).unwrap();
+        run(&linked, &["config", "user.email", "test@example.invalid"]).unwrap();
+        run(&linked, &["config", "commit.gpgsign", "false"]).unwrap();
+        commit(&linked, "next", "next\n", "new head");
+        let head = load(&linked).unwrap().head;
+        for action in [WorktreeAction::Detach, WorktreeAction::Remove] {
+            assert!(
+                operate(
+                    p,
+                    &Operation::Worktree {
+                        target: target.clone(),
+                        action
+                    }
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("状態が変わり")
+            );
+            assert_eq!(load(&linked).unwrap().head, head);
+            assert_eq!(load(&linked).unwrap().branch, "feature");
+        }
+    }
+
+    #[test]
+    fn missing_worktree_registration_can_be_removed_individually() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "file", "base\n", "base");
+        let outer = tempfile::tempdir().unwrap();
+        let linked = outer.path().join("gone");
+        run(
+            p,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        )
+        .unwrap();
+        let other = outer.path().join("keep");
+        run(
+            p,
+            &["worktree", "add", "-b", "other", other.to_str().unwrap()],
+        )
+        .unwrap();
+        let linked = linked.canonicalize().unwrap();
+        std::fs::remove_dir_all(&linked).unwrap();
+        let target = worktrees(p)
+            .unwrap()
+            .into_iter()
+            .find(|tree| tree.path == linked)
+            .unwrap();
+        assert!(target.prunable);
+        operate(
+            p,
+            &Operation::Worktree {
+                target,
+                action: WorktreeAction::Remove,
+            },
+        )
+        .unwrap();
+        assert_eq!(worktrees(p).unwrap().len(), 2);
+        assert!(other.exists());
+        assert!(resolve_commit(p, "refs/heads/feature").is_ok());
     }
 
     #[test]
