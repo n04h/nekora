@@ -16,6 +16,7 @@ pub struct Commit {
     pub subject: String,
     pub body: String,
     pub refs: Vec<String>,
+    pub stash: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -35,8 +36,11 @@ pub struct Stash {
 #[derive(Clone, Debug, Default)]
 pub struct Worktree {
     pub path: PathBuf,
+    pub head: String,
     pub branch: String,
     pub locked: bool,
+    pub main: bool,
+    pub prunable: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -277,6 +281,7 @@ fn commits(path: &Path, args: &[&str]) -> Result<Vec<Commit>> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect(),
+            stash: None,
         });
     }
     Ok(result)
@@ -284,33 +289,134 @@ fn commits(path: &Path, args: &[&str]) -> Result<Vec<Commit>> {
 
 const FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%b%x00%D%x00";
 
+fn stashes(path: &Path) -> Result<Vec<Stash>> {
+    Ok(text(path, &["stash", "list", "--format=%gd%x09%H%x09%gs"])?
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.splitn(3, '\t').collect();
+            (fields.len() == 3).then(|| Stash {
+                name: fields[0].into(),
+                oid: fields[1].into(),
+                subject: fields[2].into(),
+            })
+        })
+        .collect())
+}
+
+// Stashes are leaves connected only to their saved HEAD. Their index/untracked
+// snapshots remain available to the diff viewer, but do not become graph rows.
+fn with_stashes(path: &Path, mut history: Vec<Commit>, stashes: &[Stash]) -> Result<Vec<Commit>> {
+    if stashes.is_empty() {
+        return Ok(history);
+    }
+    let mut args = vec!["log", "--no-walk=unsorted", FORMAT];
+    args.extend(stashes.iter().map(|stash| stash.oid.as_str()));
+    args.push("--");
+    let snapshots = commits(path, &args)?;
+    // Insert oldest first so equal timestamps retain stash reflog order.
+    for mut snapshot in snapshots.into_iter().rev() {
+        let Some(stash) = stashes.iter().find(|stash| stash.oid == snapshot.oid) else {
+            continue;
+        };
+        snapshot.stash = Some(stash.name.clone());
+        if let Some(existing) = history.iter_mut().find(|commit| commit.oid == snapshot.oid) {
+            existing.stash = snapshot.stash;
+            continue;
+        }
+        let Some(base) = snapshot.parents.first() else {
+            continue;
+        };
+        let Some(base_index) = history.iter().position(|commit| commit.oid == *base) else {
+            continue;
+        };
+        let position = history
+            .iter()
+            .take(base_index)
+            .position(|commit| commit.timestamp <= snapshot.timestamp)
+            .unwrap_or(base_index);
+        history.insert(position, snapshot);
+    }
+    Ok(history)
+}
+
+fn history_anchors(stashes: &[Stash], worktrees: &[Worktree]) -> Vec<String> {
+    let mut anchors: Vec<_> = stashes
+        .iter()
+        .map(|stash| format!("{}^1", stash.oid))
+        .collect();
+    // Include detached HEADs explicitly: they may have no branch/tag reference.
+    anchors.extend(
+        worktrees
+            .iter()
+            .filter(|tree| {
+                !tree.prunable && !tree.head.is_empty() && tree.head.chars().any(|c| c != '0')
+            })
+            .map(|tree| tree.head.clone()),
+    );
+    anchors.sort();
+    anchors.dedup();
+    anchors
+}
+
+fn history_window(
+    path: &Path,
+    stashes: &[Stash],
+    worktrees: &[Worktree],
+    skip: usize,
+) -> Result<Vec<Commit>> {
+    let bases = history_anchors(stashes, worktrees);
+    let skip = format!("--skip={skip}");
+    let mut args = vec![
+        "log",
+        "--exclude=refs/stash",
+        "--all",
+        "--topo-order",
+        &skip,
+        "-n",
+        "500",
+        FORMAT,
+        "HEAD",
+    ];
+    args.extend(bases.iter().map(String::as_str));
+    args.push("--");
+    with_stashes(path, commits(path, &args)?, stashes)
+}
+
 /// Keep a bounded window of the same all-refs graph when a ref is older than
 /// the initial 500 commits. Stream IDs to avoid retaining the entire history.
 pub fn history_at(path: &Path, oid: &str) -> Result<Vec<Commit>> {
+    let stashes = stashes(path)?;
+    let worktrees = worktrees(path)?;
     let oid = text(
         path,
         &["rev-parse", "--verify", &format!("{oid}^{{commit}}")],
     )?;
-    let mut child = command(
-        path,
-        &[
-            "rev-list",
-            "--exclude=refs/stash",
-            "--all",
-            "--topo-order",
-            "HEAD",
-        ],
-    )
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()
-    .context("履歴を読み込めませんでした")?;
+    let target = if stashes.iter().any(|stash| stash.oid == oid) {
+        resolve_commit(path, &format!("{oid}^1"))?
+    } else {
+        oid.clone()
+    };
+    let bases = history_anchors(&stashes, &worktrees);
+    let mut args = vec![
+        "rev-list",
+        "--exclude=refs/stash",
+        "--all",
+        "--topo-order",
+        "HEAD",
+    ];
+    args.extend(bases.iter().map(String::as_str));
+    args.push("--");
+    let mut child = command(path, &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("履歴を読み込めませんでした")?;
     let found = (|| -> Result<Option<usize>> {
         for (index, line) in BufReader::new(child.stdout.take().unwrap())
             .lines()
             .enumerate()
         {
-            if line? == oid {
+            if line? == target {
                 return Ok(Some(index));
             }
         }
@@ -321,20 +427,7 @@ pub fn history_at(path: &Path, oid: &str) -> Result<Vec<Commit>> {
     let _ = child.wait();
     let index =
         found?.context("選択したコミットが履歴に見つかりません。⌘Rで再読み込みしてください。")?;
-    let history = commits(
-        path,
-        &[
-            "log",
-            "--exclude=refs/stash",
-            "--all",
-            "--topo-order",
-            &format!("--skip={}", index.saturating_sub(100)),
-            "-n",
-            "500",
-            FORMAT,
-            "HEAD",
-        ],
-    )?;
+    let history = history_window(path, &stashes, &worktrees, index.saturating_sub(100))?;
     if !history.iter().any(|c| c.oid == oid) {
         bail!("履歴が変更されました。⌘Rで再読み込みしてください。");
     }
@@ -347,20 +440,10 @@ pub fn load(path: &Path) -> Result<Repository> {
     let branch = text(&path, &["symbolic-ref", "--short", "HEAD"])
         .unwrap_or_else(|_| "detached HEAD".into());
     let head = text(&path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
+    let stashes = stashes(&path)?;
+    let worktrees = worktrees(&path)?;
     let log = if has_head(&path) {
-        commits(
-            &path,
-            &[
-                "log",
-                "--exclude=refs/stash",
-                "--all",
-                "--topo-order",
-                "-n",
-                "500",
-                FORMAT,
-                "HEAD",
-            ],
-        )?
+        history_window(&path, &stashes, &worktrees, 0)?
     } else {
         vec![]
     };
@@ -392,36 +475,6 @@ pub fn load(path: &Path) -> Result<Repository> {
             }
         }
     }
-    let stashes = text(&path, &["stash", "list", "--format=%gd%x09%H%x09%gs"])?
-        .lines()
-        .filter_map(|l| {
-            let f: Vec<_> = l.splitn(3, '\t').collect();
-            (f.len() == 3).then(|| Stash {
-                name: f[0].into(),
-                oid: f[1].into(),
-                subject: f[2].into(),
-            })
-        })
-        .collect();
-    let wt = run(&path, &["worktree", "list", "--porcelain", "-z"])?;
-    let mut worktrees = Vec::new();
-    let mut current = Worktree::default();
-    for part in wt.split(|b| *b == 0) {
-        let s = String::from_utf8_lossy(part);
-        if s.is_empty() {
-            if !current.path.as_os_str().is_empty() {
-                worktrees.push(std::mem::take(&mut current));
-            }
-        } else if let Some(p) = s.strip_prefix("worktree ") {
-            current.path = p.into();
-        } else if let Some(b) = s.strip_prefix("branch ") {
-            current.branch = b.trim_start_matches("refs/heads/").into();
-        } else if s.starts_with("locked") {
-            current.locked = true;
-        } else if s == "detached" {
-            current.branch = "detached HEAD".into();
-        }
-    }
     let changes = status(&path)?;
     let remotes = text(&path, &["remote"])?
         .lines()
@@ -446,6 +499,34 @@ pub fn load(path: &Path) -> Result<Repository> {
         remotes,
         cherry_pick_in_progress,
     })
+}
+
+fn worktrees(path: &Path) -> Result<Vec<Worktree>> {
+    let wt = run(path, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut worktrees = Vec::new();
+    let mut current = Worktree::default();
+    for part in wt.split(|b| *b == 0) {
+        let s = String::from_utf8_lossy(part);
+        if s.is_empty() {
+            if !current.path.as_os_str().is_empty() {
+                current.main = worktrees.is_empty();
+                worktrees.push(std::mem::take(&mut current));
+            }
+        } else if let Some(p) = s.strip_prefix("worktree ") {
+            current.path = p.into();
+        } else if let Some(b) = s.strip_prefix("branch ") {
+            current.branch = b.trim_start_matches("refs/heads/").into();
+        } else if let Some(head) = s.strip_prefix("HEAD ") {
+            current.head = head.into();
+        } else if s.starts_with("locked") {
+            current.locked = true;
+        } else if s == "detached" {
+            current.branch = "detached HEAD".into();
+        } else if s.starts_with("prunable") {
+            current.prunable = true;
+        }
+    }
+    Ok(worktrees)
 }
 
 pub fn status(path: &Path) -> Result<Vec<FileChange>> {
@@ -1821,6 +1902,63 @@ mod tests {
     }
 
     #[test]
+    fn graph_history_includes_detached_worktree_heads_without_duplicate_commits() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "base", "base\n", "base");
+        let base = load(p).unwrap().head;
+        let outer = tempfile::tempdir().unwrap();
+        let first = outer.path().join("first");
+        let second = outer.path().join("second");
+        for tree in [&first, &second] {
+            run(
+                p,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    tree.to_str().unwrap(),
+                    "HEAD",
+                ],
+            )
+            .unwrap();
+        }
+        let repo = load(p).unwrap();
+        assert_eq!(repo.worktrees.len(), 3);
+        assert_eq!(repo.commits.len(), 1);
+        assert!(repo.worktrees.iter().all(|tree| tree.head == base));
+        commit(
+            &first,
+            "detached",
+            "worktree only\n",
+            "detached worktree commit",
+        );
+        let head = load(&first).unwrap().head;
+        let repo = load(p).unwrap();
+        assert_eq!(repo.head, base);
+        assert_eq!(repo.commits.len(), 2);
+        assert_eq!(
+            repo.commits
+                .iter()
+                .filter(|commit| commit.oid == head)
+                .count(),
+            1
+        );
+        assert!(!repo.branches.iter().any(|branch| branch.oid == head));
+        assert!(
+            repo.worktrees
+                .iter()
+                .any(|tree| tree.head == head && tree.branch == "detached HEAD")
+        );
+        assert!(
+            history_at(p, &head)
+                .unwrap()
+                .iter()
+                .any(|commit| commit.oid == head)
+        );
+    }
+
+    #[test]
     fn undo_redo_preserves_staged_and_unstaged_content() {
         let d = fixture();
         let p = d.path();
@@ -1974,6 +2112,24 @@ mod tests {
         // Moving back to a newer ref restores the initial portion of the graph.
         assert_eq!(history_at(p, "main").unwrap()[0].oid, repo.head);
         assert!(history_at(p, "missing-ref").is_err());
+        operate(p, &Operation::Checkout("old".into())).unwrap();
+        std::fs::write(p.join("saved.txt"), "old stash\n").unwrap();
+        operate(p, &Operation::Stash).unwrap();
+        operate(p, &Operation::Checkout("main".into())).unwrap();
+        let repo = load(p).unwrap();
+        let stash = &repo.stashes[0];
+        assert!(!repo.commits.iter().any(|commit| commit.oid == stash.oid));
+        let history = history_at(p, &stash.oid).unwrap();
+        let snapshot = history
+            .iter()
+            .position(|commit| commit.oid == stash.oid)
+            .unwrap();
+        let base = history
+            .iter()
+            .position(|commit| commit.oid == target)
+            .unwrap();
+        assert!(snapshot < base);
+        assert_eq!(history[snapshot].stash.as_deref(), Some("stash@{0}"));
     }
 
     #[test]
@@ -2046,6 +2202,75 @@ mod tests {
                 .unwrap()
                 .contains("rename")
         );
+    }
+
+    #[test]
+    fn graph_contains_all_stashes_once_and_omits_internal_snapshots() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "tracked", "base\n", "base");
+        let base = load(p).unwrap().head;
+        for n in 0..2 {
+            std::fs::write(p.join("tracked"), format!("stash {n}\n")).unwrap();
+            operate(p, &Operation::Stage("tracked".into())).unwrap();
+            std::fs::write(p.join("untracked"), format!("new {n}\n")).unwrap();
+            operate(p, &Operation::Stash).unwrap();
+        }
+        let repo = load(p).unwrap();
+        assert_eq!(repo.commits.len(), 3);
+        assert_eq!(repo.commits[0].stash.as_deref(), Some("stash@{0}"));
+        assert_eq!(repo.commits[1].stash.as_deref(), Some("stash@{1}"));
+        assert_eq!(repo.commits[2].oid, base);
+        for stash in &repo.stashes {
+            let snapshot = repo
+                .commits
+                .iter()
+                .find(|commit| commit.oid == stash.oid)
+                .unwrap();
+            assert_eq!(snapshot.stash.as_deref(), Some(stash.name.as_str()));
+            assert_eq!(snapshot.parents[0], base);
+            assert_eq!(snapshot.parents.len(), 3);
+            for internal in snapshot.parents.iter().skip(1) {
+                assert!(!repo.commits.iter().any(|commit| commit.oid == *internal));
+            }
+            let history = history_at(p, &stash.oid).unwrap();
+            assert!(history.iter().any(|commit| commit.oid == stash.oid));
+            let detail = detail(p, &Selection::Stash(stash.oid.clone())).unwrap();
+            assert!(detail.files.iter().any(|file| file.path == "untracked"));
+        }
+        let dropped = repo.stashes[0].oid.clone();
+        run(p, &["stash", "drop", "stash@{0}"]).unwrap();
+        let repo = load(p).unwrap();
+        assert_eq!(repo.commits.len(), 2);
+        assert!(!repo.commits.iter().any(|commit| commit.oid == dropped));
+        assert_eq!(repo.commits[0].stash.as_deref(), Some("stash@{0}"));
+    }
+
+    #[test]
+    fn stash_graph_keeps_base_after_source_branch_is_deleted() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "base", "base\n", "main base");
+        run(p, &["switch", "-c", "temporary"]).unwrap();
+        commit(p, "feature", "feature\n", "feature base");
+        let base = load(p).unwrap().head;
+        std::fs::write(p.join("feature"), "saved\n").unwrap();
+        operate(p, &Operation::Stash).unwrap();
+        operate(p, &Operation::Checkout("main".into())).unwrap();
+        run(p, &["branch", "-D", "temporary"]).unwrap();
+        let repo = load(p).unwrap();
+        assert_eq!(repo.commits.len(), 3);
+        let snapshot = repo
+            .commits
+            .iter()
+            .position(|commit| commit.stash.is_some())
+            .unwrap();
+        let base = repo
+            .commits
+            .iter()
+            .position(|commit| commit.oid == base)
+            .unwrap();
+        assert!(snapshot < base);
     }
 
     #[test]

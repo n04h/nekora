@@ -38,7 +38,7 @@ fn spine(commits: &[Commit]) -> HashSet<&str> {
                     .any(|r| r.trim_start_matches("HEAD -> ") == *name)
             })
         })
-        .or(commits.first());
+        .or_else(|| commits.iter().find(|commit| commit.stash.is_none()));
     let mut result = HashSet::new();
     let mut next = tip;
     while let Some(commit) = next {
@@ -123,7 +123,12 @@ pub fn layout(commits: &[Commit]) -> Vec<Row> {
                 color: lane,
             });
         }
-        for parent in commit.parents.iter().skip(1) {
+        for parent in commit
+            .parents
+            .iter()
+            .skip(1)
+            .filter(|_| commit.stash.is_none())
+        {
             let target = lanes
                 .iter()
                 .position(|p| *p == Some(parent.as_str()))
@@ -169,6 +174,21 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn stash_is_a_leaf_connected_only_to_saved_head() {
+        let mut stash = c("stash", &["base", "index", "untracked"]);
+        stash.stash = Some("stash@{0}".into());
+        let mut main = c("main", &["base"]);
+        main.refs = vec!["main".into()];
+        let rows = layout(&[stash, main, c("base", &[])]);
+        assert_eq!(rows[0].outgoing.len(), 1);
+        assert_eq!(rows[0].width, 1);
+        assert!(
+            rows[2].outgoing.is_empty(),
+            "No lanes wait for hidden index/untracked snapshots"
+        );
+        assert_continuous(&rows);
     }
     #[test]
     fn branches_join_at_the_parent_and_do_not_shift_neighboring_lanes() {
