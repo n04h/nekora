@@ -16,6 +16,8 @@ pub struct Session {
     pub panels: PanelWidths,
     #[serde(default)]
     pub appearance: Appearance,
+    #[serde(default)]
+    pub file_view: crate::file_tree::View,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -123,6 +125,8 @@ mod tests {
         let mut session: Session = serde_json::from_str(r#"{"recent":[],"tabs":[]}"#).unwrap();
         assert_eq!(session.panels.sidebar, 244.);
         assert_eq!(session.appearance.font_size(), 13);
+        assert!(session.file_view == crate::file_tree::View::List);
+        session.file_view = crate::file_tree::View::Tree;
         session.appearance.font_size = 17;
         session.panels = PanelWidths {
             sidebar: 310.,
@@ -133,6 +137,7 @@ mod tests {
         assert_eq!(loaded.panels.sidebar, 310.);
         assert_eq!(loaded.panels.inspector, 470.);
         assert_eq!(loaded.appearance.font_size(), 17);
+        assert!(loaded.file_view == crate::file_tree::View::Tree);
     }
 
     #[test]

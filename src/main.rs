@@ -1,5 +1,6 @@
 mod branch_tree;
 mod diff;
+mod file_tree;
 mod git;
 mod graph;
 mod input;

@@ -1,6 +1,7 @@
 use crate::{
     branch_tree,
     diff::{self, Mode as DiffMode, SplitRow},
+    file_tree::{self, Group as FileGroup, View as FileView},
     git::{self, Detail, DiffLine, Operation, Repository, Selection},
     graph,
     input::TextInput,
@@ -91,6 +92,7 @@ struct Tab {
     history_x: ScrollHandle,
     graph_column_width: Option<f32>,
     expanded_branches: HashSet<(bool, String)>,
+    collapsed_files: HashSet<(FileGroup, String)>,
     message_width: Option<f32>,
     pending_reveal: bool,
     selection: Option<Selection>,
@@ -699,6 +701,7 @@ impl Nekora {
             history_x: ScrollHandle::new(),
             graph_column_width: None,
             expanded_branches: HashSet::new(),
+            collapsed_files: HashSet::new(),
             message_width: None,
             pending_reveal: false,
             selection: None,
@@ -3227,6 +3230,192 @@ impl Nekora {
             .into_any_element()
     }
 
+    fn file_view_switch(&self, cx: &mut Context<Self>) -> Div {
+        row()
+            .flex_none()
+            .gap(rems(2. / 16.))
+            .p(px(2.))
+            .rounded(px(5.))
+            .bg(rgb(BG))
+            .children(
+                [(FileView::List, "リスト"), (FileView::Tree, "ツリー")]
+                    .into_iter()
+                    .map(|(view, label)| {
+                        row()
+                            .id(label)
+                            .tab_index(0)
+                            .h(rems(24. / 16.))
+                            .px(px(7.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus(|s| s.border_color(rgb(MINT)))
+                            .text_size(rems(11. / 16.))
+                            .text_color(rgb(SECOND))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(CONTROL)))
+                            .when(self.session.file_view == view, |s| {
+                                s.bg(rgb(SELECT)).text_color(rgb(MINT))
+                            })
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.session.file_view = view;
+                                this.save();
+                                cx.notify();
+                            }))
+                    }),
+            )
+    }
+
+    fn file_rows(
+        &self,
+        tab: &Tab,
+        detail: &Detail,
+        group: FileGroup,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let id = tab.id;
+        let tree = self.session.file_view == FileView::Tree;
+        let enabled = !tab.busy && !tab.loading;
+        let selected = tab.show_diff && group.staged().is_none_or(|staged| staged == tab.staged);
+        file_tree::entries(
+            &detail.files,
+            group,
+            self.session.file_view,
+            &tab.collapsed_files,
+        )
+        .into_iter()
+        .map(|entry| {
+            let hint: SharedString = entry.path.clone().into();
+            let base = row()
+                .min_h(rems(32. / 16.))
+                .pl(px(7. + entry.depth.min(6) as f32 * 10.))
+                .pr(px(7.))
+                .gap(rems(6. / 16.))
+                .rounded(px(5.));
+            let Some(index) = entry.file else {
+                let key = (group, entry.path.clone());
+                let closed = tab.collapsed_files.contains(&key);
+                let contains_selected = selected
+                    && detail
+                        .files
+                        .get(tab.file)
+                        .is_some_and(|f| f.path.starts_with(&format!("{}/", entry.path)));
+                return base
+                    .id(SharedString::from(format!(
+                        "file-folder-{id}-{}-{}",
+                        group.key(),
+                        entry.path
+                    )))
+                    .tab_index(0)
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus(|s| s.border_color(rgb(MINT)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(CONTROL)))
+                    .text_color(rgb(SECOND))
+                    .when(closed && contains_selected, |s| s.text_color(rgb(MINT)))
+                    .tooltip(move |_, cx| cx.new(|_| ToolbarHint(hint.clone())).into())
+                    .child(
+                        div()
+                            .w(px(10.))
+                            .flex_none()
+                            .child(if closed { "›" } else { "⌄" }),
+                    )
+                    .child(icon("folder").size(px(13.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(rems(12. / 16.))
+                            .child(entry.name),
+                    )
+                    .child(muted(entry.count.to_string()).text_size(rems(10. / 16.)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id)
+                            && !tab.collapsed_files.remove(&key)
+                        {
+                            tab.collapsed_files.insert(key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element();
+            };
+            let file = &detail.files[index];
+            let path = file.path.clone();
+            base.id(SharedString::from(format!(
+                "inspector-file-{id}-{}-{index}",
+                group.key()
+            )))
+            .tab_index(0)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus(|s| s.border_color(rgb(MINT)))
+            .cursor_pointer()
+            .when(selected && tab.file == index, |s| s.bg(rgb(SELECT)))
+            .hover(|s| s.bg(rgb(CONTROL)))
+            .tooltip(move |_, cx| cx.new(|_| ToolbarHint(hint.clone())).into())
+            .when(tree, |s| s.child(div().w(px(10.)).flex_none()))
+            .child(icon("file").size(px(13.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(rems(12. / 16.))
+                    .child(entry.name),
+            )
+            .when_some(group.staged(), |s, staged| {
+                s.child(
+                    button(
+                        SharedString::from(format!("stage-file-{}-{index}", group.key())),
+                        if staged { "解除" } else { "ステージ" },
+                        if staged { "x" } else { "plus" },
+                    )
+                    .flex_none()
+                    .text_size(rems(10. / 16.))
+                    .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if enabled {
+                            this.operate(
+                                id,
+                                if staged {
+                                    Operation::Unstage(path.clone())
+                                } else {
+                                    Operation::Stage(path.clone())
+                                },
+                                cx,
+                            );
+                        }
+                    })),
+                )
+            })
+            .when(group == FileGroup::Commit, |s| {
+                s.child(
+                    div()
+                        .text_size(rems(10. / 16.))
+                        .text_color(rgb(0xa8dcb7))
+                        .child(format!("+{}", file.added)),
+                )
+                .child(
+                    div()
+                        .text_size(rems(10. / 16.))
+                        .text_color(rgb(0xee9a98))
+                        .child(format!("−{}", file.deleted)),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if enabled {
+                    this.choose_file(id, index, group.staged().unwrap_or(false), cx);
+                }
+            }))
+            .into_any_element()
+        })
+        .collect()
+    }
+
     fn working_inspector(
         &self,
         tab: &Tab,
@@ -3304,6 +3493,14 @@ impl Nekora {
                     ),
             )
             .child(
+                row()
+                    .flex_none()
+                    .px(px(12.))
+                    .py(rems(4. / 16.))
+                    .justify_end()
+                    .child(self.file_view_switch(cx)),
+            )
+            .child(
                 column()
                     .id(("working-files", id))
                     .flex_1()
@@ -3339,84 +3536,16 @@ impl Nekora {
                             .when(count == 0, |s| {
                                 s.child(muted("変更はありません").px(px(8.)).py(rems(6. / 16.)))
                             })
-                            .children(
-                                detail
-                                    .files
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, f)| if staged { f.staged } else { f.unstaged })
-                                    .map(|(i, f)| {
-                                        let path = f.path.clone();
-                                        let active =
-                                            tab.show_diff && tab.file == i && tab.staged == staged;
-                                        column().gap(rems(3. / 16.)).child(
-                                            row()
-                                                .id((
-                                                    if staged {
-                                                        "staged-file"
-                                                    } else {
-                                                        "unstaged-file"
-                                                    },
-                                                    i,
-                                                ))
-                                                .min_h(rems(32. / 16.))
-                                                .px(px(7.))
-                                                .gap(rems(6. / 16.))
-                                                .rounded(px(5.))
-                                                .cursor_pointer()
-                                                .when(active, |s| s.bg(rgb(SELECT)))
-                                                .hover(|s| s.bg(rgb(CONTROL)))
-                                                .child(icon("file").size(px(13.)))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(rems(12. / 16.))
-                                                        .child(f.path.clone()),
-                                                )
-                                                .child(
-                                                    button(
-                                                        (
-                                                            if staged {
-                                                                "unstage-working-file"
-                                                            } else {
-                                                                "stage-working-file"
-                                                            },
-                                                            i,
-                                                        ),
-                                                        if staged {
-                                                            "解除"
-                                                        } else {
-                                                            "ステージ"
-                                                        },
-                                                        if staged { "x" } else { "plus" },
-                                                    )
-                                                    .text_size(rems(10. / 16.))
-                                                    .opacity(if enabled { 1. } else { 0.4 })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        if enabled {
-                                                            this.operate(
-                                                                id,
-                                                                if staged {
-                                                                    Operation::Unstage(path.clone())
-                                                                } else {
-                                                                    Operation::Stage(path.clone())
-                                                                },
-                                                                cx,
-                                                            );
-                                                        }
-                                                    })),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if enabled {
-                                                        this.choose_file(id, i, staged, cx);
-                                                    }
-                                                })),
-                                        )
-                                    }),
-                            )
+                            .children(self.file_rows(
+                                tab,
+                                detail,
+                                if staged {
+                                    FileGroup::Staged
+                                } else {
+                                    FileGroup::Unstaged
+                                },
+                                cx,
+                            ))
                     })),
             )
             .into_any_element()
@@ -3640,9 +3769,16 @@ impl Nekora {
                     .child(
                         row()
                             .py(rems(4. / 16.))
-                            .justify_between()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("変更ファイル"))
-                            .child(muted(format!("{} files", detail.files.len()))),
+                            .gap(rems(6. / 16.))
+                            .child(
+                                div()
+                                    .text_size(rems(12. / 16.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("変更ファイル"),
+                            )
+                            .child(muted(detail.files.len().to_string()).text_size(rems(10. / 16.)))
+                            .child(div().flex_1())
+                            .child(self.file_view_switch(cx)),
                     )
                     .when(detail.files.is_empty(), |s| {
                         s.child(
@@ -3654,43 +3790,7 @@ impl Nekora {
                             .py(rems(12. / 16.)),
                         )
                     })
-                    .children(detail.files.iter().enumerate().map(|(i, f)| {
-                        row()
-                            .id(("changed-file", i))
-                            .min_h(rems(34. / 16.))
-                            .px(px(8.))
-                            .gap(rems(8. / 16.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .when(tab.show_diff && tab.file == i, |s| s.bg(rgb(SELECT)))
-                            .hover(|s| s.bg(rgb(CONTROL)))
-                            .child(icon("file"))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(rems(12. / 16.))
-                                    .child(f.path.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(rems(10. / 16.))
-                                    .text_color(rgb(0xa8dcb7))
-                                    .child(format!("+{}", f.added)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(rems(10. / 16.))
-                                    .text_color(rgb(0xee9a98))
-                                    .child(format!("−{}", f.deleted)),
-                            )
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.choose_file(id, i, false, cx)
-                                }),
-                            )
-                    })),
+                    .children(self.file_rows(tab, detail, FileGroup::Commit, cx)),
             )
             .into_any_element()
     }
