@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Build metadata and Developer ID/notarization packaging for Nekora (stdlib only)."""
+import argparse
+import base64
+import binascii
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+REQUIRED_SECRETS = (
+    "MACOS_CERTIFICATE_BASE64", "MACOS_CERTIFICATE_PASSWORD",
+    "APPLE_ID", "APPLE_TEAM_ID", "APPLE_APP_SPECIFIC_PASSWORD",
+)
+TAG_PATTERN = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?")
+
+
+class ReleaseError(Exception):
+    pass
+
+
+def run(args, *, capture=False, quiet=False, check=True, cwd=None):
+    # Never print command arguments: security/notarytool arguments contain credentials.
+    return subprocess.run(
+        [str(a) for a in args], cwd=cwd, check=check, text=True,
+        stdout=subprocess.PIPE if capture else (subprocess.DEVNULL if quiet else None),
+    )
+
+
+def package_version(root=ROOT):
+    return tomllib.loads((root / "Cargo.toml").read_text())["package"]["version"]
+
+
+def release_version(tag, expected_version):
+    match = TAG_PATTERN.fullmatch(tag)
+    if not match or (match[4] and any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in match[4].split("."))):
+        raise ReleaseError("Tag must be vX.Y.Z or vX.Y.Z-prerelease (no leading zeroes).")
+    if tag[1:] != expected_version:
+        raise ReleaseError("Release tag must match Cargo.toml package.version.")
+    return ".".join(match.group(i) for i in (1, 2, 3))
+
+
+def build_number(value):
+    if not re.fullmatch(r"[1-9][0-9]*(?:\.[0-9]+){0,2}", value):
+        raise ReleaseError("Build number must contain one to three numeric components.")
+    return value
+
+
+def write_metadata(app, version, number=None):
+    core = release_version("v" + version, version)
+    path = app / "Contents/Info.plist"
+    info = plistlib.loads(path.read_bytes())
+    info["CFBundleShortVersionString"] = core
+    if number is not None:
+        info["CFBundleVersion"] = build_number(number)
+    path.write_bytes(plistlib.dumps(info, sort_keys=False))
+
+
+def validate_source(root, tag):
+    release_version(tag, package_version(root))
+    target = run(["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"], capture=True, cwd=root).stdout.strip()
+    head = run(["git", "rev-parse", "HEAD"], capture=True, cwd=root).stdout.strip()
+    if head != target:
+        raise ReleaseError("Checkout must match the requested release tag.")
+    run(["git", "merge-base", "--is-ancestor", head, "refs/remotes/origin/main"], cwd=root)
+    if run(["git", "status", "--porcelain"], capture=True, cwd=root).stdout:
+        raise ReleaseError("Release source must have a clean working tree.")
+    return head
+
+
+def select_identity(output, team):
+    if not re.fullmatch(r"[A-Z0-9]{10}", team):
+        raise ReleaseError("APPLE_TEAM_ID must be a 10-character Team ID.")
+    matches = re.findall(r'^\s*\d+\) ([A-Fa-f0-9]{40}) "Developer ID Application: [^"\n]+ \(' + re.escape(team) + r'\)"\s*$', output, re.M)
+    if len(matches) != 1:
+        raise ReleaseError("The temporary keychain must contain exactly one valid Developer ID Application identity for APPLE_TEAM_ID.")
+    return matches[0]
+
+
+def signing_details(app, team):
+    result = subprocess.run(["codesign", "--display", "--verbose=4", str(app)], capture_output=True, text=True, check=True)
+    details = result.stderr
+    if f"TeamIdentifier={team}" not in details.splitlines() or "Authority=Developer ID Application:" not in details:
+        raise ReleaseError("App signature does not match the expected Developer ID team.")
+    if not re.search(r"flags=0x[0-9a-f]+\([^\n]*runtime", details):
+        raise ReleaseError("Hardened Runtime is missing from the app signature.")
+    if "Timestamp=" not in details:
+        raise ReleaseError("The app signature has no secure timestamp.")
+    run(["codesign", "--verify", "--deep", "--strict", app])
+
+
+@contextmanager
+def signing_credentials(directory, env):
+    for key in REQUIRED_SECRETS:
+        if not env.get(key):
+            raise ReleaseError(f"Missing GitHub Secret: {key}")
+    if not re.fullmatch(r"[A-Z0-9]{10}", env["APPLE_TEAM_ID"]):
+        raise ReleaseError("APPLE_TEAM_ID must be a 10-character Team ID.")
+    if directory.exists():
+        raise ReleaseError("Signing directory already exists; clean up the previous signing attempt first.")
+    directory.mkdir(mode=0o700, parents=True)
+    keychain = directory / "release.keychain-db"
+    password = secrets.token_urlsafe(32)
+    try:
+        try:
+            certificate = base64.b64decode("".join(env["MACOS_CERTIFICATE_BASE64"].split()), validate=True)
+        except (binascii.Error, ValueError):
+            raise ReleaseError("MACOS_CERTIFICATE_BASE64 is not valid Base64.") from None
+        if not certificate:
+            raise ReleaseError("MACOS_CERTIFICATE_BASE64 decoded to an empty file.")
+        certificate_path = directory / "DeveloperID.p12"
+        certificate_path.write_bytes(certificate)
+        certificate_path.chmod(0o600)
+        run(["security", "create-keychain", "-p", password, keychain], quiet=True)
+        run(["security", "set-keychain-settings", "-lut", "21600", keychain], quiet=True)
+        run(["security", "unlock-keychain", "-p", password, keychain], quiet=True)
+        run(["security", "import", certificate_path, "-k", keychain, "-P", env["MACOS_CERTIFICATE_PASSWORD"], "-t", "cert", "-f", "pkcs12", "-T", "/usr/bin/codesign"], quiet=True)
+        # Apple's current Developer ID intermediate, imported only into this keychain.
+        intermediate = directory / "DeveloperIDG2CA.cer"
+        with urllib.request.urlopen("https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer", timeout=30) as response:
+            intermediate.write_bytes(response.read())
+        run(["security", "import", intermediate, "-k", keychain], quiet=True)
+        run(["security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", password, keychain], quiet=True)
+        identity = select_identity(run(["security", "find-identity", "-v", "-p", "codesigning", keychain], capture=True).stdout, env["APPLE_TEAM_ID"])
+        run(["xcrun", "notarytool", "store-credentials", "NekoraRelease", "--apple-id", env["APPLE_ID"], "--team-id", env["APPLE_TEAM_ID"], "--password", env["APPLE_APP_SPECIFIC_PASSWORD"], "--keychain", keychain, "--validate"], quiet=True)
+        yield keychain, identity
+    finally:
+        cleanup_credentials(directory)
+
+
+def cleanup_credentials(directory):
+    keychain = directory / "release.keychain-db"
+    if keychain.exists():
+        run(["security", "delete-keychain", keychain], quiet=True, check=False)
+    if directory.exists():
+        shutil.rmtree(directory)
+
+
+def safe_diagnostic(text):
+    values = [os.environ.get(key, "") for key in REQUIRED_SECRETS]
+    def redact(value):
+        if isinstance(value, str):
+            for secret in values:
+                if secret:
+                    value = value.replace(secret, "[REDACTED]")
+        elif isinstance(value, dict):
+            value = {key: redact(item) for key, item in value.items()}
+        elif isinstance(value, list):
+            value = [redact(item) for item in value]
+        return value
+    try:
+        return json.dumps(redact(json.loads(text)), indent=2) + "\n"
+    except json.JSONDecodeError:
+        return redact(text)
+
+
+def notarize(path, keychain, reports, label):
+    result = run(["xcrun", "notarytool", "submit", path, "--keychain-profile", "NekoraRelease", "--keychain", keychain, "--wait", "--timeout", "30m", "--output-format", "json"], capture=True, check=False)
+    reports.mkdir(parents=True, exist_ok=True)
+    (reports / f"{label}-submission.json").write_text(safe_diagnostic(result.stdout))
+    try:
+        response = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise ReleaseError("Notarization returned no JSON result; see the Actions log.") from None
+    try:
+        submission_id = str(uuid.UUID(response["id"]))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ReleaseError("Notarization returned no valid submission ID; see the Actions log.") from None
+    print(f"{label} notarization: {response.get('status', 'unknown')} ({submission_id})", flush=True)
+    log = reports / f"{label}-log.json"
+    run(["xcrun", "notarytool", "log", submission_id, "--keychain-profile", "NekoraRelease", "--keychain", keychain, log], check=False, quiet=True)
+    if log.exists():
+        log.write_text(safe_diagnostic(log.read_text()))
+    if result.returncode != 0 or response.get("status") != "Accepted":
+        raise ReleaseError(f"{label} notarization was not Accepted. Distribution files were not published.")
+    return submission_id
+
+
+def archive_app(app, destination):
+    run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, destination])
+
+
+def create_dmg(app, destination, stage):
+    stage.mkdir()
+    run(["ditto", app, stage / "Nekora.app"])
+    (stage / "Applications").symlink_to("/Applications")
+    run(["hdiutil", "create", "-volname", "Nekora", "-srcfolder", stage, "-format", "UDZO", destination])
+    run(["hdiutil", "verify", destination])
+
+
+def write_checksums(paths, destination):
+    destination.write_text("".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in paths))
+
+
+def release(root, tag, number, env):
+    commit = validate_source(root, tag)
+    build_number(number)
+    app = root / "dist/Nekora.app"
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    version = package_version(root)
+    if info["CFBundleShortVersionString"] != release_version(tag, version) or info["CFBundleVersion"] != number:
+        raise ReleaseError("Bundle metadata does not match the release. Build with NEKORA_BUILD_NUMBER first.")
+    if run(["lipo", "-archs", app / "Contents/MacOS/Nekora"], capture=True).stdout.strip() != "arm64":
+        raise ReleaseError("This release workflow requires an Apple Silicon (arm64) binary.")
+    output = root / "dist/release"
+    if output.exists():
+        raise ReleaseError("dist/release already exists; release files are never overwritten.")
+    runner_temp = Path(env.get("RUNNER_TEMP", tempfile.gettempdir()))
+    reports = root / "dist/notarization"
+    with signing_credentials(runner_temp / "nekora-signing", env) as (keychain, identity):
+        run(["codesign", "--force", "--sign", identity, "--keychain", keychain, "--options", "runtime", "--timestamp", app])
+        signing_details(app, env["APPLE_TEAM_ID"])
+        with tempfile.TemporaryDirectory(prefix="nekora-distribution-", dir=runner_temp) as temporary:
+            work = Path(temporary)
+            submission = work / "submission.zip"
+            archive_app(app, submission)
+            app_id = notarize(submission, keychain, reports, "app")
+            run(["xcrun", "stapler", "staple", app])
+            run(["xcrun", "stapler", "validate", app])
+            run(["spctl", "--assess", "--type", "execute", "--verbose=4", app])
+            prefix = f"Nekora-{version}-macos-arm64"
+            ready = work / "ready"
+            ready.mkdir()
+            zip_path = ready / f"{prefix}.zip"
+            archive_app(app, zip_path)  # Recreate only after stapling the .app.
+            dmg = ready / f"{prefix}.dmg"
+            create_dmg(app, dmg, work / "dmg-stage")
+            run(["codesign", "--force", "--sign", identity, "--keychain", keychain, "--timestamp", dmg])
+            dmg_id = notarize(dmg, keychain, reports, "dmg")
+            run(["xcrun", "stapler", "staple", dmg])
+            run(["xcrun", "stapler", "validate", dmg])
+            run(["codesign", "--verify", "--strict", dmg])
+            run(["spctl", "--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=4", dmg])
+            # Check the exact ZIP being shipped, including its stapled ticket.
+            unpacked = work / "zip-check"
+            run(["ditto", "-x", "-k", zip_path, unpacked])
+            signing_details(unpacked / "Nekora.app", env["APPLE_TEAM_ID"])
+            run(["xcrun", "stapler", "validate", unpacked / "Nekora.app"])
+            write_checksums([zip_path, dmg], ready / "SHA256SUMS")
+            (ready / "release-metadata.json").write_text(json.dumps({"tag": tag, "commit": commit, "version": version, "build": number, "architecture": "arm64", "minimum_macos": "13.0", "app_notarization_id": app_id, "dmg_notarization_id": dmg_id}, indent=2) + "\n")
+            shutil.copytree(ready, output)
+    print(f"Verified release files: {output}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    metadata = sub.add_parser("metadata")
+    metadata.add_argument("--app", type=Path, required=True)
+    metadata.add_argument("--build-number", default=os.environ.get("NEKORA_BUILD_NUMBER"))
+    validate = sub.add_parser("validate")
+    validate.add_argument("--tag", required=True)
+    notarize_parser = sub.add_parser("notarize")
+    notarize_parser.add_argument("--tag", required=True)
+    notarize_parser.add_argument("--build-number", required=True)
+    sub.add_parser("cleanup")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "metadata":
+            write_metadata(args.app, package_version(), args.build_number)
+        elif args.command == "validate":
+            print(validate_source(ROOT, args.tag))
+        elif args.command == "cleanup":
+            if not os.environ.get("RUNNER_TEMP"):
+                raise ReleaseError("Cleanup requires RUNNER_TEMP.")
+            cleanup_credentials(Path(os.environ["RUNNER_TEMP"]) / "nekora-signing")
+        else:
+            release(ROOT, args.tag, args.build_number, os.environ)
+    except subprocess.CalledProcessError as error:
+        # CalledProcessError.__str__ includes the full command, which may contain secrets.
+        print(f"{Path(str(error.cmd[0])).name} failed (exit {error.returncode}); see the preceding tool output.", file=sys.stderr)
+        return 1
+    except (ReleaseError, OSError, ValueError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

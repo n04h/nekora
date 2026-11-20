@@ -1,0 +1,171 @@
+"""Release guards and failure handling; no Apple credentials/network are used."""
+import base64
+from contextlib import contextmanager
+import io
+import json
+from pathlib import Path
+import plistlib
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import release_macos as release
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_versions_match_source_and_prerelease_has_numeric_bundle_version(self):
+        self.assertEqual(release.release_version("v0.1.0", "0.1.0"), "0.1.0")
+        self.assertEqual(release.release_version("v1.2.3-beta.2", "1.2.3-beta.2"), "1.2.3")
+        for tag, version in [("v01.2.3", "01.2.3"), ("v1.2.3-01", "1.2.3-01"), ("v1.2.3/path", "1.2.3/path"), ("v1.2.3\n", "1.2.3\n"), ("v1.2.3", "1.2.4")]:
+            with self.subTest(tag=tag), self.assertRaises(release.ReleaseError):
+                release.release_version(tag, version)
+
+    def test_metadata_keeps_bundle_identity_icon_and_os_requirement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "Nekora.app"
+            info = app / "Contents/Info.plist"
+            info.parent.mkdir(parents=True)
+            original = {"CFBundleIdentifier": "dev.n04h.nekora", "CFBundleIconFile": "Nekora.icns", "LSMinimumSystemVersion": "13.0", "CFBundleVersion": "1"}
+            info.write_bytes(plistlib.dumps(original))
+            release.write_metadata(app, "0.2.0-beta.1", "12.2")
+            updated = plistlib.loads(info.read_bytes())
+            self.assertEqual(updated, {**original, "CFBundleShortVersionString": "0.2.0", "CFBundleVersion": "12.2"})
+            for number in ["", "0", "1.2.3.4", "1\n", "../2"]:
+                with self.subTest(number=number), self.assertRaises(release.ReleaseError):
+                    release.write_metadata(app, "0.2.0", number)
+            self.assertEqual(plistlib.loads(info.read_bytes()), updated)
+
+    def git_fixture(self, root):
+        def git(*args):
+            return subprocess.run(["git", "-C", str(root), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout.strip()
+        git("init", "-b", "main")
+        for key, value in [("user.name", "Release Test"), ("user.email", "test@example.invalid"), ("commit.gpgsign", "false"), ("tag.gpgsign", "false"), ("core.hooksPath", "/dev/null")]:
+            git("config", key, value)
+        (root / "Cargo.toml").write_text('[package]\nname = "nekora"\nversion = "0.1.0"\n')
+        git("add", "Cargo.toml")
+        git("commit", "-m", "release source")
+        git("tag", "v0.1.0")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        return git
+
+    def test_tag_must_be_checked_out_clean_and_on_main(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            git = self.git_fixture(root)
+            self.assertEqual(release.validate_source(root, "v0.1.0"), git("rev-parse", "HEAD"))
+            (root / "untracked").write_text("unreviewed")
+            with self.assertRaises(release.ReleaseError):
+                release.validate_source(root, "v0.1.0")
+            (root / "untracked").unlink()
+            git("switch", "-c", "side")
+            git("commit", "--allow-empty", "-m", "outside main")
+            with self.assertRaises(release.ReleaseError):
+                release.validate_source(root, "v0.1.0")
+            git("tag", "-f", "v0.1.0")
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.validate_source(root, "v0.1.0")
+
+    def test_only_one_matching_developer_id_application_identity_is_accepted(self):
+        sha = "A" * 40
+        valid = f'  1) {sha} "Developer ID Application: Test (ABCDEFGHIJ)"\n  1 valid identities found\n'
+        self.assertEqual(release.select_identity(valid, "ABCDEFGHIJ"), sha)
+        for identities in [valid.replace("Application", "Installer"), valid.replace("ABCDEFGHIJ", "OTHERTEAM1"), valid + valid, "0 valid identities found"]:
+            with self.assertRaises(release.ReleaseError):
+                release.select_identity(identities, "ABCDEFGHIJ")
+
+    def test_missing_secrets_do_not_create_a_keychain(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(release, "run") as command:
+            directory = Path(temporary) / "credentials"
+            with self.assertRaises(release.ReleaseError), release.signing_credentials(directory, {}):
+                self.fail("Missing secrets must not yield credentials")
+            self.assertFalse(directory.exists())
+            command.assert_not_called()
+
+    def test_failed_certificate_import_cleans_up_private_files_and_keychain(self):
+        env = {key: "test-value" for key in release.REQUIRED_SECRETS}
+        env.update(APPLE_TEAM_ID="ABCDEFGHIJ", MACOS_CERTIFICATE_BASE64=base64.b64encode(b"private certificate canary").decode())
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "credentials"
+            calls = []
+            def command(args, **kwargs):
+                calls.append(args)
+                if args[:2] == ["security", "create-keychain"]:
+                    Path(args[-1]).touch()
+                if args[:2] == ["security", "import"]:
+                    raise subprocess.CalledProcessError(1, args)
+                return SimpleNamespace(returncode=0)
+            with patch.object(release, "run", side_effect=command), self.assertRaises(subprocess.CalledProcessError):
+                with release.signing_credentials(directory, env):
+                    self.fail("Failed import must not yield credentials")
+            self.assertFalse(directory.exists())
+            self.assertTrue(any(call[:2] == ["security", "delete-keychain"] for call in calls))
+
+    def test_notary_rejection_and_timeout_are_not_success(self):
+        identifier = "12345678-1234-1234-1234-123456789abc"
+        for status, code in [("Invalid", 0), ("In Progress", 1), ("Accepted", 1)]:
+            with self.subTest(status=status, code=code), tempfile.TemporaryDirectory() as temporary:
+                response = SimpleNamespace(returncode=code, stdout=json.dumps({"id": identifier, "status": status}))
+                with patch.object(release, "run", return_value=response), self.assertRaises(release.ReleaseError):
+                    release.notarize(Path("app.zip"), Path("keychain"), Path(temporary), "app")
+                self.assertTrue((Path(temporary) / "app-submission.json").exists())
+
+    def test_accepted_notarization_records_submission_and_log_request(self):
+        identifier = "12345678-1234-1234-1234-123456789abc"
+        with tempfile.TemporaryDirectory() as temporary:
+            response = SimpleNamespace(returncode=0, stdout=json.dumps({"id": identifier, "status": "Accepted"}))
+            with patch.object(release, "run", return_value=response) as command:
+                self.assertEqual(release.notarize(Path("app.zip"), Path("keychain"), Path(temporary), "app"), identifier)
+                self.assertTrue(any(call.args[0][:3] == ["xcrun", "notarytool", "log"] for call in command.call_args_list))
+
+    def test_malformed_notarization_response_is_rejected(self):
+        for response in ["not json", '[]', '{"status":"Accepted"}', '{"id":"not-a-uuid","status":"Accepted"}']:
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as temporary:
+                result = SimpleNamespace(returncode=0, stdout=response)
+                with patch.object(release, "run", return_value=result), self.assertRaises(release.ReleaseError):
+                    release.notarize(Path("app.zip"), Path("keychain"), Path(temporary), "app")
+
+    def test_diagnostics_redact_credentials_even_when_json_escapes_them(self):
+        secret = 'password-"canary'
+        with patch.dict(release.os.environ, {"MACOS_CERTIFICATE_PASSWORD": secret}):
+            diagnostic = release.safe_diagnostic(json.dumps({"message": secret, "nested": ["failed: " + secret]}))
+            self.assertEqual(json.loads(diagnostic), {"message": "[REDACTED]", "nested": ["failed: [REDACTED]"]})
+
+    def test_failed_app_or_dmg_notarization_never_exports_distribution(self):
+        @contextmanager
+        def credentials(*args):
+            yield Path("temporary.keychain"), "A" * 40
+        for failure in ["app", "dmg"]:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                info = root / "dist/Nekora.app/Contents/Info.plist"
+                info.parent.mkdir(parents=True)
+                info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "1.1"}))
+                def notarize(path, keychain, reports, label):
+                    if label == failure:
+                        raise release.ReleaseError("Rejected")
+                    return "accepted-id"
+                with patch.object(release, "validate_source", return_value="source-sha"), patch.object(release, "package_version", return_value="0.1.0"), patch.object(release, "signing_credentials", credentials), patch.object(release, "run", return_value=SimpleNamespace(stdout="arm64", returncode=0)), patch.object(release, "signing_details"), patch.object(release, "archive_app", side_effect=lambda app, path: path.touch()), patch.object(release, "create_dmg", side_effect=lambda app, path, stage: path.touch()), patch.object(release, "notarize", side_effect=notarize), self.assertRaises(release.ReleaseError):
+                    release.release(root, "v0.1.0", "1.1", {"RUNNER_TEMP": temporary, "APPLE_TEAM_ID": "ABCDEFGHIJ"})
+                self.assertFalse((root / "dist/release").exists())
+
+    def test_command_failure_does_not_print_secret_arguments(self):
+        error = subprocess.CalledProcessError(1, ["security", "import", "-P", "secret-password-canary"])
+        with patch.object(release, "release", side_effect=error), patch("sys.stderr", new_callable=io.StringIO) as output:
+            self.assertEqual(release.main(["notarize", "--tag", "v0.1.0", "--build-number", "1"]), 1)
+            self.assertNotIn("secret-password-canary", output.getvalue())
+            self.assertIn("security failed", output.getvalue())
+
+    def test_checksums_match_exact_distributed_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app_zip = root / "Nekora-0.1.0-macos-arm64.zip"
+            app_zip.write_bytes(b"abc")
+            manifest = root / "SHA256SUMS"
+            release.write_checksums([app_zip], manifest)
+            self.assertEqual(manifest.read_text(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  Nekora-0.1.0-macos-arm64.zip\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

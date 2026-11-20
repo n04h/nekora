@@ -5,7 +5,7 @@ Rust + [GPUI](https://gpui.rs/) で実装した、macOS向けGit GUIの初期版
 
 ## 起動
 
-必要なもの: macOS 13以降、Rust（edition 2024対応）、Git、XcodeとMetal Toolchain。
+必要なもの: macOS 13以降、Rust（edition 2024対応）、Git、Python 3.11以降、XcodeとMetal Toolchain。
 
 ```sh
 # Metalコンパイラがない場合だけ実行

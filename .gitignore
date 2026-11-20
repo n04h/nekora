@@ -1,4 +1,9 @@
 /target/
 /dist/
 .DS_Store
+__pycache__/
+*.p12
+*.p8
+*.keychain-db
+*.p12.base64
 
