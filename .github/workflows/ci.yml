@@ -28,6 +28,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+
       - name: Install Rust
         id: toolchain
         shell: bash
@@ -64,6 +69,9 @@ jobs:
 
       - name: Test
         run: cargo test --locked --all-targets
+
+      - name: Test release tooling
+        run: python3 -m unittest discover -s scripts -p 'test_release_macos.py' -v
 
       - name: Build release app
         run: sh scripts/bundle.sh release

@@ -1,0 +1,166 @@
+name: Release macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing main-branch tag matching Cargo.toml (e.g. v0.1.0)'
+        required: true
+        type: string
+      create_draft:
+        description: Create a draft GitHub Release after verification
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  sign-and-notarize:
+    if: github.ref == 'refs/heads/main'
+    name: Sign and notarize macOS app
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      RELEASE_TAG: ${{ inputs.tag }}
+      NEKORA_BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
+    outputs:
+      artifact-id: ${{ steps.distribution.outputs.artifact-id }}
+    steps:
+      - name: Validate tag syntax before checkout
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ['RELEASE_TAG']
+          if not re.fullmatch(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?', tag):
+              raise SystemExit('Expected an existing vX.Y.Z or vX.Y.Z-prerelease tag')
+          PY
+
+      - name: Checkout tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+
+      - name: Validate source version and main ancestry
+        run: python3 scripts/release_macos.py validate --tag "$RELEASE_TAG"
+
+      - name: Install Rust
+        id: toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          echo "cache-key=$(rustc -vV | shasum -a 256 | cut -d ' ' -f 1)-$(xcodebuild -version | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Metal toolchain
+        run: |
+          if ! xcrun --sdk macosx metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun --sdk macosx metal --version
+
+      - name: Cache Rust build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-release-macos13-${{ steps.toolchain.outputs.cache-key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-release-macos13-${{ steps.toolchain.outputs.cache-key }}-
+
+      - name: Check and test
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+          python3 -m unittest discover -s scripts -p 'test_release_macos.py' -v
+
+      - name: Build release app
+        run: sh scripts/bundle.sh release
+
+      - name: Developer ID sign, notarize and package
+        env:
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: python3 scripts/release_macos.py notarize --tag "$RELEASE_TAG" --build-number "$NEKORA_BUILD_NUMBER"
+
+      - name: Remove temporary signing credentials
+        if: ${{ always() }}
+        run: python3 scripts/release_macos.py cleanup
+
+      - name: Upload notarization diagnostics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: notarization-${{ inputs.tag }}
+          path: dist/notarization/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload verified distribution
+        id: distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Nekora-${{ inputs.tag }}-macos-arm64
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 30
+
+  draft-release:
+    name: Create draft GitHub Release
+    needs: sign-and-notarize
+    if: inputs.create_draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Download this run's verified distribution
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign-and-notarize.outputs.artifact-id }}
+          path: distribution
+
+      - name: Verify checksums
+        working-directory: distribution
+        run: sha256sum --check SHA256SUMS
+
+      - name: Create draft (never overwrite an existing release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: distribution
+        run: |
+          expected=$(python3 -c 'import json; print(json.load(open("release-metadata.json"))["commit"])')
+          actual=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)
+          if [ "$expected" != "$actual" ]; then
+            echo 'Release tag changed after checkout; refusing to create a release.' >&2
+            exit 1
+          fi
+          flags=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" \
+            --verify-tag --draft --generate-notes \
+            "${flags[@]}" \
+            --title "Nekora $RELEASE_TAG" \
+            ./*.zip ./*.dmg SHA256SUMS release-metadata.json
