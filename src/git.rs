@@ -1624,6 +1624,93 @@ mod tests {
     }
 
     #[test]
+    fn large_file_hunks_remain_independently_stageable_in_every_diff_mode() {
+        for mode in [
+            crate::diff::Mode::Hunk,
+            crate::diff::Mode::Inline,
+            crate::diff::Mode::Split,
+        ] {
+            let d = fixture();
+            let p = d.path();
+            let base = (1..=20_000)
+                .map(|i| format!("let value_{i:05} = {i}; // original\n"))
+                .collect::<String>();
+            commit(p, "large.rs", &base, "base");
+            let change = |hunk: usize| {
+                let line = 400 + hunk * 800;
+                (
+                    format!("let value_{line:05} = {line}; // original\n"),
+                    format!("let value_{line:05} = 0; // updated hunk {hunk}\n// extra line\n"),
+                )
+            };
+            let mut changed = base.clone();
+            for hunk in 0..24 {
+                let (old, new) = change(hunk);
+                changed = changed.replace(&old, &new);
+            }
+            std::fs::write(p.join("large.rs"), &changed).unwrap();
+            let file = status(p).unwrap().remove(0);
+            let apply = |staged, index, count| {
+                let canonical = hunk_patch(p, &file, staged).unwrap();
+                let preview =
+                    patch_with_context(p, &Selection::Working, &file, staged, mode.context())
+                        .unwrap();
+                let (lines, actions) = crate::diff::staging_lines(&preview, &canonical.patch);
+                assert_eq!(canonical.hunks.len(), count);
+                assert_eq!(
+                    actions.iter().flatten().copied().collect::<Vec<_>>(),
+                    (0..count).collect::<Vec<_>>()
+                );
+                let header = actions
+                    .iter()
+                    .position(|action| *action == Some(index))
+                    .unwrap();
+                assert_eq!(lines[header].kind, '@');
+                if mode == crate::diff::Mode::Split {
+                    assert!(
+                        crate::diff::split_rows(&lines)
+                            .contains(&crate::diff::SplitRow::Meta(header))
+                    );
+                }
+                operate(
+                    p,
+                    &Operation::ApplyHunk {
+                        file: file.clone(),
+                        staged,
+                        expected: canonical.patch,
+                        index: actions[header].unwrap(),
+                    },
+                )
+                .unwrap();
+            };
+            // Stage the middle hunk, then a distant one after the indices shift.
+            apply(false, 12, 24);
+            let (old, new) = change(12);
+            let middle_only = base.replace(&old, &new);
+            assert_eq!(
+                run(p, &["show", ":large.rs"]).unwrap(),
+                middle_only.as_bytes()
+            );
+            apply(false, 18, 23);
+            let (old, new) = change(19);
+            assert_eq!(
+                run(p, &["show", ":large.rs"]).unwrap(),
+                middle_only.replace(&old, &new).as_bytes()
+            );
+            // Unstage only the first staged hunk; keep all 24 working changes.
+            apply(true, 0, 2);
+            assert_eq!(
+                run(p, &["show", ":large.rs"]).unwrap(),
+                base.replace(&old, &new).as_bytes()
+            );
+            assert_eq!(
+                std::fs::read_to_string(p.join("large.rs")).unwrap(),
+                changed
+            );
+        }
+    }
+
+    #[test]
     fn staging_and_unstaging_individual_hunks_preserves_other_changes_and_worktree() {
         let d = fixture();
         let p = d.path();
