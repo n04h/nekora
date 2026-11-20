@@ -977,6 +977,8 @@ pub enum Operation {
     AbortCherryPick,
     Stage(String),
     Unstage(String),
+    StageAll,
+    UnstageAll,
     ApplyHunk {
         file: FileChange,
         staged: bool,
@@ -994,6 +996,18 @@ pub enum Operation {
     ApplyStash(String),
     Undo(CommitEdit),
     Redo(CommitEdit),
+}
+impl Operation {
+    pub fn is_staging(&self) -> bool {
+        matches!(
+            self,
+            Self::Stage(_)
+                | Self::Unstage(_)
+                | Self::StageAll
+                | Self::UnstageAll
+                | Self::ApplyHunk { .. }
+        )
+    }
 }
 pub fn operate(path: &Path, op: &Operation) -> Result<String> {
     match op {
@@ -1040,6 +1054,28 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
         }
         Operation::Stage(file) => stage_file(path, file, false),
         Operation::Unstage(file) => stage_file(path, file, true),
+        Operation::StageAll => text(path, &["add", "--all"]),
+        Operation::UnstageAll => {
+            let root = PathBuf::from(text(path, &["rev-parse", "--show-toplevel"])?);
+            if has_head(&root) {
+                text(&root, &["restore", "--staged", "--", "."])
+            } else {
+                // Before the first commit, clear only the index, including files
+                // that have been edited or deleted since they were staged.
+                text(
+                    &root,
+                    &[
+                        "rm",
+                        "--cached",
+                        "--force",
+                        "-r",
+                        "--ignore-unmatch",
+                        "--",
+                        ".",
+                    ],
+                )
+            }
+        }
         Operation::ApplyHunk {
             file,
             staged,
@@ -1799,6 +1835,129 @@ mod tests {
         );
         assert_eq!(text(p, &["write-tree"]).unwrap(), tree);
         assert_eq!(std::fs::read_to_string(p.join("a")).unwrap(), "second\n");
+    }
+
+    #[test]
+    fn bulk_staging_handles_many_files_renames_deletions_and_literal_names() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, ".gitignore", "ignored/\n", "ignore rules");
+        commit(p, "tracked.txt", "base\n", "tracked");
+        commit(p, "deleted.txt", "delete me\n", "deleted");
+        commit(p, "old name.txt", "rename me\n", "rename");
+        let head = text(p, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(p.join("tracked.txt"), "staged\n").unwrap();
+        operate(p, &Operation::Stage("tracked.txt".into())).unwrap();
+        std::fs::write(p.join("tracked.txt"), "latest working version\n").unwrap();
+        std::fs::remove_file(p.join("deleted.txt")).unwrap();
+        run(p, &["mv", "old name.txt", "renamed file.txt"]).unwrap();
+        let mut snapshots = vec![
+            (
+                "tracked.txt".to_owned(),
+                b"latest working version\n".to_vec(),
+            ),
+            ("renamed file.txt".to_owned(), b"rename me\n".to_vec()),
+        ];
+        for name in [
+            "--option.txt",
+            ":(glob)*[1]\n.txt",
+            "日本語 file.txt",
+            "binary.dat",
+        ] {
+            let content = vec![0, 1, 255, 10];
+            std::fs::write(p.join(name), &content).unwrap();
+            snapshots.push((name.into(), content));
+        }
+        for i in 0..512 {
+            let name = format!("nested/group{}/file {i}.rs", i % 8);
+            let content = format!("let value = {i};\n").into_bytes();
+            std::fs::create_dir_all(p.join(&name).parent().unwrap()).unwrap();
+            std::fs::write(p.join(&name), &content).unwrap();
+            snapshots.push((name, content));
+        }
+        std::fs::create_dir(p.join("ignored")).unwrap();
+        std::fs::write(p.join("ignored/keep.txt"), "ignored\n").unwrap();
+        // Both bulk operations cover the whole repository even from a subdirectory.
+        operate(&p.join("nested"), &Operation::StageAll).unwrap();
+        assert!(status(p).unwrap().iter().all(|f| f.staged && !f.unstaged));
+        let exported = tempfile::tempdir().unwrap();
+        run(
+            p,
+            &[
+                "checkout-index",
+                "--all",
+                &format!("--prefix={}/", exported.path().display()),
+            ],
+        )
+        .unwrap();
+        for (name, bytes) in &snapshots {
+            assert_eq!(std::fs::read(exported.path().join(name)).unwrap(), *bytes);
+        }
+        assert!(run(p, &["show", ":deleted.txt"]).is_err());
+        assert!(run(p, &["show", ":old name.txt"]).is_err());
+        assert!(run(p, &["show", ":ignored/keep.txt"]).is_err());
+        operate(&p.join("nested"), &Operation::UnstageAll).unwrap();
+        assert!(status(p).unwrap().iter().all(|f| !f.staged));
+        assert_eq!(
+            text(p, &["write-tree"]).unwrap(),
+            text(p, &["rev-parse", "HEAD^{tree}"]).unwrap()
+        );
+        assert_eq!(text(p, &["rev-parse", "HEAD"]).unwrap(), head);
+        for (name, bytes) in &snapshots {
+            assert_eq!(std::fs::read(p.join(name)).unwrap(), *bytes);
+        }
+        assert!(!p.join("deleted.txt").exists());
+        assert!(!p.join("old name.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(p.join("ignored/keep.txt")).unwrap(),
+            "ignored\n"
+        );
+        operate(p, &Operation::UnstageAll).unwrap();
+    }
+
+    #[test]
+    fn bulk_unstage_before_first_commit_preserves_edits_and_deleted_files() {
+        let d = fixture();
+        let p = d.path();
+        std::fs::create_dir(p.join("nested")).unwrap();
+        std::fs::write(p.join("nested/new.txt"), "initial\n").unwrap();
+        std::fs::write(p.join("deleted.txt"), "initial\n").unwrap();
+        operate(p, &Operation::StageAll).unwrap();
+        std::fs::write(p.join("nested/new.txt"), "later edit\n").unwrap();
+        std::fs::remove_file(p.join("deleted.txt")).unwrap();
+        operate(&p.join("nested"), &Operation::UnstageAll).unwrap();
+        assert!(run(p, &["ls-files", "-z"]).unwrap().is_empty());
+        assert!(!has_head(p));
+        assert!(!p.join("deleted.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(p.join("nested/new.txt")).unwrap(),
+            "later edit\n"
+        );
+        operate(p, &Operation::UnstageAll).unwrap();
+        operate(p, &Operation::StageAll).unwrap();
+        assert_eq!(
+            run(p, &["show", ":nested/new.txt"]).unwrap(),
+            b"later edit\n"
+        );
+    }
+
+    #[test]
+    fn bulk_staging_lock_failures_preserve_index_and_working_files() {
+        let d = fixture();
+        let p = d.path();
+        commit(p, "a", "base\n", "base");
+        std::fs::write(p.join("a"), "staged\n").unwrap();
+        operate(p, &Operation::StageAll).unwrap();
+        std::fs::write(p.join("a"), "working\n").unwrap();
+        let tree = text(p, &["write-tree"]).unwrap();
+        std::fs::write(p.join(".git/index.lock"), "test lock").unwrap();
+        for op in [Operation::StageAll, Operation::UnstageAll] {
+            assert!(operate(p, &op).is_err());
+            assert_eq!(run(p, &["show", ":a"]).unwrap(), b"staged\n");
+            assert_eq!(std::fs::read_to_string(p.join("a")).unwrap(), "working\n");
+        }
+        std::fs::remove_file(p.join(".git/index.lock")).unwrap();
+        assert_eq!(text(p, &["write-tree"]).unwrap(), tree);
     }
 
     #[test]

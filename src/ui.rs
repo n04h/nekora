@@ -1017,10 +1017,7 @@ impl Nekora {
                 return;
             }
             tab.busy = true;
-            if !matches!(
-                op,
-                Operation::Stage(_) | Operation::Unstage(_) | Operation::ApplyHunk { .. }
-            ) {
+            if !op.is_staging() {
                 self.notice = Some((
                     match &op {
                         Operation::UpdateLocalFromRemote(name) => {
@@ -1298,12 +1295,7 @@ impl Nekora {
                                         tab.redo = None;
                                     }
                                 }
-                                let staging = matches!(
-                                    op,
-                                    Operation::Stage(_)
-                                        | Operation::Unstage(_)
-                                        | Operation::ApplyHunk { .. }
-                                );
+                                let staging = op.is_staging();
                                 if staging && tab.show_diff {
                                     tab.restore_file = tab
                                         .detail
@@ -3515,23 +3507,69 @@ impl Nekora {
                             .iter()
                             .filter(|f| if staged { f.staged } else { f.unstaged })
                             .count();
+                        let can_apply_all = enabled && count > 0;
                         column()
                             .gap(rems(4. / 16.))
                             .child(
                                 row()
                                     .py(rems(6. / 16.))
+                                    .flex_wrap()
                                     .border_b_1()
                                     .border_color(rgb(LINE))
                                     .gap(rems(6. / 16.))
-                                    .child(icon(if staged { "circle-check" } else { "file-code" }))
                                     .child(
-                                        div().font_weight(FontWeight::SEMIBOLD).child(if staged {
-                                            "Staged"
-                                        } else {
-                                            "Unstaged"
-                                        }),
+                                        row()
+                                            .flex_1()
+                                            .min_w(rems(110. / 16.))
+                                            .gap(rems(6. / 16.))
+                                            .child(icon(if staged {
+                                                "circle-check"
+                                            } else {
+                                                "file-code"
+                                            }))
+                                            .child(
+                                                div().font_weight(FontWeight::SEMIBOLD).child(
+                                                    if staged { "Staged" } else { "Unstaged" },
+                                                ),
+                                            )
+                                            .child(muted(count.to_string())),
                                     )
-                                    .child(muted(count.to_string())),
+                                    .child(
+                                        button(
+                                            if staged {
+                                                "unstage-all-files"
+                                            } else {
+                                                "stage-all-files"
+                                            },
+                                            if staged {
+                                                "すべて解除"
+                                            } else {
+                                                "すべてステージ"
+                                            },
+                                            if staged { "x" } else { "plus" },
+                                        )
+                                        .flex_none()
+                                        .text_size(rems(10. / 16.))
+                                        .when(!can_apply_all, |s| {
+                                            s.opacity(0.4).cursor_default().tab_index(-1)
+                                        })
+                                        .when(
+                                            can_apply_all,
+                                            |s| {
+                                                s.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.operate(
+                                                        id,
+                                                        if staged {
+                                                            Operation::UnstageAll
+                                                        } else {
+                                                            Operation::StageAll
+                                                        },
+                                                        cx,
+                                                    );
+                                                }))
+                                            },
+                                        ),
+                                    ),
                             )
                             .when(count == 0, |s| {
                                 s.child(muted("変更はありません").px(px(8.)).py(rems(6. / 16.)))
