@@ -1014,15 +1014,20 @@ impl Nekora {
                 return;
             }
             tab.busy = true;
-            self.notice = Some((
-                match &op {
-                    Operation::UpdateLocalFromRemote(name) => {
-                        format!("{name} からFetchしてローカルブランチを更新中…")
-                    }
-                    _ => "Gitを実行中…".into(),
-                },
-                false,
-            ));
+            if !matches!(
+                op,
+                Operation::Stage(_) | Operation::Unstage(_) | Operation::ApplyHunk { .. }
+            ) {
+                self.notice = Some((
+                    match &op {
+                        Operation::UpdateLocalFromRemote(name) => {
+                            format!("{name} からFetchしてローカルブランチを更新中…")
+                        }
+                        _ => "Gitを実行中…".into(),
+                    },
+                    false,
+                ));
+            }
             let (path, tx) = (tab.path.clone(), self.tx.clone());
             std::thread::spawn(move || {
                 let result = git::operate_recorded(&path, &op).map_err(|e| e.to_string());
@@ -1290,25 +1295,27 @@ impl Nekora {
                                         tab.redo = None;
                                     }
                                 }
-                                if matches!(
+                                let staging = matches!(
                                     op,
                                     Operation::Stage(_)
                                         | Operation::Unstage(_)
                                         | Operation::ApplyHunk { .. }
-                                ) && tab.show_diff
-                                {
+                                );
+                                if staging && tab.show_diff {
                                     tab.restore_file = tab
                                         .detail
                                         .as_ref()
                                         .and_then(|d| d.files.get(tab.file))
                                         .map(|f| (f.path.clone(), tab.staged));
                                 }
-                                self.notice = Some((match op {
-                                    Operation::Undo(_) => "コミットを取り消しました。変更内容はステージに残っています。",
-                                    Operation::Redo(_) => "コミットを復元しました。",
-                                    Operation::UpdateLocalFromRemote(_) | Operation::DeleteBranch { .. } | Operation::Worktree { .. } => &output,
-                                    _ => "完了しました",
-                                }.into(), false));
+                                if !staging {
+                                    self.notice = Some((match op {
+                                        Operation::Undo(_) => "コミットを取り消しました。変更内容はステージに残っています。",
+                                        Operation::Redo(_) => "コミットを復元しました。",
+                                        Operation::UpdateLocalFromRemote(_) | Operation::DeleteBranch { .. } | Operation::Worktree { .. } => &output,
+                                        _ => "完了しました",
+                                    }.into(), false));
+                                }
                                 if let Operation::Commit(message) = &op {
                                     tab.commit_input.update(cx, |input, cx| {
                                         if input.content.as_ref() == message {
