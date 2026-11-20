@@ -120,6 +120,8 @@ swift scripts/generate-icon.swift packaging/Nekora-icon.svg packaging/Nekora.icn
 
 生成する `.app` はローカル開発用のアドホック署名です。配布にはDeveloper ID署名と公証が必要です。
 
+正式配布用の手動ワークフロー、証明書の作成、5つのGitHub Secretsの設定、タグとReleaseの操作は [macOSアプリの正式配布](docs/releasing-macos.md) を参照してください。
+
 ## 構成
 
 - `src/ui.rs`: 画面、状態遷移、非同期Git処理の連携
@@ -137,3 +139,5 @@ swift scripts/generate-icon.swift packaging/Nekora-icon.svg packaging/Nekora.icn
 `main` へのPush、`main` 向けのPull Request、手動実行で、macOS上のフォーマット確認・Clippy・全テスト・リリースアプリのビルドを実行します。Metal Toolchainを必要に応じて準備し、Rustの依存関係とビルド結果をキャッシュします。
 
 成功した実行のArtifactsから `Nekora-macos-arm64` をダウンロードできます。ZIPを展開するとApple Silicon向けの `Nekora.app` が入っています。保持期間は14日です。アプリは開発用のad-hoc署名で、Developer IDによる署名・公証は含みません。
+
+`Release macOS` はmainからの手動実行専用です。指定タグを検証してDeveloper ID署名・公証済みのZIP／DMGを作成し、任意でGitHub Releaseの下書きへ添付します。通常のPushやPRでは起動しません。
