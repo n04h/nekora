@@ -57,8 +57,6 @@ impl FileChange {
 }
 #[derive(Clone, Debug)]
 pub struct Hunk {
-    pub header: String,
-    pub preview: String,
     start: usize,
     end: usize,
 }
@@ -84,18 +82,9 @@ impl HunkPatch {
                     hunk.end = offset;
                 }
                 hunks.push(Hunk {
-                    header: line.trim_end().into(),
-                    preview: String::new(),
                     start: offset,
                     end: 0,
                 });
-            } else if let Some(hunk) = hunks.last_mut()
-                && (line.starts_with('+') || line.starts_with('-'))
-                && hunk.preview.lines().count() < 3
-            {
-                hunk.preview
-                    .extend(line.trim_end_matches('\n').chars().take(120));
-                hunk.preview.push('\n');
             }
             offset += line.len();
         }
@@ -1463,7 +1452,7 @@ fn cherry_pick(path: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim_end().into())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffLine {
     pub old: Option<usize>,
     pub new: Option<usize>,
@@ -1571,6 +1560,67 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn diff_view_hunk_buttons_stage_and_unstage_the_displayed_change_in_every_mode() {
+        for mode in [
+            crate::diff::Mode::Hunk,
+            crate::diff::Mode::Inline,
+            crate::diff::Mode::Split,
+        ] {
+            let d = fixture();
+            let p = d.path();
+            let base = (1..=50).map(|i| format!("line {i}\n")).collect::<String>();
+            commit(p, "a", &base, "base");
+            let changed = base
+                .replace("line 3\n", "first\n")
+                .replace("line 40\n", "last\n");
+            std::fs::write(p.join("a"), &changed).unwrap();
+            let file = status(p).unwrap().remove(0);
+            let canonical = hunk_patch(p, &file, false).unwrap();
+            let preview =
+                patch_with_context(p, &Selection::Working, &file, false, mode.context()).unwrap();
+            let (lines, actions) = crate::diff::staging_lines(&preview, &canonical.patch);
+            assert_eq!(
+                actions.iter().flatten().copied().collect::<Vec<_>>(),
+                vec![0, 1]
+            );
+            let header = actions.iter().position(|h| *h == Some(1)).unwrap();
+            assert!(
+                lines[header..]
+                    .iter()
+                    .any(|line| line.kind == '+' && line.text == "last")
+            );
+            operate(
+                p,
+                &Operation::ApplyHunk {
+                    file: file.clone(),
+                    staged: false,
+                    expected: canonical.patch,
+                    index: actions[header].unwrap(),
+                },
+            )
+            .unwrap();
+            let staged_preview =
+                patch_with_context(p, &Selection::Working, &file, true, mode.context()).unwrap();
+            assert!(staged_preview.contains("+last"));
+            assert!(!staged_preview.contains("+first"));
+            let staged = hunk_patch(p, &file, true).unwrap();
+            let (_, actions) = crate::diff::staging_lines(&staged_preview, &staged.patch);
+            operate(
+                p,
+                &Operation::ApplyHunk {
+                    file,
+                    staged: true,
+                    expected: staged.patch,
+                    index: actions.into_iter().flatten().next().unwrap(),
+                },
+            )
+            .unwrap();
+            assert!(text(p, &["diff", "--cached"]).unwrap().is_empty());
+            assert_eq!(std::fs::read_to_string(p.join("a")).unwrap(), changed);
+        }
     }
 
     #[test]

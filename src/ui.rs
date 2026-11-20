@@ -56,7 +56,8 @@ enum Message {
     ),
 }
 struct PatchPreview {
-    preview: String,
+    lines: Vec<DiffLine>,
+    hunk_actions: Vec<Option<usize>>,
     staging: Option<git::HunkPatch>,
 }
 const WORKING_OID: &str = "nekora:working";
@@ -97,6 +98,7 @@ struct Tab {
     file: usize,
     staged: bool,
     lines: Vec<DiffLine>,
+    hunk_actions: Vec<Option<usize>>,
     widest_line: Option<usize>,
     show_diff: bool,
     diff_mode: DiffMode,
@@ -114,7 +116,7 @@ struct Tab {
     diff_scroll: UniformListScrollHandle,
     message_editor: Option<MessageEditor>,
     commit_input: Entity<TextInput>,
-    working_patch: Option<git::HunkPatch>,
+    working_patch: Option<Rc<git::HunkPatch>>,
     restore_file: Option<(String, bool)>,
     auto_refresh_pending: bool,
     background_reload: bool,
@@ -704,6 +706,7 @@ impl Nekora {
             file: 0,
             staged: false,
             lines: vec![],
+            hunk_actions: vec![],
             widest_line: None,
             show_diff: false,
             diff_mode: DiffMode::default(),
@@ -840,6 +843,7 @@ impl Nekora {
             tab.detail = None;
             tab.detail_loading = true;
             tab.lines.clear();
+            tab.hunk_actions.clear();
             tab.working_patch = None;
             tab.split_rows.clear();
             tab.file = 0;
@@ -895,6 +899,7 @@ impl Nekora {
             tab.staged = staged;
             tab.patch_generation += 1;
             tab.lines.clear();
+            tab.hunk_actions.clear();
             tab.working_patch = None;
             tab.split_rows.clear();
             let preserve_scroll = std::mem::take(&mut tab.preserve_diff_scroll);
@@ -912,7 +917,7 @@ impl Nekora {
                     id,
                     generation,
                     (|| -> anyhow::Result<PatchPreview> {
-                        let preview = if mode == DiffMode::Hunk {
+                        let mut preview = if mode == DiffMode::Hunk {
                             git::patch(&path, &selection, &file, staged)?
                         } else {
                             git::patch_with_context(
@@ -928,7 +933,26 @@ impl Nekora {
                         } else {
                             None
                         };
-                        Ok(PatchPreview { preview, staging })
+                        if mode == DiffMode::Hunk
+                            && let Some(patch) = staging.as_ref().filter(|p| !p.hunks.is_empty())
+                        {
+                            preview.clone_from(&patch.patch);
+                        }
+                        let (lines, hunk_actions) = match &staging {
+                            Some(patch) if !patch.hunks.is_empty() => {
+                                diff::staging_lines(&preview, &patch.patch)
+                            }
+                            _ => {
+                                let lines = git::diff_lines(&preview);
+                                let actions = vec![None; lines.len()];
+                                (lines, actions)
+                            }
+                        };
+                        Ok(PatchPreview {
+                            lines,
+                            hunk_actions,
+                            staging,
+                        })
                     })()
                     .map_err(|e| e.to_string()),
                 ));
@@ -1226,8 +1250,9 @@ impl Nekora {
                         tab.patch_loading = false;
                         match result {
                             Ok(p) => {
-                                tab.lines = git::diff_lines(&p.preview);
-                                tab.working_patch = p.staging;
+                                tab.lines = p.lines;
+                                tab.hunk_actions = p.hunk_actions;
+                                tab.working_patch = p.staging.map(Rc::new);
                                 tab.widest_line = diff::widest_line(&tab.lines);
                                 tab.split_rows = diff::split_rows(&tab.lines);
                                 tab.split_scroll.reset(tab.split_rows.len());
@@ -3029,10 +3054,12 @@ impl Nekora {
                 s.child(
                     list(
                         tab.split_scroll.clone(),
-                        cx.processor(|this, index, _, _| {
+                        cx.processor(|this, index, _, cx| {
                             let tab = this.current().unwrap();
                             match tab.split_rows[index] {
-                                SplitRow::Meta(i) => diff_meta(&tab.lines[i]).into_any_element(),
+                                SplitRow::Meta(i) => {
+                                    this.diff_hunk_header(tab, i, cx).into_any_element()
+                                }
                                 SplitRow::Pair(left, right) => div()
                                     .flex()
                                     .w_full()
@@ -3051,11 +3078,23 @@ impl Nekora {
                     uniform_list(
                         "diff-lines",
                         tab.lines.len(),
-                        cx.processor(|this, range: std::ops::Range<usize>, _, _| {
+                        cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                             let tab = this.current().unwrap();
+                            let viewport_width = f32::from(window.viewport_size().width)
+                                - this.panel_widths(window).inspector;
+                            let offset = tab.diff_scroll.0.borrow().base_handle.offset().x;
                             range
                                 .map(|i| {
                                     let l = &tab.lines[i];
+                                    if l.kind == '@' {
+                                        // Keep the operation in view while long code lines scroll.
+                                        return this
+                                            .diff_hunk_header(tab, i, cx)
+                                            .relative()
+                                            .left(-offset)
+                                            .w(px(viewport_width.max(0.)))
+                                            .into_any_element();
+                                    }
                                     let (bg, fg) = diff_colors(l.kind);
                                     row()
                                         .h(rems(22. / 16.))
@@ -3075,6 +3114,7 @@ impl Nekora {
                                                 .pr(px(20.))
                                                 .child(l.text.replace('\t', "    ")),
                                         )
+                                        .into_any_element()
                                 })
                                 .collect::<Vec<_>>()
                         }),
@@ -3302,192 +3342,146 @@ impl Nekora {
                                         let path = f.path.clone();
                                         let active =
                                             tab.show_diff && tab.file == i && tab.staged == staged;
-                                        column()
-                                            .gap(rems(3. / 16.))
-                                            .child(
-                                                row()
-                                                    .id((
-                                                        if staged {
-                                                            "staged-file"
-                                                        } else {
-                                                            "unstaged-file"
-                                                        },
-                                                        i,
-                                                    ))
-                                                    .min_h(rems(32. / 16.))
-                                                    .px(px(7.))
-                                                    .gap(rems(6. / 16.))
-                                                    .rounded(px(5.))
-                                                    .cursor_pointer()
-                                                    .when(active, |s| s.bg(rgb(SELECT)))
-                                                    .hover(|s| s.bg(rgb(CONTROL)))
-                                                    .child(icon("file").size(px(13.)))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(rems(12. / 16.))
-                                                            .child(f.path.clone()),
-                                                    )
-                                                    .child(
-                                                        button(
-                                                            (
-                                                                if staged {
-                                                                    "unstage-working-file"
-                                                                } else {
-                                                                    "stage-working-file"
-                                                                },
-                                                                i,
-                                                            ),
+                                        column().gap(rems(3. / 16.)).child(
+                                            row()
+                                                .id((
+                                                    if staged {
+                                                        "staged-file"
+                                                    } else {
+                                                        "unstaged-file"
+                                                    },
+                                                    i,
+                                                ))
+                                                .min_h(rems(32. / 16.))
+                                                .px(px(7.))
+                                                .gap(rems(6. / 16.))
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .when(active, |s| s.bg(rgb(SELECT)))
+                                                .hover(|s| s.bg(rgb(CONTROL)))
+                                                .child(icon("file").size(px(13.)))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(rems(12. / 16.))
+                                                        .child(f.path.clone()),
+                                                )
+                                                .child(
+                                                    button(
+                                                        (
                                                             if staged {
-                                                                "解除"
+                                                                "unstage-working-file"
                                                             } else {
-                                                                "ステージ"
+                                                                "stage-working-file"
                                                             },
-                                                            if staged { "x" } else { "plus" },
-                                                        )
-                                                        .text_size(rems(10. / 16.))
-                                                        .opacity(if enabled { 1. } else { 0.4 })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                if enabled {
-                                                                    this.operate(
-                                                                        id,
-                                                                        if staged {
-                                                                            Operation::Unstage(
-                                                                                path.clone(),
-                                                                            )
-                                                                        } else {
-                                                                            Operation::Stage(
-                                                                                path.clone(),
-                                                                            )
-                                                                        },
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            },
-                                                        )),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if enabled {
-                                                                this.choose_file(id, i, staged, cx);
-                                                            }
+                                                            i,
+                                                        ),
+                                                        if staged {
+                                                            "解除"
+                                                        } else {
+                                                            "ステージ"
                                                         },
-                                                    )),
-                                            )
-                                            .when(active, |s| {
-                                                s.child(self.hunk_controls(tab, f, cx))
-                                            })
+                                                        if staged { "x" } else { "plus" },
+                                                    )
+                                                    .text_size(rems(10. / 16.))
+                                                    .opacity(if enabled { 1. } else { 0.4 })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if enabled {
+                                                            this.operate(
+                                                                id,
+                                                                if staged {
+                                                                    Operation::Unstage(path.clone())
+                                                                } else {
+                                                                    Operation::Stage(path.clone())
+                                                                },
+                                                                cx,
+                                                            );
+                                                        }
+                                                    })),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if enabled {
+                                                        this.choose_file(id, i, staged, cx);
+                                                    }
+                                                })),
+                                        )
                                     }),
                             )
                     })),
             )
             .into_any_element()
     }
-    fn hunk_controls(
-        &self,
-        tab: &Tab,
-        file: &git::FileChange,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = tab.id;
-        let staged = tab.staged;
+    fn diff_hunk_header(&self, tab: &Tab, line_index: usize, cx: &mut Context<Self>) -> Div {
+        let line = &tab.lines[line_index];
+        let Some(hunk) = tab.hunk_actions.get(line_index).copied().flatten() else {
+            return diff_meta(line);
+        };
+        let Some(file) = tab.detail.as_ref().and_then(|d| d.files.get(tab.file)) else {
+            return diff_meta(line);
+        };
+        let Some(patch) = tab.working_patch.as_ref() else {
+            return diff_meta(line);
+        };
+        let (id, staged) = (tab.id, tab.staged);
         let enabled = !tab.busy && !tab.loading && !tab.patch_loading;
-        let hunks = tab.working_patch.as_ref();
-        let expected = Rc::new(hunks.map(|p| p.patch.clone()).unwrap_or_default());
-        column()
-            .pl(px(8.))
-            .gap(rems(4. / 16.))
-            .when(tab.patch_loading, |s| s.child(muted("Hunkを読み込み中…")))
-            .when(
-                !tab.patch_loading && hunks.is_none_or(|p| p.hunks.is_empty()),
-                |s| {
-                    s.child(
-                        muted("Hunk操作はありません。ファイル単位で操作できます。")
-                            .text_size(rems(10. / 16.)),
-                    )
-                },
+        let file = file.clone();
+        let expected = patch.clone();
+        row()
+            .w_full()
+            .h(rems(22. / 16.))
+            .px(px(12.))
+            .gap(rems(8. / 16.))
+            .bg(rgb(PANEL))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family("Menlo")
+                    .text_size(rems(11. / 16.))
+                    .text_color(rgb(SECOND))
+                    .child(line.text.clone()),
             )
-            .children(
-                hunks
-                    .into_iter()
-                    .flat_map(|p| {
-                        p.hunks
-                            .iter()
-                            .enumerate()
-                            .map(move |(index, hunk)| (p, index, hunk))
-                    })
-                    .map(|(patch, index, hunk)| {
-                        let file = file.clone();
-                        let expected = expected.clone();
-                        column()
-                            .p(px(7.))
-                            .gap(rems(4. / 16.))
-                            .rounded(px(4.))
-                            .bg(rgb(BG))
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .child(
-                                row()
-                                    .gap(rems(4. / 16.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_size(rems(10. / 16.))
-                                            .text_color(rgb(SECOND))
-                                            .child(format!(
-                                                "Hunk {} / {}",
-                                                index + 1,
-                                                patch.hunks.len()
-                                            )),
-                                    )
-                                    .child(
-                                        button(
-                                            ("apply-working-hunk", index),
-                                            if staged { "解除" } else { "ステージ" },
-                                            if staged { "x" } else { "plus" },
-                                        )
-                                        .text_size(rems(10. / 16.))
-                                        .opacity(if enabled { 1. } else { 0.4 })
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                if enabled {
-                                                    this.operate(
-                                                        id,
-                                                        Operation::ApplyHunk {
-                                                            file: file.clone(),
-                                                            staged,
-                                                            expected: expected.as_ref().clone(),
-                                                            index,
-                                                        },
-                                                        cx,
-                                                    );
-                                                }
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(rems(10. / 16.))
-                                    .text_color(rgb(MUTED))
-                                    .truncate()
-                                    .child(hunk.header.clone()),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_size(rems(10. / 16.))
-                                    .text_color(rgb(SECOND))
-                                    .overflow_hidden()
-                                    .child(hunk.preview.clone()),
-                            )
-                    }),
+            .child(
+                button(
+                    ("apply-diff-hunk", hunk),
+                    if tab.busy {
+                        "処理中…"
+                    } else if staged {
+                        "Unstage Hunk"
+                    } else {
+                        "Stage Hunk"
+                    },
+                    if staged { "x" } else { "plus" },
+                )
+                .flex_none()
+                .h(rems(20. / 16.))
+                .text_size(rems(11. / 16.))
+                .text_color(rgb(MINT))
+                .border_color(rgb(0x588d70))
+                .bg(rgb(0x263b30))
+                .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                .when(enabled, |s| {
+                    s.on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.operate(
+                            id,
+                            Operation::ApplyHunk {
+                                file: file.clone(),
+                                staged,
+                                expected: expected.patch.clone(),
+                                index: hunk,
+                            },
+                            cx,
+                        );
+                    }))
+                }),
             )
-            .into_any_element()
     }
     fn inspector(&self, tab: &Tab, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let id = tab.id;

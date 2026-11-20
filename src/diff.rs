@@ -33,6 +33,7 @@ pub fn widest_line(lines: &[DiffLine]) -> Option<usize> {
     lines
         .iter()
         .enumerate()
+        .filter(|(_, line)| line.kind != '@')
         .max_by_key(|(_, l)| {
             l.text
                 .chars()
@@ -48,6 +49,58 @@ pub fn widest_line(lines: &[DiffLine]) -> Option<usize> {
                 .sum::<usize>()
         })
         .map(|(i, _)| i)
+}
+
+/// Put each selectable five-context hunk at its actual location, even when the
+/// full-file preview merges several hunks into one. Never attach an operation
+/// to a preview that no longer contains the exact canonical changes.
+pub fn staging_lines(preview: &str, canonical: &str) -> (Vec<DiffLine>, Vec<Option<usize>>) {
+    let lines = crate::git::diff_lines(preview);
+    let canonical = crate::git::diff_lines(canonical);
+    let headers: Vec<_> = canonical
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| (line.kind == '@').then_some(i))
+        .collect();
+    let mut anchors = Vec::new();
+    let mut cursor = 0;
+    for (hunk, &header) in headers.iter().enumerate() {
+        let end = headers.get(hunk + 1).copied().unwrap_or(canonical.len());
+        let body = &canonical[header + 1..end];
+        let Some(start) = (!body.is_empty())
+            .then(|| {
+                lines[cursor..]
+                    .windows(body.len())
+                    .position(|part| part == body)
+            })
+            .flatten()
+        else {
+            let actions = vec![None; lines.len()];
+            return (lines, actions);
+        };
+        let start = cursor + start;
+        anchors.push((start, header, hunk));
+        cursor = start + body.len();
+    }
+    if anchors.is_empty() {
+        let actions = vec![None; lines.len()];
+        return (lines, actions);
+    }
+    let mut result = Vec::with_capacity(lines.len() + anchors.len());
+    let mut actions = Vec::with_capacity(result.capacity());
+    let mut anchors = anchors.into_iter().peekable();
+    for (i, line) in lines.into_iter().enumerate() {
+        if anchors.peek().is_some_and(|&(start, _, _)| start == i) {
+            let (_, header, hunk) = anchors.next().unwrap();
+            result.push(canonical[header].clone());
+            actions.push(Some(hunk));
+        }
+        if line.kind != '@' {
+            result.push(line);
+            actions.push(None);
+        }
+    }
+    (result, actions)
 }
 
 /// Align replacement runs, leaving blank cells for unequal additions/deletions.
@@ -89,6 +142,82 @@ pub fn split_rows(lines: &[DiffLine]) -> Vec<SplitRow> {
 mod tests {
     use super::*;
     use crate::git::diff_lines;
+    #[test]
+    fn fixed_hunk_headers_do_not_determine_horizontal_code_width() {
+        let lines = diff_lines("@@ -1 +1 @@ a very long function name\n-short\n+longer code\n");
+        assert_eq!(widest_line(&lines), Some(2));
+    }
+    #[test]
+    fn full_file_preview_keeps_separate_stageable_hunks_at_their_actual_lines() {
+        let canonical = "@@ -2,2 +2,3 @@ first\n same\n-old\n+new\n+extra\n@@ -20 +21 @@ last\n-before\n+after\n";
+        let preview = "@@ -1,21 +1,22 @@\n prefix\n same\n-old\n+new\n+extra\n unchanged\n-before\n+after\n suffix\n";
+        // The second hunk must match the real line numbers, too.
+        let preview = preview.replace(
+            " unchanged\n",
+            &(4..20).map(|_| " unchanged\n").collect::<String>(),
+        );
+        let (lines, actions) = staging_lines(&preview, canonical);
+        let anchors: Vec<_> = actions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.map(|h| (i, h)))
+            .collect();
+        assert_eq!(anchors.len(), 2);
+        for (line, hunk) in anchors {
+            assert_eq!(lines[line].kind, '@');
+            assert_eq!(lines[line + 1].old, Some(if hunk == 0 { 2 } else { 20 }));
+        }
+        assert_eq!(lines.iter().filter(|l| l.kind == '@').count(), 2);
+        assert_eq!(lines[0].text, "prefix");
+        assert_eq!(lines.last().unwrap().text, "suffix");
+        // Split uses the same actionable headers rather than merging them.
+        for row in split_rows(&lines) {
+            if let SplitRow::Meta(i) = row
+                && lines[i].kind == '@'
+            {
+                assert!(actions[i].is_some());
+            }
+        }
+    }
+    #[test]
+    fn hunk_preview_preserves_exact_patch_and_action_order() {
+        let patch = "@@ -0,0 +1 @@\n+new\n\\ No newline at end of file\n";
+        let (lines, actions) = staging_lines(patch, patch);
+        assert_eq!(lines, diff_lines(patch));
+        assert_eq!(actions, vec![Some(0), None, None]);
+        let deletion = "@@ -1 +0,0 @@\n-old\n";
+        assert_eq!(staging_lines(deletion, deletion).1, vec![Some(0), None]);
+    }
+    #[test]
+    fn mismatched_preview_never_gets_a_staging_action() {
+        let patch = "@@ -1 +1 @@\n-old\n+new\n";
+        for preview in [
+            "@@ -1 +1 @@\n-old\n+changed\n",
+            "@@ -2 +2 @@\n-old\n+new\n",
+            "",
+        ] {
+            let (lines, actions) = staging_lines(preview, patch);
+            assert_eq!(lines, diff_lines(preview));
+            assert!(actions.iter().all(Option::is_none));
+        }
+        let (lines, actions) = staging_lines("Binary files a and b differ", "");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(actions, vec![None]);
+    }
+    #[test]
+    fn full_context_insertion_and_deletion_use_independent_hunk_indices() {
+        let canonical = "@@ -1,0 +2 @@\n+insert\n@@ -4 +4,0 @@\n-delete\n";
+        let preview = "@@ -1,5 +1,5 @@\n a\n+insert\n b\n c\n-delete\n e\n";
+        let (lines, actions) = staging_lines(preview, canonical);
+        let headers: Vec<_> = actions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.map(|h| (i, h)))
+            .collect();
+        assert_eq!(headers, vec![(1, 0), (5, 1)]);
+        assert_eq!(lines[2].text, "insert");
+        assert_eq!(lines[6].text, "delete");
+    }
     #[test]
     fn split_aligns_unequal_replacements_and_keeps_hunk_boundaries() {
         let lines =
