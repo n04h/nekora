@@ -112,11 +112,18 @@ impl Session {
     }
     pub fn save(&self) -> anyhow::Result<()> {
         if let Some(path) = Self::path() {
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            let temp = path.with_extension("json.tmp");
-            std::fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
-            std::fs::rename(temp, path)?;
+            self.save_to(&path)?;
         }
+        Ok(())
+    }
+
+    fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        let directory = path.parent().expect("session path has a directory");
+        std::fs::create_dir_all(directory)?;
+        // Each instance writes a complete snapshot before replacing the shared session.
+        let mut snapshot = tempfile::NamedTempFile::new_in(directory)?;
+        std::io::Write::write_all(&mut snapshot, &serde_json::to_vec_pretty(self)?)?;
+        snapshot.persist(path)?;
         Ok(())
     }
 }
@@ -149,6 +156,32 @@ mod tests {
         assert_eq!(loaded.panels.inspector, 470.);
         assert_eq!(loaded.appearance.font_size(), 17);
         assert!(loaded.file_view == crate::file_tree::View::Tree);
+    }
+
+    #[test]
+    fn concurrent_session_writes_publish_complete_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.json");
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for index in 0..4 {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    let session = Session {
+                        tabs: vec![PathBuf::from(format!("repo-{index}"))],
+                        ..Default::default()
+                    };
+                    start.wait();
+                    for _ in 0..8 {
+                        session.save_to(path).unwrap();
+                        let stored: Session =
+                            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                        assert_eq!(stored.tabs.len(), 1);
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
     #[test]
