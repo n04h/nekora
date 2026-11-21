@@ -594,10 +594,19 @@ fn worktrees(path: &Path) -> Result<Vec<Worktree>> {
     Ok(worktrees)
 }
 pub fn status(path: &Path) -> Result<Vec<FileChange>> {
-    let raw = run(
-        path,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )?;
+    status_paths(path, &[])
+}
+
+fn status_paths(path: &Path, paths: &[&str]) -> Result<Vec<FileChange>> {
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--",
+    ];
+    args.extend_from_slice(paths);
+    let raw = run(path, &args)?;
     let mut parts = raw.split(|b| *b == 0);
     let mut files = Vec::new();
     while let Some(p) = parts.next() {
@@ -796,7 +805,8 @@ fn limited_patch(path: &Path, args: &[&str]) -> Result<String> {
 
 /// Canonical, independently selectable hunks, unaffected by the preview mode.
 pub fn hunk_patch(path: &Path, file: &FileChange, staged: bool) -> Result<HunkPatch> {
-    let current = status(path)?
+    // Hunk diffs disable rename detection and only need the selected path's status.
+    let current = status_paths(path, &[&file.path])?
         .into_iter()
         .find(|f| f.path == file.path)
         .context("変更ファイルが見つかりません。更新してください")?;
