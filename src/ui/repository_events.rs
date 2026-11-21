@@ -33,7 +33,7 @@ impl Nekora {
             return;
         };
         match result {
-            Ok(mut repo) => {
+            Ok(repo) => {
                 if let Some(existing) = self
                     .tabs
                     .iter()
@@ -107,15 +107,7 @@ impl Nekora {
                     }
                 })
                 .unwrap_or(Selection::Working);
-                let commits = std::mem::take(&mut repo.commits);
-                repo.commits = super::with_working_row(&repo, commits);
-                tab.graph = crate::graph::layout(&repo.commits)
-                    .into_iter()
-                    .map(std::rc::Rc::new)
-                    .collect();
-                tab.history_query = None;
-                tab.message_width = None;
-                tab.repo = Some(repo);
+                tab.set_repository(repo);
                 self.load_detail(id, selected, background, cx);
                 self.save();
             }
@@ -222,15 +214,7 @@ impl Nekora {
                         return;
                     };
                     repo.commits = commits;
-                    let commits = std::mem::take(&mut repo.commits);
-                    repo.commits = super::with_working_row(&repo, commits);
-                    tab.graph = crate::graph::layout(&repo.commits)
-                        .into_iter()
-                        .map(std::rc::Rc::new)
-                        .collect();
-                    tab.history_query = None;
-                    tab.message_width = None;
-                    tab.repo = Some(repo);
+                    tab.set_repository(repo);
                     if let Some(Selection::Commit(oid) | Selection::Stash(oid)) =
                         tab.selection.clone()
                     {

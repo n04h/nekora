@@ -127,7 +127,8 @@ swift scripts/generate-icon.swift packaging/Nekora-icon.svg packaging/Nekora.icn
 ## 構成
 
 - `src/ui.rs`: 画面、状態遷移、非同期Git処理の連携
-- `src/git.rs`: Git CLI、履歴・差分のパーサー、操作とテスト
+- `src/ui/`: 履歴グラフ、差分ビュー、右クリックメニュー、Gitの非同期応答処理
+- `src/git.rs`: Git CLI、履歴・差分のパーサー、リポジトリ操作（テストは `src/git/tests.rs`）
 - `src/graph.rs`: 親子関係からのグラフ配置
 - `src/diff.rs`: 差分の表示方式と左右の行の対応付け
 - `src/input.rs`: IME対応テキスト入力
