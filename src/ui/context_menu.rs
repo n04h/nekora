@@ -1,0 +1,663 @@
+use super::{
+    CONTROL, GitActionMenu, LINE, MINT, Nekora, PANEL, ToolbarHint, button, column, icon, muted,
+    row, shorten_path,
+};
+use crate::git::{self, Operation};
+use gpui::{prelude::*, *};
+
+impl Nekora {
+    pub(super) fn open_worktree_actions(
+        &mut self,
+        tab_id: usize,
+        target: git::Worktree,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.branch_menu = false;
+        self.hovered_graph_ref = None;
+        self.git_action_menu = Some(GitActionMenu {
+            tab_id,
+            position,
+            title: target.path.display().to_string(),
+            oid: target.head.clone(),
+            branch: None,
+            delete_branches: vec![],
+            confirmation: None,
+            worktree: Some(target),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn worktree_actions(
+        &self,
+        menu: &GitActionMenu,
+        target: &git::Worktree,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use git::WorktreeAction;
+        let id = menu.tab_id;
+        let Some(owner) = self.current().filter(|tab| tab.id == id) else {
+            return div().into_any_element();
+        };
+        let opened = self
+            .tabs
+            .iter()
+            .find(|tab| git::same_path(&tab.path, &target.path));
+        let ready =
+            !owner.busy && !owner.loading && !opened.is_some_and(|tab| tab.busy || tab.loading);
+        let exists = !target.prunable && target.path.is_dir();
+        if let Some(op @ Operation::Worktree { action, .. }) = &menu.confirmation {
+            let remove = matches!(action, WorktreeAction::Remove);
+            let op = op.clone();
+            let can_run =
+                ready && (!remove || (opened.is_none() && !target.main && !target.locked));
+            return div().id("worktree-confirmation-overlay").absolute().inset_0().occlude()
+                .flex().items_center().justify_center().bg(rgba(0x00000080))
+                .on_click(cx.listener(|this, _, window, cx| { this.git_action_menu = None; window.focus(&this.focus); cx.notify(); }))
+                .child(column().id("worktree-confirmation").w(px(500.)).max_w_full().max_h_full().overflow_y_scroll()
+                    .p(px(24.)).gap(rems(1.)).bg(rgb(PANEL)).border_1().border_color(rgb(LINE)).rounded(px(10.)).shadow_lg().occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(rems(1.)).child(if remove { "Worktreeを削除しますか？" } else { "ブランチを解放しますか？" }))
+                    .child(div().child(target.path.display().to_string()))
+                    .child(muted(format!("{} · {}", target.branch, &target.head[..target.head.len().min(7)])))
+                    .child(div().child(if remove {
+                        if target.prunable { "フォルダが存在しないWorktreeの登録を削除します。ブランチは残ります。" }
+                        else { "このWorktreeのフォルダを削除します。ブランチは残ります。変更や未追跡ファイルがある場合は削除しません。" }
+                    } else { "このWorktreeをdetached HEADにして、ブランチを解放します。同じコミットに留まり、作業中のファイルやステージは保持します。" }))
+                    .child(row().justify_end().gap(rems(8. / 16.))
+                        .child(button("cancel-worktree-action", "キャンセル", "x").on_click(cx.listener(|this, _, window, cx| {
+                            this.git_action_menu = None; window.focus(&this.focus); cx.notify();
+                        })))
+                        .child(button("confirm-worktree-action", if remove { "削除する" } else { "ブランチを解放" }, if remove { "x" } else { "git-branch" })
+                            .text_color(rgb(if remove { 0xff9292 } else { MINT }))
+                            .when(!can_run, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation(); window.focus(&this.focus);
+                                if can_run { this.operate(id, op.clone(), cx); }
+                            }))))
+                ).into_any_element();
+        }
+        let target_open = target.clone();
+        let target_reveal = target.path.clone();
+        let target_copy = target.path.clone();
+        let oid = target.head.clone();
+        let mut actions = vec![(
+            "ブランチを解放（detached HEAD）",
+            "git-branch",
+            WorktreeAction::Detach,
+            ready && exists && !target.branch.is_empty() && target.branch != "detached HEAD",
+        )];
+        if target.locked {
+            actions.push((
+                "ロックを解除",
+                "lock-open",
+                WorktreeAction::Unlock,
+                ready && !target.main,
+            ));
+        } else {
+            actions.push((
+                "Worktreeをロック",
+                "lock",
+                WorktreeAction::Lock,
+                ready && exists && !target.main,
+            ));
+        }
+        actions.push((
+            if target.main {
+                "Worktreeを削除（メインは削除不可）"
+            } else if opened.is_some() {
+                "Worktreeを削除（先にタブを閉じてください）"
+            } else if target.locked {
+                "Worktreeを削除（ロック中）"
+            } else if target.prunable {
+                "存在しないWorktreeの登録を削除"
+            } else {
+                "Worktreeを削除"
+            },
+            "x",
+            WorktreeAction::Remove,
+            ready && !target.main && opened.is_none() && !target.locked,
+        ));
+        let viewport = window.viewport_size();
+        let scale = f32::from(window.rem_size()) / 16.;
+        let width = 410_f32.min(f32::from(viewport.width) - 24.);
+        let x = f32::from(menu.position.x)
+            .clamp(12., (f32::from(viewport.width) - width - 12.).max(12.));
+        let y = f32::from(menu.position.y).clamp(
+            50.,
+            (f32::from(viewport.height) - 430. * scale - 12.).max(50.),
+        );
+        div()
+            .id("worktree-actions-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                if event.standard_click() {
+                    this.git_action_menu = None;
+                    window.focus(&this.focus);
+                    cx.notify();
+                }
+            }))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                column()
+                    .id("worktree-actions")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width))
+                    .max_h(px((f32::from(viewport.height) - y - 12.).max(100.)))
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .gap(rems(4. / 16.))
+                    .bg(rgb(CONTROL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded(px(8.))
+                    .shadow_lg()
+                    .occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        column()
+                            .px(px(10.))
+                            .py(rems(8. / 16.))
+                            .gap(rems(4. / 16.))
+                            .child(muted(if target.main {
+                                "Worktree · メイン"
+                            } else if target.locked {
+                                "Worktree · ロック中"
+                            } else if target.prunable {
+                                "Worktree · フォルダなし"
+                            } else {
+                                "Worktree"
+                            }))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(target.branch.clone()),
+                            )
+                            .child(muted(target.path.display().to_string())),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(LINE)))
+                    .child(
+                        button("open-worktree", "このWorktreeを開く", "folder")
+                            .when(!exists, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if exists {
+                                    this.open(target_open.path.clone(), cx);
+                                    window.focus(&this.focus);
+                                }
+                            })),
+                    )
+                    .child(
+                        button("reveal-worktree-head", "グラフで表示", "git-branch")
+                            .when(oid.is_empty(), |s| {
+                                s.opacity(0.4).cursor_default().tab_index(-1)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !oid.is_empty() {
+                                    this.git_action_menu = None;
+                                    this.jump_to_commit(id, oid.clone(), cx);
+                                    window.focus(&this.focus);
+                                }
+                            })),
+                    )
+                    .child(
+                        button("reveal-worktree", "Finderで表示", "folder")
+                            .when(!exists, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if exists {
+                                    cx.reveal_path(&target_reveal);
+                                    this.git_action_menu = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        button("copy-worktree-path", "パスをコピー", "copy").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    target_copy.display().to_string(),
+                                ));
+                                this.git_action_menu = None;
+                                window.focus(&this.focus);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(LINE)))
+                    .children(actions.into_iter().enumerate().map(
+                        |(index, (label, icon, action, enabled))| {
+                            let confirm =
+                                matches!(action, WorktreeAction::Detach | WorktreeAction::Remove);
+                            let remove = matches!(action, WorktreeAction::Remove);
+                            let op = Operation::Worktree {
+                                target: target.clone(),
+                                action,
+                            };
+                            button(("worktree-action", index), label, icon)
+                                .h_auto()
+                                .min_h(rems(28. / 16.))
+                                .py(rems(4. / 16.))
+                                .when(remove, |s| s.text_color(rgb(0xff9292)))
+                                .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    window.focus(&this.focus);
+                                    if enabled {
+                                        if confirm {
+                                            if let Some(menu) = &mut this.git_action_menu {
+                                                menu.confirmation = Some(op.clone());
+                                                cx.notify();
+                                            }
+                                        } else {
+                                            this.operate(id, op.clone(), cx);
+                                        }
+                                    }
+                                }))
+                        },
+                    ))
+                    .child(
+                        button("close-worktree-actions", "閉じる", "x").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.git_action_menu = None;
+                                window.focus(&this.focus);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn open_git_actions(
+        &mut self,
+        tab_id: usize,
+        title: String,
+        oid: String,
+        branch: Option<(String, bool)>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.branch_menu = false;
+        self.hovered_graph_ref = None;
+        self.git_action_menu = Some(GitActionMenu {
+            tab_id,
+            position,
+            title,
+            oid,
+            delete_branches: branch.clone().into_iter().collect(),
+            branch,
+            confirmation: None,
+            worktree: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_graph_git_actions(
+        &mut self,
+        tab_id: usize,
+        title: String,
+        oid: String,
+        branch: Option<(String, bool)>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let branches = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.repo.as_ref())
+            .map(|repo| {
+                repo.branches
+                    .iter()
+                    .filter(|branch| branch.oid == oid)
+                    .map(|branch| (branch.name.clone(), branch.remote))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.open_git_actions(tab_id, title, oid, branch, position, cx);
+        if let Some(menu) = &mut self.git_action_menu {
+            menu.delete_branches = branches;
+        }
+    }
+
+    fn delete_branch_confirmation(
+        &self,
+        menu: &GitActionMenu,
+        op: &Operation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Operation::DeleteBranch {
+            name,
+            remote,
+            expected_oid,
+        } = op
+        else {
+            return div().into_any_element();
+        };
+        let id = menu.tab_id;
+        let op = op.clone();
+        let ready = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .is_some_and(|tab| !tab.busy && !tab.loading);
+        div().id("delete-branch-overlay").absolute().inset_0().occlude()
+            .flex().items_center().justify_center().bg(rgba(0x00000080))
+            .on_click(cx.listener(|this, _, window, cx| { this.git_action_menu = None; window.focus(&this.focus); cx.notify(); }))
+            .child(column().id("delete-branch-confirmation").w(px(460.)).max_w_full().max_h_full().overflow_y_scroll()
+                .p(px(24.)).gap(rems(1.)).bg(rgb(PANEL)).border_1().border_color(rgb(LINE)).rounded(px(10.)).shadow_lg().occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_size(rems(1.)).child(if *remote { "リモートブランチを削除しますか？" } else { "ローカルブランチを削除しますか？" }))
+                .child(row().gap(rems(8. / 16.)).child(icon(if *remote { "cloud" } else { "git-branch" }))
+                    .child(div().min_w_0().child(name.clone())))
+                .child(muted(format!("コミット {}", &expected_oid[..expected_oid.len().min(7)])))
+                .child(div().child(if *remote {
+                    "サーバー上のブランチを削除します。このリモートを利用する他の人にも反映されます。ローカルブランチは残ります。"
+                } else {
+                    "ローカルブランチを削除します。リモートブランチは残ります。未マージのブランチや、Worktreeで使用中のブランチは削除できません。"
+                }))
+                .child(row().justify_end().gap(rems(8. / 16.))
+                    .child(button("cancel-delete-branch", "キャンセル", "x").on_click(cx.listener(|this, _, window, cx| {
+                        this.git_action_menu = None; window.focus(&this.focus); cx.notify();
+                    })))
+                    .child(button("confirm-delete-branch", "削除する", "x").text_color(rgb(0xff9292))
+                        .when(!ready, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.focus);
+                            if ready { this.operate(id, op.clone(), cx); }
+                        }))))
+            ).into_any_element()
+    }
+
+    pub(super) fn git_actions(
+        &self,
+        menu: &GitActionMenu,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(target) = &menu.worktree {
+            return self.worktree_actions(menu, target, window, cx);
+        }
+        if let Some(op) = &menu.confirmation {
+            return self.delete_branch_confirmation(menu, op, cx);
+        }
+        let Some(tab) = self.current().filter(|tab| tab.id == menu.tab_id) else {
+            return div().into_any_element();
+        };
+        let Some(repo) = &tab.repo else {
+            return div().into_any_element();
+        };
+        let ready = !tab.busy && !tab.loading;
+        let progress = repo.cherry_pick_in_progress;
+        let stash = repo.stashes.iter().find(|stash| stash.oid == menu.oid);
+        let merge = repo
+            .commits
+            .iter()
+            .find(|c| c.oid == menu.oid)
+            .is_some_and(|c| c.parents.len() > 1);
+        let (checkout_label, checkout, current) = match &menu.branch {
+            Some((name, true)) => (
+                "Checkout（追跡ブランチを作成）",
+                Operation::CheckoutRemote(name.clone()),
+                false,
+            ),
+            Some((name, false)) => (
+                "Checkout",
+                Operation::Checkout(name.clone()),
+                name == &repo.branch,
+            ),
+            None => (
+                "Checkout（detached HEAD）",
+                Operation::CheckoutCommit(menu.oid.clone()),
+                false,
+            ),
+        };
+        let mut actions = vec![
+            (
+                checkout_label,
+                "git-branch",
+                checkout,
+                ready && !progress && !current,
+            ),
+            (
+                if merge {
+                    "Cherry-pick（マージコミットは対象外）"
+                } else {
+                    "Cherry-pick → 現在のHEAD"
+                },
+                "copy",
+                Operation::CherryPick(menu.oid.clone()),
+                ready && !progress && !merge && menu.oid != repo.head,
+            ),
+        ];
+        if let Some((name, true)) = &menu.branch {
+            actions.insert(
+                1,
+                (
+                    "ローカルを更新してCheckout",
+                    "arrow-down",
+                    Operation::UpdateLocalFromRemote(name.clone()),
+                    ready && !progress,
+                ),
+            );
+        }
+        if progress {
+            actions.push((
+                "Cherry-pickを続行",
+                "circle-check",
+                Operation::ContinueCherryPick,
+                ready,
+            ));
+            actions.push(("Cherry-pickを中断", "x", Operation::AbortCherryPick, ready));
+        }
+        if stash.is_some() {
+            actions = vec![(
+                "Stashを適用",
+                "archive",
+                Operation::ApplyStash(menu.oid.clone()),
+                ready && !progress,
+            )];
+        }
+        let delete_actions: Vec<_> = menu
+            .delete_branches
+            .iter()
+            .filter_map(|(name, remote)| {
+                let branch = repo
+                    .branches
+                    .iter()
+                    .find(|branch| branch.name == *name && branch.remote == *remote)?;
+                let used = !remote && repo.worktrees.iter().any(|tree| tree.branch == *name);
+                let enabled = ready && !progress && !used;
+                let op = Operation::DeleteBranch {
+                    name: name.clone(),
+                    remote: *remote,
+                    expected_oid: branch.oid.clone(),
+                };
+                Some(
+                    button(
+                        SharedString::from(format!("delete-branch-{remote}-{name}")),
+                        &format!(
+                            "{}を削除: {name}{}",
+                            if *remote {
+                                "リモート"
+                            } else {
+                                "ローカル"
+                            },
+                            if used { "（使用中）" } else { "" }
+                        ),
+                        if *remote { "cloud" } else { "git-branch" },
+                    )
+                    .text_color(rgb(0xff9292))
+                    .min_h(rems(28. / 16.))
+                    .h_auto()
+                    .py(rems(4. / 16.))
+                    .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if enabled && let Some(menu) = &mut this.git_action_menu {
+                            menu.confirmation = Some(op.clone());
+                            window.focus(&this.focus);
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
+            .collect();
+        let worktree_buttons: Vec<_> = repo
+            .worktrees
+            .iter()
+            .filter(|tree| !tree.prunable && tree.head == menu.oid)
+            .enumerate()
+            .map(|(index, tree)| {
+                let target = tree.clone();
+                let tab_id = menu.tab_id;
+                let hint: SharedString = format!("{}\n{}", tree.branch, tree.path.display()).into();
+                button(
+                    ("graph-worktree-action", index),
+                    &format!("Worktreeを操作: {}", shorten_path(&tree.path)),
+                    "monitor",
+                )
+                .h_auto()
+                .min_h(rems(28. / 16.))
+                .py(rems(4. / 16.))
+                .tooltip(move |_, cx| cx.new(|_| ToolbarHint(hint.clone())).into())
+                .on_click(cx.listener(
+                    move |this, event: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_worktree_actions(tab_id, target.clone(), event.position(), cx);
+                        window.focus(&this.focus);
+                    },
+                ))
+            })
+            .collect();
+        let scale = f32::from(window.rem_size()) / 16.;
+        let viewport = window.viewport_size();
+        let width = 380_f32.min(f32::from(viewport.width) - 24.);
+        let x = f32::from(menu.position.x)
+            .clamp(12., (f32::from(viewport.width) - width - 12.).max(12.));
+        let y = f32::from(menu.position.y).clamp(
+            50.,
+            (f32::from(viewport.height)
+                - ((if progress || menu.branch.as_ref().is_some_and(|(_, remote)| *remote) {
+                    300.
+                } else {
+                    230.
+                }) + delete_actions.len() as f32 * 36.
+                    + worktree_buttons.len() as f32 * 52.)
+                    * scale
+                - 12.)
+                .max(50.),
+        );
+        let id = menu.tab_id;
+        let oid = menu.oid.clone();
+        div()
+            .id("git-actions-dismiss-layer")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.standard_click() {
+                    this.git_action_menu = None;
+                    cx.notify();
+                }
+            }))
+            .on_scroll_wheel(|_: &ScrollWheelEvent, _, cx| {
+                // Trackpads may deliver momentum/ended events after the menu
+                // opens. Consume them without dismissing or scrolling history.
+                cx.stop_propagation();
+            })
+            .child(
+                column()
+                    .id("git-action-menu")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width))
+                    .max_h(px((f32::from(viewport.height) - y - 12.).max(100.)))
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .gap(rems(4. / 16.))
+                    .bg(rgb(CONTROL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded(px(8.))
+                    .shadow_lg()
+                    .occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        column()
+                            .px(px(10.))
+                            .py(rems(8. / 16.))
+                            .gap(rems(4. / 16.))
+                            .child(muted(if stash.is_some() {
+                                "Stash"
+                            } else {
+                                match menu.branch {
+                                    Some((_, true)) => "リモートブランチ",
+                                    Some((_, false)) => "ローカルブランチ",
+                                    None => "コミット / タグ",
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(menu.title.clone()),
+                            )
+                            .child(muted(format!(
+                                "{} · 適用先: {}",
+                                &menu.oid[..menu.oid.len().min(7)],
+                                repo.branch
+                            ))),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(LINE)))
+                    .children(actions.into_iter().enumerate().map(
+                        |(index, (label, icon, op, enabled))| {
+                            button(("git-action", index), label, icon)
+                                .min_h(rems(28. / 16.))
+                                .h_auto()
+                                .py(rems(4. / 16.))
+                                .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if enabled {
+                                        this.operate(id, op.clone(), cx);
+                                    }
+                                }))
+                        },
+                    ))
+                    .when(!delete_actions.is_empty(), |s| {
+                        s.child(div().h(px(1.)).bg(rgb(LINE)))
+                    })
+                    .children(delete_actions)
+                    .when(!worktree_buttons.is_empty(), |s| {
+                        s.child(div().h(px(1.)).bg(rgb(LINE)))
+                    })
+                    .children(worktree_buttons)
+                    .child(
+                        button("copy-action-oid", "コミットSHAをコピー", "copy").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
+                                this.git_action_menu = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        button("dismiss-git-actions", "閉じる", "x").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.git_action_menu = None;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+}
