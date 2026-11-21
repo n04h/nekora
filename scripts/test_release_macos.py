@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import plistlib
 import subprocess
+import shutil
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -139,9 +140,10 @@ class ReleaseTests(unittest.TestCase):
         for failure in ["app", "dmg"]:
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                info = root / "dist/Nekora.app/Contents/Info.plist"
+                info = root / "dist/sparkle/Nekora.app/Contents/Info.plist"
                 info.parent.mkdir(parents=True)
                 info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "1.1"}))
+                release.configure_updater(info.parent.parent, base64.b64encode(bytes(32)).decode())
                 def notarize(path, keychain, reports, label):
                     if label == failure:
                         raise release.ReleaseError("Rejected")
@@ -173,6 +175,41 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(metadata["SUPublicEDKey"], public_key)
             self.assertEqual(metadata["SUFeedURL"], "https://github.com/n04h/nekora/releases/latest/download/appcast.xml")
             self.assertTrue(metadata["SURequireSignedFeed"])
+
+    @unittest.skipUnless((release.ROOT / "dist/sparkle-sdk/bin/generate_appcast").is_file(), "requires pinned Sparkle SDK")
+    def test_real_sparkle_feed_signatures_and_wrong_key(self):
+        # Public RFC 8032 test vector, used only for this disposable macOS bundle.
+        seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        public = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        key = base64.b64encode(seed).decode()
+        sdk = release.ROOT / "dist/sparkle-sdk"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "Nekora.app"
+            macos = app / "Contents/MacOS"
+            macos.mkdir(parents=True)
+            shutil.copyfile(release.ROOT / "packaging/Info.plist", app / "Contents/Info.plist")
+            shutil.copy("/usr/bin/true", macos / "Nekora")
+            release.write_metadata(app, "0.2.0", "22.1")
+            release.configure_updater(app, base64.b64encode(public).decode())
+            subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
+            archive = root / "Nekora-0.2.0-macos-arm64.zip"
+            release.archive_app(app, archive)
+            def verify(path, *args):
+                return subprocess.run([sdk / "bin/sign_update", "--verify", "--ed-key-file", "-", path, *args],
+                                      input=key, text=True, capture_output=True).returncode
+            feed = release.create_appcast(sdk, archive, "v0.2.0", "22.1", key)
+            item = release.ET.parse(feed).find("./channel/item/enclosure")
+            signature = item.attrib[release.SPARKLE_NS + "edSignature"]
+            self.assertEqual(verify(archive, signature), 0)
+            self.assertEqual(verify(feed), 0)
+            with self.assertRaises((release.ReleaseError, subprocess.CalledProcessError)):
+                release.create_appcast(sdk, archive, "v0.2.0", "22.1", base64.b64encode(bytes(32)).decode())
+            feed.write_bytes(feed.read_bytes().replace(b"v0.2.0/", b"v1.2.0/"))
+            self.assertNotEqual(verify(feed), 0)
+            with archive.open("ab") as output:
+                output.write(b"modified")
+            self.assertNotEqual(verify(archive, signature), 0)
 
     def test_checksums_match_exact_distributed_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:

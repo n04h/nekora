@@ -18,14 +18,16 @@ import tempfile
 import tomllib
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_SECRETS = (
     "MACOS_CERTIFICATE_BASE64", "MACOS_CERTIFICATE_PASSWORD",
-    "APPLE_ID", "APPLE_TEAM_ID", "APPLE_APP_SPECIFIC_PASSWORD",
+    "APPLE_ID", "APPLE_TEAM_ID", "APPLE_APP_SPECIFIC_PASSWORD", "SPARKLE_PRIVATE_ED_KEY",
 )
 GITHUB_RELEASES = "https://github.com/n04h/nekora/releases"
 FEED_URL = GITHUB_RELEASES + "/latest/download/appcast.xml"
+SPARKLE_NS = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 TAG_PATTERN = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?")
 
 
@@ -78,6 +80,45 @@ def configure_updater(app, public_key):
     info.update(SUPublicEDKey=public_key, SUFeedURL=FEED_URL, SURequireSignedFeed=True,
                 SUVerifyUpdateBeforeExtraction=True, SUAllowsAutomaticUpdates=False)
     path.write_bytes(plistlib.dumps(info, sort_keys=False))
+
+
+def sign_app(app, identity, keychain):
+    framework = app / "Contents/Frameworks/Sparkle.framework"
+    version = framework / "Versions/B"
+    command = ["codesign", "--force", "--sign", identity, "--keychain", keychain, "--options", "runtime", "--timestamp"]
+    run(command + ["--preserve-metadata=entitlements", version / "XPCServices/Downloader.xpc"])
+    for component in [version / "XPCServices/Installer.xpc", version / "Autoupdate",
+                      version / "Updater.app", framework, app]:
+        run(command + [component])
+
+
+def create_appcast(sdk, archive, tag, number, private_key):
+    if not private_key:
+        raise ReleaseError("Missing GitHub Secret: SPARKLE_PRIVATE_ED_KEY")
+    prefix = f"{GITHUB_RELEASES}/download/{tag}/"
+    # Isolate the final, stapled ZIP from the DMG so there is exactly one update per build.
+    with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
+        directory = Path(temporary)
+        (directory / archive.name).hardlink_to(archive)
+        subprocess.run([sdk / "bin/generate_appcast", "--ed-key-file", "-", "--maximum-deltas", "0",
+                        "--download-url-prefix", prefix, "--full-release-notes-url",
+                        f"{GITHUB_RELEASES}/tag/{tag}", directory],
+                       input=private_key.strip() + "\n", text=True, check=True)
+        feed = directory / "appcast.xml"
+        items = ET.parse(feed).findall("./channel/item")
+        if len(items) != 1:
+            raise ReleaseError("Expected one Sparkle update for the release.")
+        item = items[0]
+        enclosure = item.find("enclosure")
+        if (item.findtext(SPARKLE_NS + "version") != number or enclosure is None
+                or enclosure.get("url") != prefix + archive.name
+                or enclosure.get("length") != str(archive.stat().st_size)
+                or len(base64.b64decode(enclosure.get(SPARKLE_NS + "edSignature", ""), validate=True)) != 64):
+            raise ReleaseError("Sparkle update signature, URL, size or build number is invalid. Check the signing key pair.")
+        # Signed feeds include a trailing XML comment. Verify the exact file before copying it.
+        subprocess.run([sdk / "bin/sign_update", "--verify", "--ed-key-file", "-", feed],
+                       input=private_key.strip() + "\n", text=True, check=True)
+        return Path(shutil.copyfile(feed, archive.parent / "appcast.xml"))
 
 
 def validate_source(root, tag):
@@ -219,7 +260,7 @@ def write_checksums(paths, destination):
 def release(root, tag, number, env):
     commit = validate_source(root, tag)
     build_number(number)
-    app = root / "dist/Nekora.app"
+    app = root / "dist/sparkle/Nekora.app"
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     version = package_version(root)
     if info["CFBundleShortVersionString"] != release_version(tag, version) or info["CFBundleVersion"] != number:
@@ -231,8 +272,10 @@ def release(root, tag, number, env):
         raise ReleaseError("dist/release already exists; release files are never overwritten.")
     runner_temp = Path(env.get("RUNNER_TEMP", tempfile.gettempdir()))
     reports = root / "dist/notarization"
+    if info.get("SUFeedURL") != FEED_URL or not info.get("SURequireSignedFeed") or not info.get("SUPublicEDKey"):
+        raise ReleaseError("Build the distribution bundle with --sparkle and configure its update key.")
     with signing_credentials(runner_temp / "nekora-signing", env) as (keychain, identity):
-        run(["codesign", "--force", "--sign", identity, "--keychain", keychain, "--options", "runtime", "--timestamp", app])
+        sign_app(app, identity, keychain)
         signing_details(app, env["APPLE_TEAM_ID"])
         with tempfile.TemporaryDirectory(prefix="nekora-distribution-", dir=runner_temp) as temporary:
             work = Path(temporary)
@@ -260,7 +303,8 @@ def release(root, tag, number, env):
             run(["ditto", "-x", "-k", zip_path, unpacked])
             signing_details(unpacked / "Nekora.app", env["APPLE_TEAM_ID"])
             run(["xcrun", "stapler", "validate", unpacked / "Nekora.app"])
-            write_checksums([zip_path, dmg], ready / "SHA256SUMS")
+            feed = create_appcast(root / "dist/sparkle-sdk", zip_path, tag, number, env.get("SPARKLE_PRIVATE_ED_KEY"))
+            write_checksums([zip_path, dmg, feed], ready / "SHA256SUMS")
             (ready / "release-metadata.json").write_text(json.dumps({"tag": tag, "commit": commit, "version": version, "build": number, "architecture": "arm64", "minimum_macos": "13.0", "app_notarization_id": app_id, "dmg_notarization_id": dmg_id}, indent=2) + "\n")
             shutil.copytree(ready, output)
     print(f"Verified release files: {output}")
@@ -298,7 +342,7 @@ def main(argv=None):
         # CalledProcessError.__str__ includes the full command, which may contain secrets.
         print(f"{Path(str(error.cmd[0])).name} failed (exit {error.returncode}); see the preceding tool output.", file=sys.stderr)
         return 1
-    except (ReleaseError, OSError, ValueError) as error:
+    except (ReleaseError, OSError, ValueError, ET.ParseError) as error:
         print(str(error), file=sys.stderr)
         return 1
     return 0

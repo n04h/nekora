@@ -91,10 +91,13 @@ jobs:
           python3 -m unittest discover -s scripts -p 'test_release_macos.py' -v
 
       - name: Build release app
-        run: sh scripts/bundle.sh release
+        env:
+          SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
+        run: sh scripts/bundle.sh release --sparkle
 
       - name: Developer ID sign, notarize and package
         env:
+          SPARKLE_PRIVATE_ED_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
           MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -163,4 +166,4 @@ jobs:
             --verify-tag --draft --generate-notes \
             "${flags[@]}" \
             --title "Nekora $RELEASE_TAG" \
-            ./*.zip ./*.dmg SHA256SUMS release-metadata.json
+            ./*.zip ./*.dmg appcast.xml SHA256SUMS release-metadata.json
