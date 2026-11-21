@@ -48,7 +48,7 @@ security find-identity -v -p codesigning
 
 作成方法: [Appleのアプリ用パスワードの説明](https://support.apple.com/ja-jp/102654)。証明書のTeam IDと公証で指定するTeam IDを揃えてください。
 
-## 3. GitHub Secretsを5つ登録する
+## 3. Apple署名・公証用のGitHub Secretsを登録する
 
 GitHubの`n04h/nekora`で、**Settings → Secrets and variables → Actions → New repository secret**を開き、以下を登録します。リポジトリの公開・非公開どちらでもRepository secretsを使用できます。
 
@@ -81,6 +81,38 @@ gh secret set APPLE_APP_SPECIFIC_PASSWORD --repo n04h/nekora
 署名用の一時キーチェーンのパスワードは実行ごとに生成するため、追加のSecretは不要です。署名IDも、一時キーチェーン内でTeam IDが一致する有効なDeveloper ID Application証明書から自動取得します。
 
 `.p12`・秘密鍵・パスワードをソースコードやIssueに貼り付けないでください。Appleの証明書はGitコミット用のSSH署名鍵とは別のものです。
+
+### Sparkleの更新署名鍵を設定する（初回のみ）
+
+正式配布版はSparkle 2を同梱します。利用者は「Nekora → アップデートを確認…」から新版を取得し、設定で自動確認を切り替えられます。アプリが読む固定URLは `https://github.com/n04h/nekora/releases/latest/download/appcast.xml` です。各フィードは同じReleaseのバージョン付きZIPを指します。一般利用者がアクセスするにはリポジトリをPublicにして安定版Releaseを公開してください。
+
+1. Macで次を実行します。スクリプトは公式SDKのバージョンとSHA-256を固定しています。鍵はこのMacのログインキーチェーンに保存されます。
+
+   ```sh
+   sh scripts/prepare-sparkle.sh
+   dist/sparkle-sdk/bin/generate_keys --account dev.n04h.nekora
+   ```
+
+2. GitHubの **Settings → Secrets and variables → Actions → Variables** にRepository variable `SPARKLE_PUBLIC_ED_KEY` を登録します。値は次のコマンドが表示する公開鍵の1行です。
+
+   ```sh
+   dist/sparkle-sdk/bin/generate_keys --account dev.n04h.nekora -p
+   ```
+
+3. 同じ画面の **Secrets** にRepository secret `SPARKLE_PRIVATE_ED_KEY` を登録します。GitHub CLIが使える場合、次の手順で秘密鍵を画面やコマンド履歴に表示せずに登録できます。
+
+   ```sh
+   (
+     set -eu
+     umask 077
+     keydir=$(mktemp -d)
+     trap 'rm -f "$keydir/update-key"; rmdir "$keydir"' EXIT
+     dist/sparkle-sdk/bin/generate_keys --account dev.n04h.nekora -x "$keydir/update-key"
+     gh secret set SPARKLE_PRIVATE_ED_KEY --repo n04h/nekora < "$keydir/update-key"
+   )
+   ```
+
+この鍵はDeveloper ID証明書の更新後も引き続き使います。暗号化したバックアップを保管してください。署名済みのフィードとZIPはアプリに埋め込んだ公開鍵で検証されます。[Sparkleの鍵管理と署名](https://sparkle-project.org/documentation/)
 
 ## 4. バージョンとタグを準備する
 
@@ -115,6 +147,7 @@ git push origin main refs/tags/v0.1.0
 ```text
 Nekora-0.1.0-macos-arm64.zip
 Nekora-0.1.0-macos-arm64.dmg
+appcast.xml
 SHA256SUMS
 release-metadata.json
 ```
@@ -122,6 +155,10 @@ release-metadata.json
 Artifactsの`Nekora-v0.1.0-macos-arm64`から取得できます（30日保持）。下書きを作った場合はReleasesにも添付されます。既存のReleaseは上書きしません。同じタグですでに下書き・正式Releaseがある場合、作成ジョブは失敗します。Artifactsだけ再作成する場合は`create_draft`を無効にしてください。
 
 下書きの内容を確認し、別のMacでもブラウザからダウンロードして起動できることを確認した後、必要なタイミングでGitHubの「Publish release」を押します。プレリリースタグでは下書きにもプレリリース指定を付けます。サイトのダウンロードボタンは、公開済みReleaseのZIPまたはDMGへリンクさせます。
+
+安定版を配信する際は、ZIPと `appcast.xml` がそろったReleaseを **Latest** として公開します。フィードとZIPは署名後のバイト列のまま添付してください。下書きとプレリリースは安定版フィードの対象外です。古い版をLatestに戻すと更新先も変わるため、新しい安定版を順番に公開し、`CFBundleVersion` が前回配布した値より大きいことを確認してください。
+
+初回はDMGからNekoraを「アプリケーション」にコピーします。Sparkle導入前の版を利用している場合もこの手順で一度入れ替えてください。2回目の安定版を公開したら、1つ前の配布版で「アップデートを確認…」を選び、更新後に新しいバージョンが起動することを確認します。リポジトリがPrivateの間はGitHub経由の一般向け更新に認証が必要になるため、Public化後にログアウト状態で固定URLとZIPの両方が取得できることも確認してください。
 
 GitHub側でActionsの書き込み権限を禁止する組織ポリシーがある場合は、下書き作成ジョブの`contents: write`を許可する必要があります。署名ジョブ自体のGitHub権限は`contents: read`です。
 
@@ -148,6 +185,15 @@ codesign --verify --deep --strict dist/Nekora.app
 ```
 
 この検証で作るローカルアプリは開発用アドホック署名です。Developer IDでの実署名、公証サービスへの送信、Gatekeeperでの正式配布検証には、Secrets設定後の手動実行が必要です。
+
+Sparkleを組み込んだローカルビルドも確認できます。通常の開発用バンドルと出力先を分けています。
+
+```sh
+sh scripts/prepare-sparkle.sh
+SPARKLE_PUBLIC_ED_KEY="$(dist/sparkle-sdk/bin/generate_keys --account dev.n04h.nekora -p)" sh scripts/bundle.sh debug --sparkle
+codesign --verify --deep --strict dist/sparkle/Nekora.app
+python3 -m unittest discover -s scripts -p 'test_release_macos.py' -v
+```
 
 ## 公式資料
 
