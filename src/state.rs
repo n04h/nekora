@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Recent {
@@ -12,6 +15,8 @@ pub struct Recent {
 pub struct Session {
     pub recent: Vec<Recent>,
     pub tabs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commit_drafts: BTreeMap<PathBuf, String>,
     #[serde(default)]
     pub panels: PanelWidths,
     #[serde(default)]
@@ -126,6 +131,11 @@ mod tests {
         assert_eq!(session.panels.sidebar, 244.);
         assert_eq!(session.appearance.font_size(), 13);
         assert!(session.file_view == crate::file_tree::View::List);
+        assert!(session.commit_drafts.is_empty());
+        let repo = PathBuf::from("/tmp/日本語の作業ツリー");
+        session
+            .commit_drafts
+            .insert(repo.clone(), "件名\n本文".into());
         session.file_view = crate::file_tree::View::Tree;
         session.appearance.font_size = 17;
         session.panels = PanelWidths {
@@ -134,6 +144,7 @@ mod tests {
         };
         let loaded: Session =
             serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+        assert_eq!(loaded.commit_drafts.get(&repo).unwrap(), "件名\n本文");
         assert_eq!(loaded.panels.sidebar, 310.);
         assert_eq!(loaded.panels.inspector, 470.);
         assert_eq!(loaded.appearance.font_size(), 17);

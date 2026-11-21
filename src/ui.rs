@@ -192,6 +192,7 @@ pub struct Nekora {
     active: Option<usize>,
     next_id: usize,
     session: Session,
+    draft_save: Option<Task<()>>,
     session_enabled: bool,
     tx: Sender<Message>,
     rx: Receiver<Message>,
@@ -609,6 +610,7 @@ impl Nekora {
             tabs: vec![],
             active: None,
             next_id: 1,
+            draft_save: None,
             session: if session_enabled {
                 Session::load()
             } else {
@@ -650,6 +652,13 @@ impl Nekora {
             }
         })
         .detach();
+        cx.on_app_quit(|this, _| {
+            if this.draft_save.is_some() {
+                this.save();
+            }
+            std::future::ready(())
+        })
+        .detach();
         cx.spawn(async move |weak, cx| {
             loop {
                 Timer::after(Duration::from_millis(80)).await;
@@ -669,6 +678,7 @@ impl Nekora {
         if !self.session_enabled {
             return;
         }
+        self.draft_save = None;
         self.session.tabs = self
             .tabs
             .iter()
@@ -690,7 +700,35 @@ impl Nekora {
         let id = self.next_id;
         self.next_id += 1;
         let commit_input = cx.new(|cx| TextInput::new("変更内容を入力…", cx).multiline());
-        cx.observe(&commit_input, |_, _, cx| cx.notify()).detach();
+        if let Some(draft) = self.session.commit_drafts.get(&path) {
+            commit_input.update(cx, |input, _| input.set_content(draft));
+        }
+        cx.observe(&commit_input, move |this, input, cx| {
+            if this.session_enabled
+                && let Some(tab) = this.tabs.iter().find(|t| t.id == id)
+            {
+                let content = input.read(cx).content.as_ref();
+                let saved = this.session.commit_drafts.get(&tab.path);
+                if saved.map_or("", String::as_str) != content {
+                    if content.is_empty() {
+                        this.session.commit_drafts.remove(&tab.path);
+                    } else {
+                        this.session
+                            .commit_drafts
+                            .insert(tab.path.clone(), content.to_owned());
+                    }
+                    this.draft_save = Some(cx.spawn(async move |weak, cx| {
+                        Timer::after(Duration::from_millis(500)).await;
+                        let _ = weak.update(cx, |this, cx| {
+                            this.save();
+                            cx.notify();
+                        });
+                    }));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         self.tabs.push(Tab {
             id,
             path,
@@ -1525,6 +1563,9 @@ impl Nekora {
             return;
         }
         let index = self.tabs.iter().position(|t| t.id == id).unwrap_or(0);
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) {
+            self.session.commit_drafts.remove(&tab.path);
+        }
         self.tabs.retain(|t| t.id != id);
         if self.active == Some(id) {
             self.active = self.tabs.get(index.saturating_sub(1)).map(|t| t.id);
