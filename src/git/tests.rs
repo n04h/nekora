@@ -1773,7 +1773,7 @@ fn full_context_diff_keeps_unchanged_lines_and_header_like_content() {
     after[80] = "changed 80".into();
     commit(p, "file.txt", &after.join("\n"), "two separated changes");
     let selection = Selection::Commit("HEAD".into());
-    let file = detail(p, &selection).unwrap().files.remove(0);
+    let file = detail(p, &selection).unwrap().files[0].clone();
     let hunks = diff_lines(&patch(p, &selection, &file, false).unwrap());
     assert_eq!(hunks.iter().filter(|l| l.kind == '@').count(), 2);
     assert!(!hunks.iter().any(|l| l.text == "line 0"));

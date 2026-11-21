@@ -1,4 +1,4 @@
-use super::{Message, Nekora};
+use super::{DetailRequest, Message, Nekora};
 use crate::{
     diff,
     git::{self, Detail, Operation, Repository, Selection},
@@ -108,7 +108,7 @@ impl Nekora {
                 })
                 .unwrap_or(Selection::Working);
                 tab.set_repository(repo);
-                self.load_detail(id, selected, background, cx);
+                self.load_detail(id, selected, DetailRequest::Reload { background }, cx);
                 self.save();
             }
             Err(e) => {
@@ -126,7 +126,7 @@ impl Nekora {
         }
     }
 
-    fn detail_loaded(
+    pub(super) fn detail_loaded(
         &mut self,
         id: usize,
         generation: u64,

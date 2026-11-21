@@ -61,6 +61,11 @@ enum Message {
         Result<(String, Option<git::CommitEdit>), String>,
     ),
 }
+enum DetailRequest {
+    Select,
+    Reload { background: bool },
+}
+
 struct Tab {
     id: usize,
     path: PathBuf,
@@ -591,15 +596,16 @@ impl Nekora {
             tab.preserve_diff_scroll = false;
             tab.restore_split_scroll = None;
         }
-        self.load_detail(id, selection, false, cx);
+        self.load_detail(id, selection, DetailRequest::Select, cx);
     }
     fn load_detail(
         &mut self,
         id: usize,
         selection: Selection,
-        background: bool,
+        request: DetailRequest,
         cx: &mut Context<Self>,
     ) {
+        let background = matches!(request, DetailRequest::Reload { background: true });
         if !background && self.active == Some(id) && selection != Selection::Working {
             self.restore_focus = true;
         }
@@ -613,7 +619,20 @@ impl Nekora {
             tab.detail_loading = true;
             tab.file = 0;
             tab.staged = false;
-            let (path, generation, tx) = (tab.path.clone(), tab.generation, self.tx.clone());
+            let generation = tab.generation;
+            // A repository reload already scanned the worktree. Use that exact
+            // snapshot for both the WIP graph row and its inspector.
+            if selection == Selection::Working
+                && matches!(request, DetailRequest::Reload { .. })
+                && let Some(repo) = &tab.repo
+            {
+                let detail = Detail::working(repo.changes.clone());
+                self.detail_loaded(id, generation, Ok(detail), cx);
+                cx.notify();
+                return;
+            }
+            let path = tab.path.clone();
+            let tx = self.tx.clone();
             std::thread::spawn(move || {
                 let _ = tx.send(Message::Detail(
                     id,

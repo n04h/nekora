@@ -4,6 +4,7 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -113,7 +114,7 @@ pub struct Repository {
     pub tags: Vec<(String, String)>,
     pub stashes: Vec<Stash>,
     pub worktrees: Vec<Worktree>,
-    pub changes: Vec<FileChange>,
+    pub changes: Arc<[FileChange]>,
     pub remotes: Vec<String>,
     pub cherry_pick_in_progress: bool,
 }
@@ -126,9 +127,20 @@ pub enum Selection {
 #[derive(Clone, Debug)]
 pub struct Detail {
     pub commit: Commit,
-    pub files: Vec<FileChange>,
+    pub files: Arc<[FileChange]>,
     pub signature: Option<CommitSignature>,
     pub message: String,
+}
+
+impl Detail {
+    pub fn working(files: Arc<[FileChange]>) -> Self {
+        Self {
+            commit: Commit::default(),
+            files,
+            signature: None,
+            message: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -560,7 +572,7 @@ pub fn load(path: &Path) -> Result<Repository> {
         tags,
         stashes,
         worktrees,
-        changes,
+        changes: changes.into(),
         remotes,
         cherry_pick_in_progress,
     })
@@ -667,12 +679,7 @@ fn changed_files(
 
 pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
     if *selection == Selection::Working {
-        return Ok(Detail {
-            commit: Commit::default(),
-            files: status(path)?,
-            signature: None,
-            message: String::new(),
-        });
+        return Ok(Detail::working(status(path)?.into()));
     }
     let oid = match selection {
         Selection::Commit(s) | Selection::Stash(s) => s,
@@ -709,7 +716,7 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
     let message = text(path, &["show", "-s", "--format=%B", &commit.oid])?;
     Ok(Detail {
         commit,
-        files,
+        files: files.into(),
         signature,
         message,
     })
