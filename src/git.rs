@@ -298,6 +298,26 @@ fn text(path: &Path, args: &[&str]) -> Result<String> {
         .trim_end()
         .to_string())
 }
+/// These operation markers belong to the individual worktree's Git directory.
+fn ensure_no_git_operation(path: &Path, message: &str) -> Result<()> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let raw = run(path, &["rev-parse", "--absolute-git-dir"])?;
+    let directory = Path::new(OsStr::from_bytes(raw.strip_suffix(b"\n").unwrap_or(&raw)));
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ] {
+        if directory.join(marker).try_exists()? {
+            bail!("{message}");
+        }
+    }
+    Ok(())
+}
+
 fn has_head(path: &Path) -> bool {
     run(path, &["rev-parse", "--verify", "HEAD"]).is_ok()
 }
@@ -480,7 +500,7 @@ pub fn load(path: &Path) -> Result<Repository> {
     let head = text(&path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
     let stashes = stashes(&path)?;
     let worktrees = worktrees(&path)?;
-    let log = if has_head(&path) {
+    let log = if !head.is_empty() {
         history_window(&path, &stashes, &worktrees, 0)?
     } else {
         vec![]
@@ -602,6 +622,40 @@ pub fn status(path: &Path) -> Result<Vec<FileChange>> {
     }
     Ok(files)
 }
+fn empty_tree(path: &Path) -> Result<String> {
+    // Ask Git for the empty tree in the repository's object format.
+    text(path, &["hash-object", "-t", "tree", "--stdin"])
+}
+
+fn changed_files(
+    path: &Path,
+    base: &str,
+    tip: &str,
+    stash_untracked: bool,
+) -> Result<Vec<FileChange>> {
+    let raw = run(
+        path,
+        &["diff", "--numstat", "-z", "--no-renames", base, tip, "--"],
+    )?;
+    let mut files = Vec::new();
+    for record in raw.split(|&b| b == 0) {
+        let mut fields = record.splitn(3, |&b| b == b'\t');
+        if let (Some(added), Some(deleted), Some(name)) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            files.push(FileChange {
+                path: String::from_utf8_lossy(name).into(),
+                added: String::from_utf8_lossy(added).into(),
+                deleted: String::from_utf8_lossy(deleted).into(),
+                status: if stash_untracked { "A" } else { "M" }.into(),
+                stash_untracked,
+                ..Default::default()
+            });
+        }
+    }
+    Ok(files)
+}
+
 pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
     if *selection == Selection::Working {
         return Ok(Detail {
@@ -625,56 +679,16 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
         p.clone()
     } else {
         // The empty tree ID depends on the repository's object format (SHA-1/SHA-256).
-        text(path, &["hash-object", "-t", "tree", "--stdin"])?
+        empty_tree(path)?
     };
-    let raw = run(
-        path,
-        &["diff", "--numstat", "-z", "--no-renames", &base, oid, "--"],
-    )?;
-    let mut files = Vec::new();
-    for p in raw.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        let mut f = p.splitn(3, |b| *b == b'\t');
-        let added = String::from_utf8_lossy(f.next().unwrap_or_default()).into();
-        let deleted = String::from_utf8_lossy(f.next().unwrap_or_default()).into();
-        if let Some(name) = f.next() {
-            files.push(FileChange {
-                path: String::from_utf8_lossy(name).into(),
-                added,
-                deleted,
-                status: "M".into(),
-                ..Default::default()
-            });
-        }
-    }
+    let mut files = changed_files(path, &base, oid, false)?;
     if matches!(selection, Selection::Stash(_)) && commit.parents.len() > 2 {
-        let empty = text(path, &["hash-object", "-t", "tree", "--stdin"])?;
-        let raw = run(
+        files.extend(changed_files(
             path,
-            &[
-                "diff",
-                "--numstat",
-                "-z",
-                "--no-renames",
-                &empty,
-                &commit.parents[2],
-                "--",
-            ],
-        )?;
-        for p in raw.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            let mut f = p.splitn(3, |b| *b == b'\t');
-            let added = String::from_utf8_lossy(f.next().unwrap_or_default()).into();
-            let deleted = String::from_utf8_lossy(f.next().unwrap_or_default()).into();
-            if let Some(name) = f.next() {
-                files.push(FileChange {
-                    path: String::from_utf8_lossy(name).into(),
-                    added,
-                    deleted,
-                    status: "A".into(),
-                    stash_untracked: true,
-                    ..Default::default()
-                });
-            }
-        }
+            &empty_tree(path)?,
+            &commit.parents[2],
+            true,
+        )?);
     }
     let signature = Some(
         signature(path, &commit.oid).unwrap_or_else(|e| CommitSignature {
@@ -691,13 +705,16 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
         message,
     })
 }
+pub const HUNK_CONTEXT: usize = 5;
+const MAX_PREVIEW_BYTES: usize = 2_000_000;
+
 pub fn patch(
     path: &Path,
     selection: &Selection,
     file: &FileChange,
     staged: bool,
 ) -> Result<String> {
-    patch_with_context(path, selection, file, staged, 5)
+    patch_with_context(path, selection, file, staged, HUNK_CONTEXT)
 }
 pub fn patch_with_context(
     path: &Path,
@@ -713,7 +730,7 @@ pub fn patch_with_context(
             if metadata.file_type().is_symlink() {
                 return Ok("シンボリックリンク（未追跡）".into());
             }
-            if metadata.len() > 2_000_000 {
+            if metadata.len() > MAX_PREVIEW_BYTES as u64 {
                 return Ok("大きなファイルのためプレビューを省略しました（2 MB以上）。".into());
             }
             let data = std::fs::read(path.join(&file.path))?;
@@ -746,7 +763,7 @@ pub fn patch_with_context(
         _ => unreachable!(),
     };
     if file.stash_untracked {
-        let empty = text(path, &["hash-object", "-t", "tree", "--stdin"])?;
+        let empty = empty_tree(path)?;
         return limited_patch(
             path,
             &[
@@ -761,8 +778,7 @@ pub fn patch_with_context(
             ],
         );
     }
-    let parent = text(path, &["rev-parse", &format!("{oid}^1")])
-        .unwrap_or(text(path, &["hash-object", "-t", "tree", "--stdin"])?);
+    let parent = text(path, &["rev-parse", &format!("{oid}^1")]).or_else(|_| empty_tree(path))?;
     limited_patch(
         path,
         &[
@@ -780,7 +796,7 @@ pub fn patch_with_context(
 }
 fn limited_patch(path: &Path, args: &[&str]) -> Result<String> {
     let bytes = run(path, args)?;
-    if bytes.len() > 2_000_000 {
+    if bytes.len() > MAX_PREVIEW_BYTES {
         return Ok("大きな差分のためプレビューを省略しました（2 MB以上）。".into());
     }
     Ok(String::from_utf8_lossy(&bytes).into())
@@ -795,6 +811,7 @@ pub fn hunk_patch(path: &Path, file: &FileChange, staged: bool) -> Result<HunkPa
     if current.conflicted() {
         return Ok(HunkPatch::default());
     }
+    let unified = format!("--unified={HUNK_CONTEXT}");
     let mut args = vec![
         "diff",
         "--no-ext-diff",
@@ -803,7 +820,7 @@ pub fn hunk_patch(path: &Path, file: &FileChange, staged: bool) -> Result<HunkPa
         "--no-color",
         "--src-prefix=a/",
         "--dst-prefix=b/",
-        "--unified=5",
+        &unified,
     ];
     if current.status == "??" {
         if staged {
@@ -820,7 +837,7 @@ pub fn hunk_patch(path: &Path, file: &FileChange, staged: bool) -> Result<HunkPa
     if !output.status.success() && !(current.status == "??" && output.status.code() == Some(1)) {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
-    if output.stdout.len() > 2_000_000 {
+    if output.stdout.len() > MAX_PREVIEW_BYTES {
         return Ok(HunkPatch::default());
     }
     // Invalid UTF-8 cannot be round-tripped safely as an apply patch.
@@ -915,19 +932,7 @@ fn restore_commit(path: &Path, edit: &CommitEdit, redo: bool) -> Result<String> 
     {
         bail!("ブランチ、HEAD、またはステージが変更されたためUndo／Redoできません");
     }
-    for marker in [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-        "sequencer",
-    ] {
-        let marker_path = text(path, &["rev-parse", "--git-path", marker])?;
-        if path.join(marker_path).exists() {
-            bail!("進行中のGit操作を完了してからUndo／Redoしてください");
-        }
-    }
+    ensure_no_git_operation(path, "進行中のGit操作を完了してからUndo／Redoしてください")?;
     // Compare-and-swap also rejects an intervening external HEAD update.
     text(
         path,
@@ -1141,27 +1146,22 @@ fn resolve_commit(path: &Path, revision: &str) -> Result<String> {
     )
 }
 
-fn update_local_from_remote(path: &Path, name: &str) -> Result<String> {
-    for marker in [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-        "sequencer",
-    ] {
-        let marker = text(path, &["rev-parse", "--git-path", marker])?;
-        if path.join(marker).exists() {
-            bail!("進行中のGit操作を完了してからブランチを更新してください");
-        }
-    }
+/// A remote name can itself contain slashes. Resolve the longest configured prefix.
+fn remote_branch_parts<'a>(path: &Path, name: &'a str) -> Result<(&'a str, &'a str)> {
     let remotes = text(path, &["remote"])?;
-    let remote = remotes
-        .lines()
-        .filter(|remote| name.starts_with(&format!("{remote}/")))
-        .max_by_key(|remote| remote.len())
-        .context("対応するリモートが見つかりません")?;
-    let branch = &name[remote.len() + 1..];
+    name.match_indices('/')
+        .rev()
+        .map(|(separator, _)| (&name[..separator], &name[separator + 1..]))
+        .find(|(prefix, _)| remotes.lines().any(|remote| remote == *prefix))
+        .context("対応するリモートが見つかりません")
+}
+
+fn update_local_from_remote(path: &Path, name: &str) -> Result<String> {
+    ensure_no_git_operation(
+        path,
+        "進行中のGit操作を完了してからブランチを更新してください",
+    )?;
+    let (remote, branch) = remote_branch_parts(path, name)?;
     let remote_ref = format!("refs/remotes/{name}");
     text(path, &["check-ref-format", &format!("refs/heads/{branch}")])?;
     if command(path, &["symbolic-ref", "-q", &remote_ref])
@@ -1269,13 +1269,7 @@ fn delete_branch(path: &Path, name: &str, remote: bool, expected_oid: &str) -> R
         {
             bail!("リモートのHEADは削除できません");
         }
-        let remotes = text(path, &["remote"])?;
-        let remote_name = remotes
-            .lines()
-            .filter(|remote| name.starts_with(&format!("{remote}/")))
-            .max_by_key(|remote| remote.len())
-            .context("対応するリモートが見つかりません")?;
-        let branch = &name[remote_name.len() + 1..];
+        let (remote_name, branch) = remote_branch_parts(path, name)?;
         let remote_ref = format!("refs/heads/{branch}");
         text(path, &["check-ref-format", &remote_ref])?;
         // The server must still point at the commit shown in the confirmation.
@@ -1338,19 +1332,10 @@ fn operate_worktree(path: &Path, target: &Worktree, action: &WorktreeAction) -> 
             if actual.branch == "detached HEAD" || actual.branch.is_empty() {
                 bail!("ブランチはすでに解放されています");
             }
-            for marker in [
-                "MERGE_HEAD",
-                "CHERRY_PICK_HEAD",
-                "REVERT_HEAD",
-                "rebase-merge",
-                "rebase-apply",
-                "sequencer",
-            ] {
-                let marker = text(&actual.path, &["rev-parse", "--git-path", marker])?;
-                if actual.path.join(marker).exists() {
-                    bail!("進行中のGit操作を完了してからブランチを解放してください");
-                }
-            }
+            ensure_no_git_operation(
+                &actual.path,
+                "進行中のGit操作を完了してからブランチを解放してください",
+            )?;
             // With no revision, Git detaches the current HEAD without changing files.
             text(&actual.path, &["switch", "--detach"])?;
             Ok(format!(
@@ -1421,19 +1406,10 @@ fn amend_message(
     if text(path, &["rev-parse", "HEAD"])? != expected_head || branch != expected_branch {
         bail!("HEADまたはブランチが変わりました。更新してから編集し直してください");
     }
-    for marker in [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-        "sequencer",
-    ] {
-        let marker = text(path, &["rev-parse", "--git-path", marker])?;
-        if path.join(marker).exists() {
-            bail!("進行中のGit操作を完了してからメッセージを編集してください");
-        }
-    }
+    ensure_no_git_operation(
+        path,
+        "進行中のGit操作を完了してからメッセージを編集してください",
+    )?;
     // --only with --amend and no paths reuses HEAD's tree and leaves staged
     // changes out of the commit. Git retains author/parents and applies its
     // existing signing and hook configuration to the replacement commit.
