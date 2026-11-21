@@ -6,6 +6,10 @@ mod graph;
 mod input;
 mod state;
 mod ui;
+#[cfg(feature = "sparkle")]
+mod updater;
+#[cfg(feature = "sparkle")]
+gpui::actions!(nekora, [CheckForUpdates]);
 use gpui::*;
 use rust_embed::RustEmbed;
 use std::{borrow::Cow, path::PathBuf};
@@ -56,11 +60,18 @@ fn main() {
                 KeyBinding::new("cmd-q", ui::Quit, None),
             ]);
             cx.on_action(|_: &ui::Quit, cx| cx.quit());
+            #[cfg(feature = "sparkle")]
+            {
+                updater::start();
+                cx.on_action(|_: &CheckForUpdates, _| updater::check());
+            }
             cx.set_menus(vec![Menu {
                 name: "Nekora".into(),
                 items: vec![
                     MenuItem::action("リポジトリを開く", ui::OpenRepository),
                     MenuItem::action("設定…", ui::OpenSettings),
+                    #[cfg(feature = "sparkle")]
+                    MenuItem::action("アップデートを確認…", CheckForUpdates),
                     MenuItem::separator(),
                     MenuItem::action("Nekoraを終了", ui::Quit),
                 ],

@@ -25,3 +25,8 @@ debug = 1
 lto = "thin"
 strip = true
 
+[features]
+sparkle = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }

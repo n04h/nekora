@@ -1017,6 +1017,8 @@ impl Nekora {
                 return;
             }
             tab.busy = true;
+            #[cfg(feature = "sparkle")]
+            crate::updater::git_busy(true);
             if !op.is_staging() {
                 self.notice = Some((
                     match &op {
@@ -1270,6 +1272,8 @@ impl Nekora {
                     }
                 }
                 Message::Operated(id, op, result) => {
+                    #[cfg(feature = "sparkle")]
+                    crate::updater::git_busy(self.tabs.iter().any(|tab| tab.id != id && tab.busy));
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                         tab.busy = false;
                         match result {
@@ -1415,6 +1419,35 @@ impl Nekora {
 
     fn settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let font_size = self.session.appearance.font_size();
+        let update_settings: Option<AnyElement> = {
+            #[cfg(feature = "sparkle")]
+            {
+                let enabled = crate::updater::automatic();
+                Some(
+                    row()
+                        .justify_between()
+                        .child("アップデートを自動で確認")
+                        .child(
+                            button(
+                                "automatic-updates",
+                                if enabled { "オン" } else { "オフ" },
+                                "",
+                            )
+                            .on_click(cx.listener(
+                                move |_, _, _, cx| {
+                                    crate::updater::set_automatic(!enabled);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                )
+            }
+            #[cfg(not(feature = "sparkle"))]
+            {
+                None
+            }
+        };
         div()
             .absolute()
             .inset_0()
@@ -1465,6 +1498,7 @@ impl Nekora {
                         .child(row().gap(rems(10. / 16.)).child(icon("git-branch")).child("feature/新しい機能"))
                         .child(div().child("feat: コミット履歴を見やすくする"))
                         .child(div().font_family("Menlo").text_size(rems(12. / 16.)).text_color(rgb(0xa8dcb7)).child("+ let font_size = 13;")))
+                    .children(update_settings)
                     .child(row().justify_between()
                         .child(button("reset-font-size", "標準に戻す", "")
                             .on_click(cx.listener(|this, _, _, cx| this.set_font_size(13, cx))))
