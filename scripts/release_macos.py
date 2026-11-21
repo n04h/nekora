@@ -24,6 +24,8 @@ REQUIRED_SECRETS = (
     "MACOS_CERTIFICATE_BASE64", "MACOS_CERTIFICATE_PASSWORD",
     "APPLE_ID", "APPLE_TEAM_ID", "APPLE_APP_SPECIFIC_PASSWORD",
 )
+GITHUB_RELEASES = "https://github.com/n04h/nekora/releases"
+FEED_URL = GITHUB_RELEASES + "/latest/download/appcast.xml"
 TAG_PATTERN = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?")
 
 
@@ -65,6 +67,16 @@ def write_metadata(app, version, number=None):
     info["CFBundleShortVersionString"] = core
     if number is not None:
         info["CFBundleVersion"] = build_number(number)
+    path.write_bytes(plistlib.dumps(info, sort_keys=False))
+
+
+def configure_updater(app, public_key):
+    if not public_key or len(base64.b64decode(public_key, validate=True)) != 32:
+        raise ReleaseError("SPARKLE_PUBLIC_ED_KEY must be a Base64-encoded Ed25519 public key.")
+    path = app / "Contents/Info.plist"
+    info = plistlib.loads(path.read_bytes())
+    info.update(SUPublicEDKey=public_key, SUFeedURL=FEED_URL, SURequireSignedFeed=True,
+                SUVerifyUpdateBeforeExtraction=True, SUAllowsAutomaticUpdates=False)
     path.write_bytes(plistlib.dumps(info, sort_keys=False))
 
 
@@ -260,6 +272,8 @@ def main(argv=None):
     metadata = sub.add_parser("metadata")
     metadata.add_argument("--app", type=Path, required=True)
     metadata.add_argument("--build-number", default=os.environ.get("NEKORA_BUILD_NUMBER"))
+    configure = sub.add_parser("configure-updater")
+    configure.add_argument("--app", type=Path, required=True)
     validate = sub.add_parser("validate")
     validate.add_argument("--tag", required=True)
     notarize_parser = sub.add_parser("notarize")
@@ -270,6 +284,8 @@ def main(argv=None):
     try:
         if args.command == "metadata":
             write_metadata(args.app, package_version(), args.build_number)
+        elif args.command == "configure-updater":
+            configure_updater(args.app, os.environ.get("SPARKLE_PUBLIC_ED_KEY"))
         elif args.command == "validate":
             print(validate_source(ROOT, args.tag))
         elif args.command == "cleanup":

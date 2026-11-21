@@ -157,6 +157,23 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn("secret-password-canary", output.getvalue())
             self.assertIn("security failed", output.getvalue())
 
+    def test_updater_requires_a_public_key_and_stable_https_feed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary)
+            info = app / "Contents/Info.plist"
+            info.parent.mkdir()
+            info.write_bytes(plistlib.dumps({"CFBundleVersion": "34.1"}))
+            for key in (None, "", "#", base64.b64encode(bytes(31)).decode()):
+                with self.assertRaises((ValueError, release.ReleaseError)):
+                    release.configure_updater(app, key)
+            public_key = base64.b64encode(bytes(range(32))).decode()
+            release.configure_updater(app, public_key)
+            metadata = plistlib.loads(info.read_bytes())
+            self.assertEqual(metadata["CFBundleVersion"], "34.1")
+            self.assertEqual(metadata["SUPublicEDKey"], public_key)
+            self.assertEqual(metadata["SUFeedURL"], "https://github.com/n04h/nekora/releases/latest/download/appcast.xml")
+            self.assertTrue(metadata["SURequireSignedFeed"])
+
     def test_checksums_match_exact_distributed_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
