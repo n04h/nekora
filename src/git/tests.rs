@@ -1,4 +1,8 @@
 use super::*;
+fn patch(path: &Path, selection: &Selection, file: &FileChange, staged: bool) -> Result<String> {
+    patch_with_context(path, selection, file, staged, HUNK_CONTEXT)
+}
+
 fn fixture() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     run(d.path(), &["init", "-b", "main"]).unwrap();
@@ -121,11 +125,11 @@ fn large_file_hunks_remain_independently_stageable_in_every_diff_mode() {
         std::fs::write(p.join("large.rs"), &changed).unwrap();
         let file = status(p).unwrap().remove(0);
         let apply = |staged, index, count| {
-            let canonical = hunk_patch(p, &file, staged).unwrap();
             let preview =
-                patch_with_context(p, &Selection::Working, &file, staged, mode.context())
-                    .unwrap();
-            let (lines, actions) = crate::diff::staging_lines(&preview, &canonical.patch);
+                crate::diff::Preview::load(p, &Selection::Working, &file, staged, mode).unwrap();
+            let canonical = preview.staging.unwrap();
+            let lines = preview.lines;
+            let actions = preview.hunk_actions;
             assert_eq!(canonical.hunks.len(), count);
             assert_eq!(
                 actions.iter().flatten().copied().collect::<Vec<_>>(),
@@ -138,7 +142,8 @@ fn large_file_hunks_remain_independently_stageable_in_every_diff_mode() {
             assert_eq!(lines[header].kind, '@');
             if mode == crate::diff::Mode::Split {
                 assert!(
-                    crate::diff::split_rows(&lines)
+                    preview
+                        .split_rows
                         .contains(&crate::diff::SplitRow::Meta(header))
                 );
             }
@@ -147,7 +152,7 @@ fn large_file_hunks_remain_independently_stageable_in_every_diff_mode() {
                 &Operation::ApplyHunk {
                     file: file.clone(),
                     staged,
-                    expected: canonical.patch,
+                    expected: canonical.patch.clone(),
                     index: actions[header].unwrap(),
                 },
             )
@@ -1491,8 +1496,14 @@ fn reveal_old_branch_remote_and_annotated_tag() {
     let mut input = import.stdin.take().unwrap();
     for i in 0..620 {
         let message = format!("commit {i}");
-        writeln!(input, "commit refs/heads/main\ncommitter Test <test@example.invalid> {} +0000\ndata {}\n{}\n",
-            1_700_000_000 + i, message.len(), message).unwrap();
+        writeln!(
+            input,
+            "commit refs/heads/main\ncommitter Test <test@example.invalid> {} +0000\ndata {}\n{}\n",
+            1_700_000_000 + i,
+            message.len(),
+            message
+        )
+        .unwrap();
     }
     drop(input);
     let output = import.wait_with_output().unwrap();

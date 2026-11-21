@@ -1,14 +1,16 @@
 mod context_menu;
+mod diff_view;
 
 use crate::{
     branch_tree,
-    diff::{self, Mode as DiffMode, SplitRow},
+    diff::{self, Mode as DiffMode},
     file_tree::{self, Group as FileGroup, View as FileView},
-    git::{self, Detail, DiffLine, Operation, Repository, Selection},
+    git::{self, Detail, Operation, Repository, Selection},
     graph,
     input::TextInput,
     state::{PanelWidths, Session},
 };
+use diff_view::PatchState;
 use gpui::prelude::*;
 use gpui::*;
 use std::{
@@ -51,17 +53,12 @@ enum Message {
     Loaded(usize, Result<Repository, String>),
     Detail(usize, u64, Result<Detail, String>),
     History(usize, u64, Result<Vec<git::Commit>, String>),
-    Patch(usize, u64, Result<PatchPreview, String>),
+    Patch(usize, u64, Result<diff::Preview, String>),
     Operated(
         usize,
         Operation,
         Result<(String, Option<git::CommitEdit>), String>,
     ),
-}
-struct PatchPreview {
-    lines: Vec<DiffLine>,
-    hunk_actions: Vec<Option<usize>>,
-    staging: Option<git::HunkPatch>,
 }
 const WORKING_OID: &str = "nekora:working";
 fn with_working_row(repo: &Repository, mut commits: Vec<git::Commit>) -> Vec<git::Commit> {
@@ -101,26 +98,20 @@ struct Tab {
     detail: Option<Detail>,
     file: usize,
     staged: bool,
-    lines: Vec<DiffLine>,
-    hunk_actions: Vec<Option<usize>>,
-    widest_line: Option<usize>,
+    patch: PatchState,
     show_diff: bool,
     diff_mode: DiffMode,
-    split_rows: Vec<SplitRow>,
     split_scroll: ListState,
     generation: u64,
-    patch_generation: u64,
     loading: bool,
     busy: bool,
     undo: Option<git::CommitEdit>,
     redo: Option<git::CommitEdit>,
-    patch_loading: bool,
     detail_loading: bool,
     history_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
     message_editor: Option<MessageEditor>,
     commit_input: Entity<TextInput>,
-    working_patch: Option<Rc<git::HunkPatch>>,
     restore_file: Option<(String, bool)>,
     auto_refresh_pending: bool,
     background_reload: bool,
@@ -327,78 +318,6 @@ fn muted(text: impl Into<SharedString>) -> Div {
         .text_size(rems(12. / 16.))
         .text_color(rgb(MUTED))
         .child(text.into())
-}
-fn diff_colors(kind: char) -> (u32, u32) {
-    match kind {
-        '+' => (0x20372b, 0xa8dcb7),
-        '-' => (0x442b2e, 0xee9a98),
-        '@' => (0x29333f, 0xa9cce8),
-        _ => (BG, 0xd3dad6),
-    }
-}
-fn diff_sign(kind: char) -> &'static str {
-    match kind {
-        '+' => "+",
-        '-' => "−",
-        _ => "",
-    }
-}
-fn line_number(number: Option<usize>) -> Div {
-    div()
-        .w(px(52.))
-        .flex_none()
-        .text_right()
-        .pr(px(10.))
-        .text_color(rgb(MUTED))
-        .child(number.map(|n| n.to_string()).unwrap_or_default())
-}
-fn diff_meta(line: &DiffLine) -> Div {
-    let (bg, fg) = diff_colors(line.kind);
-    div()
-        .w_full()
-        .min_h(rems(22. / 16.))
-        .px(px(16.))
-        .font_family("Menlo")
-        .text_size(rems(12. / 16.))
-        .line_height(rems(22. / 16.))
-        .bg(rgb(bg))
-        .text_color(rgb(fg))
-        .child(line.text.clone())
-}
-fn split_cell(line: Option<&DiffLine>, old: bool) -> Div {
-    let (bg, fg) = line.map(|l| diff_colors(l.kind)).unwrap_or((PANEL, MUTED));
-    row()
-        .items_start()
-        .w(relative(0.5))
-        .min_w_0()
-        .min_h(rems(22. / 16.))
-        .border_r_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(bg))
-        .text_color(rgb(fg))
-        .font_family("Menlo")
-        .text_size(rems(12. / 16.))
-        .line_height(rems(22. / 16.))
-        .child(line_number(
-            line.and_then(|l| if old { l.old } else { l.new }),
-        ))
-        .child(
-            div()
-                .w(px(18.))
-                .flex_none()
-                .child(line.map(|l| diff_sign(l.kind)).unwrap_or_default()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pr(px(12.))
-                .whitespace_normal()
-                .child(
-                    line.map(|l| l.text.replace('\t', "    "))
-                        .unwrap_or_default(),
-                ),
-        )
 }
 fn button(id: impl Into<ElementId>, label: &str, name: &str) -> Stateful<Div> {
     row()
@@ -748,26 +667,20 @@ impl Nekora {
             detail: None,
             file: 0,
             staged: false,
-            lines: vec![],
-            hunk_actions: vec![],
-            widest_line: None,
+            patch: PatchState::default(),
             show_diff: false,
             diff_mode: DiffMode::default(),
-            split_rows: vec![],
             split_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
             generation: 0,
-            patch_generation: 0,
             loading: false,
             busy: false,
             undo: None,
             redo: None,
-            patch_loading: false,
             detail_loading: false,
             history_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
             message_editor: None,
             commit_input,
-            working_patch: None,
             restore_file: None,
             auto_refresh_pending: false,
             background_reload: false,
@@ -814,7 +727,7 @@ impl Nekora {
                 tab.auto_refresh_pending
                     && !tab.busy
                     && !tab.loading
-                    && !tab.patch_loading
+                    && !tab.patch.loading
                     && !tab.detail_loading
             })
             .map(|tab| tab.id)
@@ -882,13 +795,9 @@ impl Nekora {
             tab.selection = Some(selection.clone());
             tab.show_diff &= background;
             tab.generation += 1;
-            tab.patch_generation += 1;
+            tab.patch.invalidate();
             tab.detail = None;
             tab.detail_loading = true;
-            tab.lines.clear();
-            tab.hunk_actions.clear();
-            tab.working_patch = None;
-            tab.split_rows.clear();
             tab.file = 0;
             tab.staged = false;
             let (path, generation, tx) = (tab.path.clone(), tab.generation, self.tx.clone());
@@ -940,11 +849,7 @@ impl Nekora {
             tab.file = index;
             tab.show_diff = true;
             tab.staged = staged;
-            tab.patch_generation += 1;
-            tab.lines.clear();
-            tab.hunk_actions.clear();
-            tab.working_patch = None;
-            tab.split_rows.clear();
+            let generation = tab.patch.begin();
             let preserve_scroll = std::mem::take(&mut tab.preserve_diff_scroll);
             if preserve_scroll {
                 tab.restore_split_scroll = Some(tab.split_scroll.logical_scroll_top());
@@ -952,52 +857,14 @@ impl Nekora {
                 tab.split_scroll.reset(0);
                 tab.diff_scroll = UniformListScrollHandle::new();
             }
-            tab.patch_loading = true;
             let mode = tab.diff_mode;
-            let (path, generation, tx) = (tab.path.clone(), tab.patch_generation, self.tx.clone());
+            let (path, tx) = (tab.path.clone(), self.tx.clone());
             std::thread::spawn(move || {
                 let _ = tx.send(Message::Patch(
                     id,
                     generation,
-                    (|| -> anyhow::Result<PatchPreview> {
-                        let mut preview = if mode == DiffMode::Hunk {
-                            git::patch(&path, &selection, &file, staged)?
-                        } else {
-                            git::patch_with_context(
-                                &path,
-                                &selection,
-                                &file,
-                                staged,
-                                mode.context(),
-                            )?
-                        };
-                        let staging = if selection == Selection::Working {
-                            Some(git::hunk_patch(&path, &file, staged)?)
-                        } else {
-                            None
-                        };
-                        if mode == DiffMode::Hunk
-                            && let Some(patch) = staging.as_ref().filter(|p| !p.hunks.is_empty())
-                        {
-                            preview.clone_from(&patch.patch);
-                        }
-                        let (lines, hunk_actions) = match &staging {
-                            Some(patch) if !patch.hunks.is_empty() => {
-                                diff::staging_lines(&preview, &patch.patch)
-                            }
-                            _ => {
-                                let lines = git::diff_lines(&preview);
-                                let actions = vec![None; lines.len()];
-                                (lines, actions)
-                            }
-                        };
-                        Ok(PatchPreview {
-                            lines,
-                            hunk_actions,
-                            staging,
-                        })
-                    })()
-                    .map_err(|e| e.to_string()),
+                    diff::Preview::load(&path, &selection, &file, staged, mode)
+                        .map_err(|e| e.to_string()),
                 ));
             });
             cx.notify();
@@ -1022,7 +889,7 @@ impl Nekora {
                 self.choose_file(id, file, staged, cx);
             } else {
                 tab.diff_scroll = UniformListScrollHandle::new();
-                tab.split_scroll.reset(tab.split_rows.len());
+                tab.split_scroll.reset(tab.patch.preview.split_rows.len());
             }
             cx.notify();
         }
@@ -1288,29 +1155,7 @@ impl Nekora {
                         }
                     }
                 }
-                Message::Patch(id, g, result) => {
-                    if let Some(tab) = self
-                        .tabs
-                        .iter_mut()
-                        .find(|t| t.id == id && t.patch_generation == g)
-                    {
-                        tab.patch_loading = false;
-                        match result {
-                            Ok(p) => {
-                                tab.lines = p.lines;
-                                tab.hunk_actions = p.hunk_actions;
-                                tab.working_patch = p.staging.map(Rc::new);
-                                tab.widest_line = diff::widest_line(&tab.lines);
-                                tab.split_rows = diff::split_rows(&tab.lines);
-                                tab.split_scroll.reset(tab.split_rows.len());
-                                if let Some(offset) = tab.restore_split_scroll.take() {
-                                    tab.split_scroll.scroll_to(offset);
-                                }
-                            }
-                            Err(e) => self.notice = Some((e, true)),
-                        }
-                    }
-                }
+                Message::Patch(id, generation, result) => self.patch_loaded(id, generation, result),
                 Message::Operated(id, op, result) => {
                     #[cfg(feature = "sparkle")]
                     crate::updater::git_busy(self.tabs.iter().any(|tab| tab.id != id && tab.busy));
@@ -1364,18 +1209,18 @@ impl Nekora {
                                     });
                                     tab.selection = None;
                                     tab.detail = None;
-                                    tab.lines.clear();
+                                    tab.patch.invalidate();
                                 }
                                 if matches!(op, Operation::AmendMessage { .. }) {
                                     tab.message_editor = None;
                                     tab.selection = None;
                                     tab.detail = None;
-                                    tab.lines.clear();
+                                    tab.patch.invalidate();
                                 }
                                 if matches!(op, Operation::UpdateLocalFromRemote(_)) {
                                     tab.selection = None;
                                     tab.detail = None;
-                                    tab.lines.clear();
+                                    tab.patch.invalidate();
                                 }
                             }
                             Err(e) => self.notice = Some((e, true)),
@@ -1411,6 +1256,23 @@ impl Nekora {
         }
         self.refresh_pending_tabs(cx);
     }
+    fn patch_loaded(&mut self, id: usize, generation: u64, result: Result<diff::Preview, String>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+            && tab.patch.complete(generation)
+        {
+            match result {
+                Ok(preview) => {
+                    tab.patch.preview = preview;
+                    tab.split_scroll.reset(tab.patch.preview.split_rows.len());
+                    if let Some(offset) = tab.restore_split_scroll.take() {
+                        tab.split_scroll.scroll_to(offset);
+                    }
+                }
+                Err(e) => self.notice = Some((e, true)),
+            }
+        }
+    }
+
     fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.active {
             self.reload(id, cx);
@@ -2973,240 +2835,6 @@ impl Nekora {
             )
             .into_any_element()
     }
-    fn diff(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
-        let file = tab.detail.as_ref().and_then(|d| d.files.get(tab.file));
-        let id = tab.id;
-        let index = tab.file;
-        let split = tab.diff_mode == DiffMode::Split;
-        column()
-            .flex_1()
-            .h_full()
-            .min_h_0()
-            .min_w_0()
-            .overflow_hidden()
-            .bg(rgb(BG))
-            .child(
-                row()
-                    .h(rems(40. / 16.))
-                    .flex_none()
-                    .px(px(12.))
-                    .gap(rems(12. / 16.))
-                    .bg(rgb(BAR))
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        button("back-to-graph", "グラフへ戻る", "git-branch")
-                            .on_click(cx.listener(|this, _, _, cx| this.back_to_graph(cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        row()
-                            .gap(rems(3. / 16.))
-                            .p(px(3.))
-                            .rounded(px(6.))
-                            .bg(rgb(BG))
-                            .children(
-                                [DiffMode::Hunk, DiffMode::Inline, DiffMode::Split]
-                                    .into_iter()
-                                    .map(|mode| {
-                                        row()
-                                            .id(mode.label())
-                                            .tab_index(0)
-                                            .h(rems(28. / 16.))
-                                            .px(px(14.))
-                                            .rounded(px(4.))
-                                            .border_1()
-                                            .border_color(gpui::transparent_black())
-                                            .focus(|s| s.border_color(rgb(MINT)))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(CONTROL)))
-                                            .when(mode == tab.diff_mode, |s| {
-                                                s.bg(rgb(SELECT)).text_color(rgb(MINT))
-                                            })
-                                            .child(mode.label())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_diff_mode(id, mode, cx)
-                                            }))
-                                    }),
-                            ),
-                    ),
-            )
-            .child(
-                row()
-                    .h(rems(36. / 16.))
-                    .flex_none()
-                    .px(px(16.))
-                    .gap(rems(8. / 16.))
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(icon("file-code"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(file.map(|f| f.path.clone()).unwrap_or_default()),
-                    )
-                    .when_some(file, |s, f| {
-                        s.child(
-                            div()
-                                .text_size(rems(11. / 16.))
-                                .text_color(rgb(0xa8dcb7))
-                                .child(format!("+{}", f.added)),
-                        )
-                        .child(
-                            div()
-                                .text_size(rems(11. / 16.))
-                                .text_color(rgb(0xee9a98))
-                                .child(format!("−{}", f.deleted)),
-                        )
-                    })
-                    .when(tab.selection == Some(Selection::Working), |s| {
-                        s.child(
-                            button("unstaged", "作業ツリー", "file-code")
-                                .when(!tab.staged, |s| s.bg(rgb(SELECT)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.choose_file(id, index, false, cx)
-                                })),
-                        )
-                        .child(
-                            button("staged", "ステージ済み", "circle-check")
-                                .when(tab.staged, |s| s.bg(rgb(SELECT)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.choose_file(id, index, true, cx)
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                row()
-                    .h(rems(28. / 16.))
-                    .flex_none()
-                    .bg(rgb(PANEL))
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .when(split, |s| {
-                        s.child(
-                            div()
-                                .w(relative(0.5))
-                                .pl(px(16.))
-                                .text_color(rgb(SECOND))
-                                .child("変更前"),
-                        )
-                        .child(
-                            div()
-                                .w(relative(0.5))
-                                .pl(px(16.))
-                                .border_l_1()
-                                .border_color(rgb(LINE))
-                                .text_color(rgb(SECOND))
-                                .child("変更後"),
-                        )
-                    })
-                    .when(!split, |s| {
-                        s.child(
-                            muted(if tab.diff_mode == DiffMode::Hunk {
-                                "変更箇所と前後5行"
-                            } else {
-                                "ファイル全体 · 削除 / 追加を一列で表示"
-                            })
-                            .pl(px(16.)),
-                        )
-                    }),
-            )
-            .when(tab.lines.is_empty(), |s| {
-                s.child(
-                    column()
-                        .flex_1()
-                        .justify_center()
-                        .items_center()
-                        .gap(rems(12. / 16.))
-                        .child(icon("file-code").size(px(28.)))
-                        .child(muted(if tab.patch_loading {
-                            "差分を読み込み中…"
-                        } else {
-                            "この表示対象に差分はありません"
-                        })),
-                )
-            })
-            .when(!tab.lines.is_empty() && split, |s| {
-                s.child(
-                    list(
-                        tab.split_scroll.clone(),
-                        cx.processor(|this, index, _, cx| {
-                            let tab = this.current().unwrap();
-                            match tab.split_rows[index] {
-                                SplitRow::Meta(i) => {
-                                    this.diff_hunk_header(tab, i, cx).into_any_element()
-                                }
-                                SplitRow::Pair(left, right) => div()
-                                    .flex()
-                                    .w_full()
-                                    .child(split_cell(left.map(|i| &tab.lines[i]), true))
-                                    .child(split_cell(right.map(|i| &tab.lines[i]), false))
-                                    .into_any_element(),
-                            }
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0(),
-                )
-            })
-            .when(!tab.lines.is_empty() && !split, |s| {
-                s.child(
-                    uniform_list(
-                        "diff-lines",
-                        tab.lines.len(),
-                        cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                            let tab = this.current().unwrap();
-                            let viewport_width = f32::from(window.viewport_size().width)
-                                - this.panel_widths(window).inspector;
-                            let offset = tab.diff_scroll.0.borrow().base_handle.offset().x;
-                            range
-                                .map(|i| {
-                                    let l = &tab.lines[i];
-                                    if l.kind == '@' {
-                                        // Keep the operation in view while long code lines scroll.
-                                        return this
-                                            .diff_hunk_header(tab, i, cx)
-                                            .relative()
-                                            .left(-offset)
-                                            .w(px(viewport_width.max(0.)))
-                                            .into_any_element();
-                                    }
-                                    let (bg, fg) = diff_colors(l.kind);
-                                    row()
-                                        .h(rems(22. / 16.))
-                                        .w_full()
-                                        .font_family("Menlo")
-                                        .text_size(rems(12. / 16.))
-                                        .bg(rgb(bg))
-                                        .text_color(rgb(fg))
-                                        .child(line_number(l.old))
-                                        .child(line_number(l.new))
-                                        .child(
-                                            div().w(px(22.)).flex_none().child(diff_sign(l.kind)),
-                                        )
-                                        .child(
-                                            div()
-                                                .whitespace_nowrap()
-                                                .pr(px(20.))
-                                                .child(l.text.replace('\t', "    ")),
-                                        )
-                                        .into_any_element()
-                                })
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                    .with_width_from_item(tab.widest_line)
-                    .flex_1()
-                    .min_h_0()
-                    .track_scroll(tab.diff_scroll.clone()),
-                )
-            })
-            .into_any_element()
-    }
     fn begin_message_edit(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self
             .tabs
@@ -3664,75 +3292,6 @@ impl Nekora {
                     })),
             )
             .into_any_element()
-    }
-    fn diff_hunk_header(&self, tab: &Tab, line_index: usize, cx: &mut Context<Self>) -> Div {
-        let line = &tab.lines[line_index];
-        let Some(hunk) = tab.hunk_actions.get(line_index).copied().flatten() else {
-            return diff_meta(line);
-        };
-        let Some(file) = tab.detail.as_ref().and_then(|d| d.files.get(tab.file)) else {
-            return diff_meta(line);
-        };
-        let Some(patch) = tab.working_patch.as_ref() else {
-            return diff_meta(line);
-        };
-        let (id, staged) = (tab.id, tab.staged);
-        let enabled = !tab.busy && !tab.loading && !tab.patch_loading;
-        let file = file.clone();
-        let expected = patch.clone();
-        row()
-            .w_full()
-            .h(rems(22. / 16.))
-            .px(px(12.))
-            .gap(rems(8. / 16.))
-            .bg(rgb(PANEL))
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_family("Menlo")
-                    .text_size(rems(11. / 16.))
-                    .text_color(rgb(SECOND))
-                    .child(line.text.clone()),
-            )
-            .child(
-                button(
-                    ("apply-diff-hunk", hunk),
-                    if tab.busy {
-                        "処理中…"
-                    } else if staged {
-                        "Unstage Hunk"
-                    } else {
-                        "Stage Hunk"
-                    },
-                    if staged { "x" } else { "plus" },
-                )
-                .flex_none()
-                .h(rems(20. / 16.))
-                .text_size(rems(11. / 16.))
-                .text_color(rgb(MINT))
-                .border_color(rgb(0x588d70))
-                .bg(rgb(0x263b30))
-                .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
-                .when(enabled, |s| {
-                    s.on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.operate(
-                            id,
-                            Operation::ApplyHunk {
-                                file: file.clone(),
-                                staged,
-                                expected: expected.patch.clone(),
-                                index: hunk,
-                            },
-                            cx,
-                        );
-                    }))
-                }),
-            )
     }
     fn inspector(&self, tab: &Tab, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let id = tab.id;

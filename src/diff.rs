@@ -1,4 +1,5 @@
-use crate::git::DiffLine;
+use crate::git::{self, DiffLine, FileChange, HunkPatch, Selection};
+use std::{path::Path, sync::Arc};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -17,9 +18,73 @@ impl Mode {
     }
     pub fn context(self) -> usize {
         match self {
-            Self::Hunk => 5,
+            Self::Hunk => git::HUNK_CONTEXT,
             Self::Inline | Self::Split => 1_000_000,
         }
+    }
+}
+
+/// All derived rows belong to the same Git snapshot. Build them on the worker
+/// so the UI only swaps a finished preview when the request is still current.
+#[derive(Default)]
+pub struct Preview {
+    pub lines: Vec<DiffLine>,
+    pub hunk_actions: Vec<Option<usize>>,
+    pub staging: Option<Arc<HunkPatch>>,
+    pub split_rows: Vec<SplitRow>,
+    pub widest_line: Option<usize>,
+}
+
+impl Preview {
+    pub fn load(
+        path: &Path,
+        selection: &Selection,
+        file: &FileChange,
+        staged: bool,
+        mode: Mode,
+    ) -> anyhow::Result<Self> {
+        let staging = if *selection == Selection::Working {
+            Some(git::hunk_patch(path, file, staged)?).filter(|p| !p.hunks.is_empty())
+        } else {
+            None
+        };
+        let (lines, hunk_actions) = match (mode, &staging) {
+            (Mode::Hunk, Some(patch)) => {
+                // The canonical patch itself is both the preview and the action target.
+                let lines = git::diff_lines(&patch.patch);
+                let mut indices = 0..patch.hunks.len();
+                let actions = lines
+                    .iter()
+                    .map(|line| {
+                        if line.kind == '@' {
+                            indices.next()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                (lines, actions)
+            }
+            _ => {
+                let text = git::patch_with_context(path, selection, file, staged, mode.context())?;
+                match &staging {
+                    Some(patch) => staging_lines(&text, &patch.patch),
+                    None => (git::diff_lines(&text), Vec::new()),
+                }
+            }
+        };
+        Ok(Self {
+            // Inline and Split share a full-context preview and can switch without reloading.
+            split_rows: if mode == Mode::Hunk {
+                Vec::new()
+            } else {
+                split_rows(&lines)
+            },
+            widest_line: widest_line(&lines),
+            staging: staging.map(Arc::new),
+            lines,
+            hunk_actions,
+        })
     }
 }
 

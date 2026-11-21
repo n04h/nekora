@@ -708,14 +708,6 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
 pub const HUNK_CONTEXT: usize = 5;
 const MAX_PREVIEW_BYTES: usize = 2_000_000;
 
-pub fn patch(
-    path: &Path,
-    selection: &Selection,
-    file: &FileChange,
-    staged: bool,
-) -> Result<String> {
-    patch_with_context(path, selection, file, staged, HUNK_CONTEXT)
-}
 pub fn patch_with_context(
     path: &Path,
     selection: &Selection,
