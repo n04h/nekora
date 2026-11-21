@@ -70,6 +70,11 @@ jobs:
       - name: Test
         run: cargo test --locked --all-targets
 
+      - name: Check Sparkle integration
+        run: |
+          sh scripts/prepare-sparkle.sh
+          cargo clippy --locked --features sparkle --all-targets -- -D warnings
+
       - name: Test release tooling
         run: python3 -m unittest discover -s scripts -p 'test_release_macos.py' -v
 
