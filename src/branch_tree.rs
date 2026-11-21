@@ -16,18 +16,22 @@ pub struct Entry {
     pub count: usize,
 }
 
+#[derive(Default)]
+pub struct Section {
+    pub count: usize,
+    pub rows: Vec<Entry>,
+}
+
 /// Keep the original branch index so display abbreviations never change the Git target.
-pub fn entries(
-    branches: &[Branch],
-    remote: bool,
-    expanded: &HashSet<(bool, String)>,
-) -> Vec<Entry> {
+pub fn section(branches: &[Branch], remote: bool, expanded: &HashSet<(bool, String)>) -> Section {
     let mut root = Node::default();
+    let mut count = 0;
     for (index, branch) in branches
         .iter()
         .enumerate()
         .filter(|(_, b)| b.remote == remote)
     {
+        count += 1;
         let mut node = &mut root;
         for part in branch.name.split('/') {
             node = node.children.entry(part.to_owned()).or_default();
@@ -37,7 +41,10 @@ pub fn entries(
     }
     let mut result = Vec::new();
     flatten(&root, "", 0, remote, expanded, &mut result);
-    result
+    Section {
+        count,
+        rows: result,
+    }
 }
 
 fn flatten(
@@ -94,7 +101,9 @@ mod tests {
             branch("feature/ui", false),
         ];
         let mut expanded = HashSet::new();
-        let rows = entries(&branches, false, &expanded);
+        let local = section(&branches, false, &expanded);
+        assert_eq!(local.count, 4);
+        let rows = local.rows;
         assert_eq!(
             rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
             ["feature", "main"]
@@ -102,7 +111,7 @@ mod tests {
         assert_eq!(rows[0].count, 3);
         expanded.insert((false, "feature".into()));
         expanded.insert((false, "feature/auth".into()));
-        let rows = entries(&branches, false, &expanded);
+        let rows = section(&branches, false, &expanded).rows;
         let login = rows.iter().find(|r| r.name == "login").unwrap();
         assert_eq!(login.depth, 2);
         assert_eq!(login.path, "feature/auth/login");
@@ -112,7 +121,7 @@ mod tests {
             Some(2)
         );
         expanded.remove(&(false, "feature".into()));
-        assert_eq!(entries(&branches, false, &expanded).len(), 2);
+        assert_eq!(section(&branches, false, &expanded).rows.len(), 2);
     }
 
     #[test]
@@ -124,13 +133,13 @@ mod tests {
             branch("origin/local", false),
         ];
         let expanded = HashSet::from([(false, "origin".into()), (true, "origin".into())]);
-        let rows = entries(&branches, true, &expanded);
+        let rows = section(&branches, true, &expanded).rows;
         assert_eq!(
             rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
             ["origin", "origin/fix", "origin/main", "upstream"]
         );
         assert_eq!(rows[0].count, 2);
-        assert_eq!(entries(&branches, false, &HashSet::new()).len(), 1);
-        assert_eq!(entries(&branches, false, &expanded)[1].branch, Some(3));
+        assert_eq!(section(&branches, false, &HashSet::new()).rows.len(), 1);
+        assert_eq!(section(&branches, false, &expanded).rows[1].branch, Some(3));
     }
 }

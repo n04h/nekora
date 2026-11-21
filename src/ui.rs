@@ -71,6 +71,7 @@ struct Tab {
     history_x: ScrollHandle,
     graph_column_width: Option<f32>,
     expanded_branches: HashSet<(bool, String)>,
+    branch_sections: [branch_tree::Section; 2],
     collapsed_files: HashSet<(FileGroup, String)>,
     message_width: Option<f32>,
     pending_reveal: bool,
@@ -471,6 +472,7 @@ impl Nekora {
             history_x: ScrollHandle::new(),
             graph_column_width: None,
             expanded_branches: HashSet::new(),
+            branch_sections: Default::default(),
             collapsed_files: HashSet::new(),
             message_width: None,
             pending_reveal: false,
@@ -1220,8 +1222,8 @@ impl Nekora {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let id = tab.id;
-        branch_tree::entries(&repo.branches, remote, &tab.expanded_branches)
-            .into_iter()
+        tab.branch_sections[usize::from(remote)].rows
+            .iter()
             .map(|entry| {
                 let folder = entry.branch.is_none();
                 let key = (remote, entry.path.clone());
@@ -1278,7 +1280,7 @@ impl Nekora {
                         })
                         .size(px(14.)),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(entry.name))
+                    .child(div().flex_1().min_w_0().truncate().child(entry.name.clone()))
                     .when(folder, |s| {
                         s.child(muted(entry.count.to_string()).text_size(rems(10. / 16.)))
                     })
@@ -1295,6 +1297,9 @@ impl Nekora {
                         } else if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
                             if !tab.expanded_branches.remove(&key) {
                                 tab.expanded_branches.insert(key.clone());
+                            }
+                            if let Some(repo) = &tab.repo {
+                                tab.branch_sections[usize::from(remote)] = branch_tree::section(&repo.branches, remote, &tab.expanded_branches);
                             }
                             cx.notify();
                         }
@@ -1346,7 +1351,7 @@ impl Nekora {
                         .gap(rems(1. / 16.))
                         .child(self.section(
                             title,
-                            repo.branches.iter().filter(|b| b.remote == remote).count(),
+                            tab.branch_sections[usize::from(remote)].count,
                             cx,
                         ))
                         .when(!self.collapsed.contains(title), |s| {

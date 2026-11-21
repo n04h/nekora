@@ -199,6 +199,9 @@ impl Tab {
     pub(super) fn set_repository(&mut self, mut repo: Repository) {
         insert_working_row(&mut repo);
         self.graph = HistoryGraph::new(&repo);
+        self.branch_sections = [false, true].map(|remote| {
+            crate::branch_tree::section(&repo.branches, remote, &self.expanded_branches)
+        });
         self.repo = Some(repo);
         self.history_query = None;
         self.message_width = None;
