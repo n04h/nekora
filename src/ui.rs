@@ -11,16 +11,11 @@ use crate::{
     input::TextInput,
     state::{PanelWidths, Session},
 };
+use async_channel::Sender;
 use diff_view::PatchState;
 use gpui::prelude::*;
 use gpui::*;
-use std::{
-    collections::HashSet,
-    path::PathBuf,
-    rc::Rc,
-    sync::mpsc::{self, Receiver, Sender},
-    time::Duration,
-};
+use std::{collections::HashSet, path::PathBuf, rc::Rc, time::Duration};
 
 const BG: u32 = 0x1d1f21;
 const SIDE: u32 = 0x222427;
@@ -136,7 +131,6 @@ pub struct Nekora {
     draft_save: Option<Task<()>>,
     session_enabled: bool,
     tx: Sender<Message>,
-    rx: Receiver<Message>,
     focus: FocusHandle,
     search: Entity<TextInput>,
     query: String,
@@ -332,7 +326,7 @@ impl Nekora {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = async_channel::unbounded();
         let search = cx.new(|cx| TextInput::new("コミットを検索…", cx));
         cx.observe(&search, |this, search, cx| {
             this.query = search.read(cx).content.to_string();
@@ -356,7 +350,6 @@ impl Nekora {
             },
             session_enabled,
             tx,
-            rx,
             focus: cx.focus_handle(),
             search,
             query: String::new(),
@@ -397,10 +390,21 @@ impl Nekora {
             std::future::ready(())
         })
         .detach();
+        // A menu, drag or pending Git request can defer an activation refresh.
+        // Retry when the UI changes, including when those interactions finish.
+        cx.observe_self(Self::refresh_pending_tabs).detach();
         cx.spawn(async move |weak, cx| {
-            loop {
-                Timer::after(Duration::from_millis(80)).await;
-                if weak.update(cx, |this, cx| this.receive(cx)).is_err() {
+            while let Ok(first) = rx.recv().await {
+                if weak
+                    .update(cx, |this, cx| {
+                        this.receive(first, cx);
+                        while let Ok(message) = rx.try_recv() {
+                            this.receive(message, cx);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -568,7 +572,7 @@ impl Nekora {
             let selection = tab.selection.clone();
             let old_head = tab.repo.as_ref().map(|repo| repo.head.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(Message::Loaded(
+                let _ = tx.try_send(Message::Loaded(
                     id,
                     git::load(&path)
                         .map(|mut repo| {
@@ -634,7 +638,7 @@ impl Nekora {
             let path = tab.path.clone();
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(Message::Detail(
+                let _ = tx.try_send(Message::Detail(
                     id,
                     generation,
                     git::detail(&path, &selection).map_err(|e| e.to_string()),
@@ -692,7 +696,7 @@ impl Nekora {
             let mode = tab.diff_mode;
             let (path, tx) = (tab.path.clone(), self.tx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(Message::Patch(
+                let _ = tx.try_send(Message::Patch(
                     id,
                     generation,
                     diff::Preview::load(&path, &selection, &file, staged, mode)
@@ -772,7 +776,7 @@ impl Nekora {
             let (path, tx) = (tab.path.clone(), self.tx.clone());
             std::thread::spawn(move || {
                 let result = git::operate_recorded(&path, &op).map_err(|e| e.to_string());
-                let _ = tx.send(Message::Operated(id, op, result));
+                let _ = tx.try_send(Message::Operated(id, op, result));
             });
             cx.notify();
         }

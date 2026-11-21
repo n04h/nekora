@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
+async-channel = "2"
 chrono = "0.4"
 dirs = "6"
 gpui = "=0.2.2"

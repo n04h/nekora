@@ -6,22 +6,16 @@ use crate::{
 use gpui::Context;
 
 impl Nekora {
-    pub(super) fn receive(&mut self, cx: &mut Context<Self>) {
-        while let Ok(message) = self.rx.try_recv() {
-            match message {
-                Message::Loaded(id, result) => self.repository_loaded(id, result, cx),
-                Message::Detail(id, generation, result) => {
-                    self.detail_loaded(id, generation, result, cx)
-                }
-                Message::History(id, generation, result) => {
-                    self.history_loaded(id, generation, result)
-                }
-                Message::Patch(id, generation, result) => self.patch_loaded(id, generation, result),
-                Message::Operated(id, op, result) => self.operation_finished(id, op, result, cx),
+    pub(super) fn receive(&mut self, message: Message, cx: &mut Context<Self>) {
+        match message {
+            Message::Loaded(id, result) => self.repository_loaded(id, result, cx),
+            Message::Detail(id, generation, result) => {
+                self.detail_loaded(id, generation, result, cx)
             }
-            cx.notify();
+            Message::History(id, generation, result) => self.history_loaded(id, generation, result),
+            Message::Patch(id, generation, result) => self.patch_loaded(id, generation, result),
+            Message::Operated(id, op, result) => self.operation_finished(id, op, result, cx),
         }
-        self.refresh_pending_tabs(cx);
     }
     fn repository_loaded(
         &mut self,
@@ -158,7 +152,7 @@ impl Nekora {
                         let path = tab.path.clone();
                         let tx = self.tx.clone();
                         std::thread::spawn(move || {
-                            let _ = tx.send(Message::History(
+                            let _ = tx.try_send(Message::History(
                                 id,
                                 generation,
                                 git::history_at(&path, &oid).map_err(|e| e.to_string()),
