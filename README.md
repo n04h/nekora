@@ -1,7 +1,7 @@
 # Nekora
 
 Rust + [GPUI](https://gpui.rs/) で実装した、macOS向けGit GUIの初期版です。
-[Figmaの確定デザイン](https://www.figma.com/design/mu9wUnL7haJ91AvaarQutQ/Nekora?node-id=4-13)をもとに、ネイティブのウィンドウと描画で構成しています。
+Figmaの確定デザインをもとに、ネイティブのウィンドウと描画で構成しています。
 
 ## 起動
 
