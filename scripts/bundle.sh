@@ -8,6 +8,7 @@ case "$profile" in
   debug) set -- ;;
   *) echo 'Usage: scripts/bundle.sh [release|debug] [--sparkle]' >&2; exit 2 ;;
 esac
+sh scripts/rust-licenses.sh --check
 app="dist/Nekora.app"
 case "$updater" in
   --sparkle)

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nekora Rust dependency licenses</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 70rem; margin: 2rem auto; padding: 0 1rem; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<h1>Nekora Rust dependency licenses</h1>
+<p>Licenses and copyright notices for Rust dependencies of the macOS app, including the Sparkle-enabled build.</p>
+<p><a href="Rust-supplemental-notices.txt">Supplemental notices</a> provide upstream license and attribution information where the packaged crates could not be matched to their license texts.</p>
+{{#each licenses}}
+<details>
+  <summary>{{name}} ({{id}})</summary>
+  <ul>
+  {{#each used_by}}
+    <li{{#unless ../source_path}} data-supplement="{{crate.name}}@{{crate.version}}"{{/unless}}>{{crate.name}} {{crate.version}} (<a href="https://docs.rs/crate/{{crate.name}}/{{crate.version}}/source/">source</a>)</li>
+  {{/each}}
+  </ul>
+  <pre>{{text}}</pre>
+</details>
+{{/each}}
+</html>

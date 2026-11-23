@@ -135,7 +135,7 @@ swift scripts/generate-icon.swift packaging/Nekora-icon.svg packaging/Nekora.icn
 - `src/state.rs`: 最近のリポジトリとタブの永続化
 - `assets/icons`: Figmaから取得したLucide SVG
 
-ライセンスと出典: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+Nekora本体には [MITライセンス](LICENSE) が適用されます。依存ライブラリと素材のライセンスは [第三者ライセンス表記](THIRD_PARTY_NOTICES.md) を参照してください。
 
 ## GitHub Actions
 

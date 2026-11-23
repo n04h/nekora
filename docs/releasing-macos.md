@@ -15,6 +15,21 @@
 
 通常の`CI`は従来どおり開発用のアドホック署名で、Appleの認証情報は使用しません。正式配布用のワークフローはPush、PR、タグのPushだけでは起動しません。
 
+## 依存ライブラリのライセンスを更新する
+
+各ビルドは `LICENSE`、`THIRD_PARTY_NOTICES.md` と `licenses/` を `.app` に同梱します。Rust依存ライブラリの一覧はmacOSのApple SiliconとIntel、およびSparkle有効構成を対象にしています。Sparkle有効構成には、Sparkle SDKに付属するライセンスも同梱します。
+
+`Cargo.toml` や `Cargo.lock` を変更したら、次の手順で一覧を再生成し、ライセンス本文と著作権表示を確認して依存関係の変更と一緒にコミットします。
+
+```sh
+cargo install --locked cargo-about --version 0.9.3
+cargo fetch --locked
+sh scripts/rust-licenses.sh
+sh scripts/rust-licenses.sh --check
+```
+
+cargo-aboutがライセンスの原文を特定できない依存については、`licenses/Rust-supplemental-notices.txt` に対象バージョン、出典、上流の表記を記載します。再生成時に不足分が表示されます。
+
 ## 1. Developer ID Application証明書を用意する
 
 必要なものは、有効なApple Developer ProgramメンバーシップとDeveloper ID Application証明書です。証明書の新規作成にはAccount Holderの権限が必要です。
