@@ -1039,11 +1039,14 @@ impl Nekora {
             .border_b_1()
             .border_color(rgb(LINE))
             .when(self.active.is_some(), |s| {
-                s.child(row().w(px(220.)).min_w(px(140.)).flex_shrink().child(
-                    button("sidebar", "サイドバー", "panel-left").on_click(
-                        cx.listener(|this, _, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx)),
-                    ),
-                ))
+                let hint = if self.sidebar { "サイドバーを隠す (⌘B)" } else { "サイドバーを表示 (⌘B)" };
+                s.child(button("sidebar", "", "panel-left")
+                    .w(px(32.))
+                    .px_0()
+                    .flex_none()
+                    .justify_center()
+                    .tooltip(move |_, cx| cx.new(|_| ToolbarHint(hint.into())).into())
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx))))
             })
             .when_some(self.current().and_then(|t| t.repo.as_ref()), |s, repo| {
                 s.child(
@@ -2315,7 +2318,8 @@ impl Nekora {
         column()
             .id("branch-popup")
             .absolute()
-            .left(px(244.))
+            .left(px(44.))
+            .ml(rems(12. / 16.))
             .top(px(
                 44. + 44. * f32::from(self.session.appearance.font_size()) / 13.
             ))
@@ -2481,7 +2485,7 @@ impl Render for Nekora {
                             ""
                         }))
                     })
-                    .child(muted("⌘B サイドバー   ⌘R 更新"))
+                    .child(muted("⌘R 更新"))
                     .child(
                         button("open-settings", "設定", "settings").on_click(cx.listener(
                             |this, _, window, cx| this.open_settings(&OpenSettings, window, cx),
