@@ -1203,13 +1203,12 @@ impl Nekora {
         row()
             .id(SharedString::from(format!("section-{title}")))
             .h(rems(28. / 16.))
-            .mb(rems(4. / 16.))
-            .px(px(8.))
+            .flex_none()
+            .px(px(12.))
             .gap(rems(6. / 16.))
             .bg(rgb(CONTROL))
             .border_b_1()
             .border_color(rgb(LINE))
-            .rounded_t(px(3.))
             .text_size(rems(11. / 16.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(SECOND))
@@ -1275,7 +1274,6 @@ impl Nekora {
                     .pl(px(18. + entry.depth as f32 * 12.))
                     .pr(px(8.))
                     .gap(rems(6. / 16.))
-                    .rounded(px(5.))
                     .tab_index(0)
                     .border_1()
                     .border_color(gpui::transparent_black())
@@ -1368,9 +1366,7 @@ impl Nekora {
             .bg(rgb(SIDE))
             .border_r_1()
             .border_color(rgb(LINE))
-            .px(px(12.))
-            .py(rems(8. / 16.))
-            .gap(rems(8. / 16.))
+            .pb(rems(8. / 16.))
             .children([(false, "ローカル"), (true, "リモート")].into_iter().map(
                 |(remote, title)| {
                     column()
@@ -1394,7 +1390,8 @@ impl Nekora {
                             let name = name.clone();
                             let click_oid = oid.clone();
                             button(("tag", i), &name, "tag")
-                                .ml(px(10.))
+                                .pl(px(18.))
+                                .rounded_none()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.jump_to_commit(id, click_oid.clone(), cx)
                                 }))
@@ -1438,7 +1435,6 @@ impl Nekora {
                                 .pl(px(18.))
                                 .pr(px(8.))
                                 .gap(rems(8. / 16.))
-                                .rounded(px(5.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(CONTROL)))
                                 .child(icon("archive"))
@@ -1448,6 +1444,7 @@ impl Nekora {
                                 )
                                 .child(
                                     column()
+                                        .flex_1()
                                         .min_w_0()
                                         .gap(rems(3. / 16.))
                                         .child(div().truncate().child(stash.subject.clone()))
@@ -1475,12 +1472,12 @@ impl Nekora {
                                 .pl(px(18.))
                                 .pr(px(8.))
                                 .gap(rems(8. / 16.))
-                                .rounded(px(5.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(CONTROL)))
                                 .child(icon("folder"))
                                 .child(
                                     column()
+                                        .flex_1()
                                         .min_w_0()
                                         .gap(rems(4. / 16.))
                                         .child(
