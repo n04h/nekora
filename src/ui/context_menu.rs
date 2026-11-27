@@ -520,7 +520,7 @@ impl Nekora {
                 button(
                     ("graph-worktree-action", index),
                     &format!("Worktreeを操作: {}", shorten_path(&tree.path)),
-                    "monitor",
+                    "folders",
                 )
                 .h_auto()
                 .min_h(rems(28. / 16.))

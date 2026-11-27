@@ -639,7 +639,7 @@ impl Nekora {
                                 let click_oid = commit.oid.clone();
                                 let right_oid = commit.oid.clone();
                                 s.child(row().id(("graph-worktree", index)).flex_none().gap(px(2.)).cursor_pointer()
-                                    .child(icon("monitor").size(px(12.)))
+                                    .child(icon("folders").size(rems(12. / 16.)))
                                     .when(worktrees.len() > 1, |s| s.child(div().text_size(rems(9. / 16.)).child(worktrees.len().to_string())))
                                     .tooltip(move |_, cx| cx.new(|_| WorktreeHint(hint.clone())).into())
                                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
