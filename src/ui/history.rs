@@ -463,10 +463,15 @@ impl Nekora {
         let remote_names = names(true);
         let label_oid = oid.clone();
         let label_title = label.clone();
-        let update_branch = label_branch.clone();
+        let double_click_action = match &label_branch {
+            _ if repo.cherry_pick_in_progress => None,
+            Some((name, true)) => Some(Operation::UpdateLocalFromRemote(name.clone())),
+            Some((name, false)) if name != &repo.branch => Some(Operation::Checkout(name.clone())),
+            _ => None,
+        };
         let click_selection = selection.clone();
         let label_selection = selection.clone();
-        let update_selection = selection.clone();
+        let ref_selection = selection.clone();
         let commit_title = commit.subject.clone();
         let graph_width = tab.graph_width();
         let has_label = !label.is_empty();
@@ -578,12 +583,12 @@ impl Nekora {
                             })
                             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                if let Some((name, true)) = &update_branch
+                                if let Some(action) = &double_click_action
                                     && matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Left && e.up.click_count == 2)
                                 {
-                                    this.operate(id, Operation::UpdateLocalFromRemote(name.clone()), cx);
+                                    this.operate(id, action.clone(), cx);
                                 } else {
-                                    this.choose(id, update_selection.clone(), cx);
+                                    this.choose(id, ref_selection.clone(), cx);
                                 }
                             }))
                             .on_mouse_down(
