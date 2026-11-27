@@ -3,6 +3,7 @@ mod diff;
 mod file_tree;
 mod git;
 mod graph;
+mod image_preview;
 mod input;
 mod state;
 mod ui;
