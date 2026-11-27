@@ -723,6 +723,67 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
 }
 pub const HUNK_CONTEXT: usize = 5;
 const MAX_PREVIEW_BYTES: usize = 2_000_000;
+const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Read the selected version, or the previous version for a deletion.
+pub fn image_bytes(
+    repo: &Path,
+    selection: &Selection,
+    file: &FileChange,
+    staged: bool,
+) -> Result<Option<(Vec<u8>, bool)>> {
+    use std::io::Read;
+    let name = &file.path;
+    let resolve = |spec: &str| text(repo, &["rev-parse", "--verify", "--quiet", spec]);
+    let (oid, deleted) = match selection {
+        Selection::Working => {
+            if !(if staged { file.staged } else { file.unstaged }) {
+                return Ok(None);
+            }
+            let deleted = if staged {
+                file.status.starts_with('D')
+            } else {
+                file.status.ends_with('D')
+            };
+            if !staged && !deleted {
+                let path = repo.join(name);
+                anyhow::ensure!(
+                    path.symlink_metadata()?.is_file(),
+                    "通常ファイルのみプレビューできます"
+                );
+                let mut data = Vec::new();
+                let file = std::fs::File::open(&path)?;
+                anyhow::ensure!(
+                    file.metadata()?.len() <= MAX_IMAGE_BYTES,
+                    "32 MiB を超える画像はプレビューできません"
+                );
+                file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut data)?;
+                anyhow::ensure!(
+                    data.len() as u64 <= MAX_IMAGE_BYTES,
+                    "32 MiB を超える画像はプレビューできません"
+                );
+                return Ok(Some((data, false)));
+            }
+            let revision = if staged && deleted { "HEAD" } else { ":0" };
+            (resolve(&format!("{revision}:{name}"))?, deleted)
+        }
+        Selection::Commit(oid) | Selection::Stash(oid) => {
+            if file.stash_untracked {
+                (resolve(&format!("{oid}^3:{name}"))?, false)
+            } else if let Ok(blob) = resolve(&format!("{oid}:{name}")) {
+                (blob, false)
+            } else {
+                (resolve(&format!("{oid}^1:{name}"))?, true)
+            }
+        }
+    };
+    let size: u64 = text(repo, &["cat-file", "-s", &oid])?.parse()?;
+    anyhow::ensure!(
+        size <= MAX_IMAGE_BYTES,
+        "32 MiB を超える画像はプレビューできません"
+    );
+    Ok(Some((run(repo, &["cat-file", "blob", &oid])?, deleted)))
+}
 
 pub fn patch_with_context(
     path: &Path,

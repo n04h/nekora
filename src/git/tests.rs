@@ -11,6 +11,59 @@ fn fixture() -> tempfile::TempDir {
     run(d.path(), &["config", "commit.gpgsign", "false"]).unwrap();
     d
 }
+
+#[test]
+fn image_preview_uses_the_selected_snapshot_and_recovers_deleted_content() {
+    let d = fixture();
+    let p = d.path();
+    let name = "図 [1].png";
+    commit(p, name, "original", "add image");
+    let revision = Selection::Commit(text(p, &["rev-parse", "HEAD"]).unwrap());
+    let read = |selection: &Selection, file: &FileChange, staged| {
+        image_bytes(p, selection, file, staged).unwrap().unwrap()
+    };
+    let working = Selection::Working;
+    std::fs::write(p.join(name), b"index").unwrap();
+    run(p, &["add", "--", name]).unwrap();
+    std::fs::write(p.join(name), b"worktree").unwrap();
+    let f = status(p).unwrap().remove(0);
+    assert_eq!(read(&revision, &f, false), (b"original".to_vec(), false));
+    assert_eq!(read(&working, &f, true), (b"index".to_vec(), false));
+    assert_eq!(read(&working, &f, false), (b"worktree".to_vec(), false));
+    std::fs::remove_file(p.join(name)).unwrap();
+    let f = status(p).unwrap().remove(0);
+    assert_eq!(read(&working, &f, false), (b"index".to_vec(), true));
+    run(p, &["add", "-u"]).unwrap();
+    let f = status(p).unwrap().remove(0);
+    assert_eq!(read(&working, &f, true), (b"original".to_vec(), true));
+    assert!(image_bytes(p, &working, &f, false).unwrap().is_none());
+    run(p, &["commit", "-m", "delete image"]).unwrap();
+    assert_eq!(
+        read(&Selection::Commit("HEAD".into()), &f, false),
+        (b"original".to_vec(), true)
+    );
+}
+
+#[test]
+fn image_preview_reads_an_untracked_image_from_the_worktree_and_stash() {
+    let d = fixture();
+    let p = d.path();
+    commit(p, "base", "base", "initial");
+    std::fs::write(p.join("new.png"), [0, 1, 255]).unwrap();
+    let file = status(p).unwrap().remove(0);
+    let expected = Some((vec![0, 1, 255], false));
+    assert_eq!(
+        image_bytes(p, &Selection::Working, &file, false).unwrap(),
+        expected
+    );
+    run(p, &["stash", "push", "-u"]).unwrap();
+    let stash = Selection::Stash(text(p, &["rev-parse", "stash"]).unwrap());
+    let detail = detail(p, &stash).unwrap();
+    assert_eq!(
+        image_bytes(p, &stash, &detail.files[0], false).unwrap(),
+        expected
+    );
+}
 fn commit(path: &Path, file: &str, content: &str, message: &str) {
     std::fs::write(path.join(file), content).unwrap();
     operate(path, &Operation::Stage(file.into())).unwrap();
