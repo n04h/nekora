@@ -34,6 +34,7 @@ impl Nekora {
                     .find(|t| t.id != id && t.path == repo.path)
                     .map(|t| t.id)
                 {
+                    self.tabs[index].patch.release_texture(cx);
                     self.tabs.retain(|t| t.id != id);
                     self.active = Some(existing);
                     self.save();
@@ -111,6 +112,7 @@ impl Nekora {
                 tab.background_reload = false;
                 self.notice = Some((format!("リポジトリを開けませんでした: {e}"), true));
                 if tab.repo.is_none() {
+                    self.tabs[index].patch.release_texture(cx);
                     self.tabs.retain(|t| t.id != id);
                     if self.active == Some(id) {
                         self.active = None;
@@ -318,6 +320,7 @@ impl Nekora {
                     ) {
                         tab.selection = None;
                         tab.detail = None;
+                        tab.patch.release_texture(cx);
                         tab.patch.invalidate();
                     }
                 }

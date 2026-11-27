@@ -3,6 +3,7 @@ use std::{path::Path, sync::Arc};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
+    Image,
     #[default]
     Hunk,
     Inline,
@@ -11,6 +12,7 @@ pub enum Mode {
 impl Mode {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Image => "画像",
             Self::Hunk => "Hunk",
             Self::Inline => "Inline",
             Self::Split => "Split",
@@ -18,6 +20,7 @@ impl Mode {
     }
     pub fn context(self) -> usize {
         match self {
+            Self::Image => 0,
             Self::Hunk => git::HUNK_CONTEXT,
             Self::Inline | Self::Split => 1_000_000,
         }
@@ -28,6 +31,7 @@ impl Mode {
 /// so the UI only swaps a finished preview when the request is still current.
 #[derive(Default)]
 pub struct Preview {
+    pub image: Option<Result<crate::image_preview::ImagePreview, String>>,
     pub lines: Vec<DiffLine>,
     pub hunk_actions: Vec<Option<usize>>,
     pub staging: Option<Arc<HunkPatch>>,
@@ -43,6 +47,22 @@ impl Preview {
         staged: bool,
         mode: Mode,
     ) -> anyhow::Result<Self> {
+        if mode == Mode::Image {
+            let image = git::image_bytes(path, selection, file, staged)
+                .and_then(|snapshot| {
+                    snapshot
+                        .map(|(data, deleted)| {
+                            crate::image_preview::ImagePreview::decode(&file.path, &data, deleted)
+                        })
+                        .transpose()
+                })
+                .map_err(|e| format!("画像を表示できませんでした（{e}）"))
+                .transpose();
+            return Ok(Self {
+                image,
+                ..Self::default()
+            });
+        }
         let staging = if *selection == Selection::Working {
             Some(git::hunk_patch(path, file, staged)?).filter(|p| !p.hunks.is_empty())
         } else {
@@ -74,6 +94,7 @@ impl Preview {
             }
         };
         Ok(Self {
+            image: None,
             // Inline and Split share a full-context preview and can switch without reloading.
             split_rows: if mode == Mode::Hunk {
                 Vec::new()

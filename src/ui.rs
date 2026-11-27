@@ -82,6 +82,7 @@ struct Tab {
     patch: PatchState,
     show_diff: bool,
     diff_mode: DiffMode,
+    image_diff_mode: DiffMode,
     split_scroll: ListState,
     generation: u64,
     loading: bool,
@@ -492,6 +493,7 @@ impl Nekora {
             patch: PatchState::default(),
             show_diff: false,
             diff_mode: DiffMode::default(),
+            image_diff_mode: DiffMode::Image,
             split_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
             generation: 0,
             loading: false,
@@ -618,6 +620,7 @@ impl Nekora {
             tab.selection = Some(selection.clone());
             tab.show_diff &= background;
             tab.generation += 1;
+            tab.patch.release_texture(cx);
             tab.patch.invalidate();
             tab.detail = None;
             tab.detail_loading = true;
@@ -685,6 +688,7 @@ impl Nekora {
             tab.file = index;
             tab.show_diff = true;
             tab.staged = staged;
+            tab.patch.release_texture(cx);
             let generation = tab.patch.begin();
             let preserve_scroll = std::mem::take(&mut tab.preserve_diff_scroll);
             if preserve_scroll {
@@ -693,7 +697,11 @@ impl Nekora {
                 tab.split_scroll.reset(0);
                 tab.diff_scroll = UniformListScrollHandle::new();
             }
-            let mode = tab.diff_mode;
+            let mode = if crate::image_preview::supported(&file.path) {
+                tab.image_diff_mode
+            } else {
+                tab.diff_mode
+            };
             let (path, tx) = (tab.path.clone(), self.tx.clone());
             std::thread::spawn(move || {
                 let _ = tx.try_send(Message::Patch(
@@ -715,11 +723,21 @@ impl Nekora {
     }
     fn set_diff_mode(&mut self, id: usize, mode: DiffMode, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-            if tab.diff_mode == mode {
+            let image_file = tab
+                .detail
+                .as_ref()
+                .and_then(|d| d.files.get(tab.file))
+                .is_some_and(|f| crate::image_preview::supported(&f.path));
+            let current = if image_file {
+                &mut tab.image_diff_mode
+            } else {
+                &mut tab.diff_mode
+            };
+            if *current == mode {
                 return;
             }
-            let reload = tab.diff_mode.context() != mode.context();
-            tab.diff_mode = mode;
+            let reload = current.context() != mode.context();
+            *current = mode;
             let (file, staged) = (tab.file, tab.staged);
             if reload {
                 self.choose_file(id, file, staged, cx);
@@ -935,7 +953,8 @@ impl Nekora {
             return;
         }
         let index = self.tabs.iter().position(|t| t.id == id).unwrap_or(0);
-        if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.patch.release_texture(cx);
             self.session.commit_drafts.remove(&tab.path);
         }
         self.tabs.retain(|t| t.id != id);

@@ -16,6 +16,13 @@ pub(super) struct PatchState {
 }
 
 impl PatchState {
+    pub(super) fn release_texture(&mut self, cx: &mut App) {
+        if let Some(Ok(preview)) = self.preview.image.take() {
+            // Click handlers can run while the current window is borrowed.
+            cx.defer(move |cx| cx.drop_image(preview.image, None));
+        }
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.generation += 1;
         self.loading = false;
@@ -114,8 +121,14 @@ impl Nekora {
         let file = tab.detail.as_ref().and_then(|d| d.files.get(tab.file));
         let id = tab.id;
         let index = tab.file;
-        let split = tab.diff_mode == DiffMode::Split;
-        column()
+        let image_file = file.is_some_and(|f| crate::image_preview::supported(&f.path));
+        let mode = if image_file {
+            tab.image_diff_mode
+        } else {
+            tab.diff_mode
+        };
+        let split = mode == DiffMode::Split;
+        let panel = column()
             .flex_1()
             .h_full()
             .min_h_0()
@@ -143,28 +156,34 @@ impl Nekora {
                             .rounded(px(6.))
                             .bg(rgb(BG))
                             .children(
-                                [DiffMode::Hunk, DiffMode::Inline, DiffMode::Split]
-                                    .into_iter()
-                                    .map(|mode| {
-                                        row()
-                                            .id(mode.label())
-                                            .tab_index(0)
-                                            .h(rems(28. / 16.))
-                                            .px(px(14.))
-                                            .rounded(px(4.))
-                                            .border_1()
-                                            .border_color(gpui::transparent_black())
-                                            .focus(|s| s.border_color(rgb(MINT)))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(CONTROL)))
-                                            .when(mode == tab.diff_mode, |s| {
-                                                s.bg(rgb(SELECT)).text_color(rgb(MINT))
-                                            })
-                                            .child(mode.label())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_diff_mode(id, mode, cx)
-                                            }))
-                                    }),
+                                [
+                                    DiffMode::Image,
+                                    DiffMode::Hunk,
+                                    DiffMode::Inline,
+                                    DiffMode::Split,
+                                ]
+                                .into_iter()
+                                .filter(|m| *m != DiffMode::Image || image_file)
+                                .map(|choice| {
+                                    row()
+                                        .id(choice.label())
+                                        .tab_index(0)
+                                        .h(rems(28. / 16.))
+                                        .px(px(14.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(gpui::transparent_black())
+                                        .focus(|s| s.border_color(rgb(MINT)))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(CONTROL)))
+                                        .when(choice == mode, |s| {
+                                            s.bg(rgb(SELECT)).text_color(rgb(MINT))
+                                        })
+                                        .child(choice.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_diff_mode(id, choice, cx)
+                                        }))
+                                }),
                             ),
                     ),
             )
@@ -184,7 +203,7 @@ impl Nekora {
                             .truncate()
                             .child(file.map(|f| f.path.clone()).unwrap_or_default()),
                     )
-                    .when_some(file, |s, f| {
+                    .when_some(file.filter(|_| mode != DiffMode::Image), |s, f| {
                         s.child(
                             div()
                                 .text_size(rems(11. / 16.))
@@ -214,7 +233,53 @@ impl Nekora {
                                 })),
                         )
                     }),
-            )
+            );
+        if mode == DiffMode::Image {
+            let content = match &tab.patch.preview.image {
+                Some(Ok(preview)) => {
+                    let (width, height) = preview.dimensions;
+                    let label = if preview.deleted {
+                        "削除前の画像"
+                    } else {
+                        "画像"
+                    };
+                    column()
+                        .size_full()
+                        .p(px(16.))
+                        .gap(px(8.))
+                        .child(muted(format!("{label} · {width} × {height} px")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .bg(rgb(0x858585))
+                                .child(
+                                    img(preview.image.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::ScaleDown),
+                                ),
+                        )
+                }
+                result => {
+                    let message = match result {
+                        Some(Err(error)) => error.as_str(),
+                        _ if tab.patch.loading => "画像を読み込み中…",
+                        _ => "この表示対象に差分はありません",
+                    };
+                    column()
+                        .size_full()
+                        .justify_center()
+                        .items_center()
+                        .child(muted(message.to_owned()))
+                }
+            };
+            return panel
+                .child(div().flex_1().min_h_0().child(content))
+                .into_any_element();
+        }
+        panel
             .child(
                 row()
                     .h(rems(28. / 16.))
@@ -242,7 +307,7 @@ impl Nekora {
                     })
                     .when(!split, |s| {
                         s.child(
-                            muted(if tab.diff_mode == DiffMode::Hunk {
+                            muted(if mode == DiffMode::Hunk {
                                 "変更箇所と前後5行"
                             } else {
                                 "ファイル全体 · 削除 / 追加を一列で表示"

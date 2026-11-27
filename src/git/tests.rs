@@ -45,6 +45,30 @@ fn image_preview_uses_the_selected_snapshot_and_recovers_deleted_content() {
 }
 
 #[test]
+fn svg_diff_switches_between_rendered_image_and_source() {
+    use crate::diff::{Mode, Preview};
+    let d = fixture();
+    let p = d.path();
+    std::fs::write(
+        p.join("folders.svg"),
+        include_bytes!("../../assets/icons/folders.svg"),
+    )
+    .unwrap();
+    let file = status(p).unwrap().remove(0);
+    let load = |mode| Preview::load(p, &Selection::Working, &file, false, mode).unwrap();
+    let image = load(Mode::Image).image.unwrap().unwrap();
+    assert_eq!(image.dimensions, (24, 24));
+    assert!(
+        load(Mode::Hunk)
+            .lines
+            .iter()
+            .any(|l| l.text.contains("<svg"))
+    );
+    std::fs::write(p.join("folders.svg"), "invalid").unwrap();
+    assert!(load(Mode::Image).image.unwrap().is_err());
+}
+
+#[test]
 fn image_preview_reads_an_untracked_image_from_the_worktree_and_stash() {
     let d = fixture();
     let p = d.path();
