@@ -1,6 +1,6 @@
 use super::{
-    BG, CONTROL, LINE, MUTED, Nekora, PANEL, TEXT, Tab, ToolbarHint, column, icon, initials, muted,
-    row,
+    BG, CONTROL, LINE, MINT, MUTED, Nekora, PANEL, TEXT, Tab, ToolbarHint, column, icon, initials,
+    muted, row,
 };
 use crate::{
     git::{self, Operation, Repository, Selection},
@@ -412,16 +412,33 @@ impl Nekora {
         let selected = tab.selection.as_ref() == Some(&selection);
         let color = graph::color(g.color);
         let worktrees = tab.graph.worktrees.get(&oid);
-        let mut label = commit.stash.clone().unwrap_or_else(|| {
-            commit
+        let branch_indices = tab
+            .graph
+            .branches
+            .get(&oid)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let branches = branch_indices.iter().map(|&index| &repo.branches[index]);
+        let current_branch = !is_stash
+            && oid == repo.head
+            && branches.clone().any(|b| !b.remote && b.name == repo.branch);
+        let mut label = if let Some(stash) = &commit.stash {
+            stash.clone()
+        } else if current_branch {
+            repo.branch.clone()
+        } else {
+            let reference = commit
                 .refs
                 .iter()
-                .find(|s| s.starts_with("HEAD"))
+                .find(|s| s.as_str() == "HEAD" || s.starts_with("HEAD -> "))
                 .or(commit.refs.first())
-                .cloned()
-                .unwrap_or_default()
-                .replace("HEAD -> ", "")
-        });
+                .map(String::as_str)
+                .unwrap_or_default();
+            reference
+                .strip_prefix("HEAD -> ")
+                .unwrap_or(reference)
+                .to_owned()
+        };
         if label.is_empty()
             && let Some(tree) = worktrees.and_then(|trees| trees.first())
         {
@@ -430,13 +447,6 @@ impl Nekora {
                 tree.path.file_name().unwrap_or_default().to_string_lossy()
             );
         }
-        let branch_indices = tab
-            .graph
-            .branches
-            .get(&oid)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let branches = branch_indices.iter().map(|&index| &repo.branches[index]);
         let label_branch = branches
             .clone()
             .find(|b| b.name == label)
@@ -602,6 +612,11 @@ impl Nekora {
                                     cx.notify();
                                 }
                             }))
+                            .when(current_branch, |s| {
+                                s.child(div().id(("graph-current-branch", index)).flex_none()
+                                    .text_size(rems(12. / 16.)).text_color(rgb(MINT)).child("✓")
+                                    .tooltip(|_, cx| cx.new(|_| ToolbarHint("現在のブランチ".into())).into()))
+                            })
                             .child(
                                 div()
                                     .truncate()
@@ -615,7 +630,7 @@ impl Nekora {
                                     div()
                                         .id(("graph-local-icon", index))
                                         .flex_none()
-                                        .child(icon("git-branch").size(px(11.)))
+                                        .child(icon("monitor").size(rems(11. / 16.)))
                                         .tooltip(move |_, cx| cx.new(|_| ToolbarHint(local_hint.clone())).into()),
                                 )
                             })
@@ -625,7 +640,7 @@ impl Nekora {
                                     div()
                                         .id(("graph-remote-icon", index))
                                         .flex_none()
-                                        .child(icon("cloud").size(px(11.)))
+                                        .child(icon("cloud").size(rems(11. / 16.)))
                                         .tooltip(move |_, cx| cx.new(|_| ToolbarHint(remote_hint.clone())).into()),
                                 )
                             })
