@@ -101,17 +101,19 @@ gh secret set APPLE_APP_SPECIFIC_PASSWORD --repo n04h/nekora
 
 正式配布版はSparkle 2を同梱します。利用者は「Nekora → アップデートを確認…」から新版を取得し、設定で自動確認を切り替えられます。アプリが読む固定URLは `https://github.com/n04h/nekora/releases/latest/download/appcast.xml` です。各フィードは同じReleaseのバージョン付きZIPを指します。一般利用者がアクセスするにはリポジトリをPublicにして安定版Releaseを公開してください。
 
+以下の `--account` はキーチェーン内の鍵を指定します。すでに `dev.n04h.nekora` で更新署名鍵を作成した場合は、以降のコマンドでもそのアカウント名を指定して既存の鍵を使います。
+
 1. Macで次を実行します。スクリプトは公式SDKのバージョンとSHA-256を固定しています。鍵はこのMacのログインキーチェーンに保存されます。
 
    ```sh
    sh scripts/prepare-sparkle.sh
-   dist/sparkle-sdk/bin/generate_keys --account dev.n04h.nekora
+   dist/sparkle-sdk/bin/generate_keys --account jp.n04h.nekora
    ```
 
 2. GitHubの **Settings → Secrets and variables → Actions → Variables** にRepository variable `SPARKLE_PUBLIC_ED_KEY` を登録します。値は次のコマンドが表示する公開鍵の1行です。
 
    ```sh
-   dist/sparkle-sdk/bin/generate_keys --account dev.n04h.nekora -p
+   dist/sparkle-sdk/bin/generate_keys --account jp.n04h.nekora -p
    ```
 
 3. 同じ画面の **Secrets** にRepository secret `SPARKLE_PRIVATE_ED_KEY` を登録します。GitHub CLIが使える場合、次の手順で秘密鍵を画面やコマンド履歴に表示せずに登録できます。
@@ -122,7 +124,7 @@ gh secret set APPLE_APP_SPECIFIC_PASSWORD --repo n04h/nekora
      umask 077
      keydir=$(mktemp -d)
      trap 'rm -f "$keydir/update-key"; rmdir "$keydir"' EXIT
-     dist/sparkle-sdk/bin/generate_keys --account dev.n04h.nekora -x "$keydir/update-key"
+     dist/sparkle-sdk/bin/generate_keys --account jp.n04h.nekora -x "$keydir/update-key"
      gh secret set SPARKLE_PRIVATE_ED_KEY --repo n04h/nekora < "$keydir/update-key"
    )
    ```
@@ -205,7 +207,7 @@ Sparkleを組み込んだローカルビルドも確認できます。通常の�
 
 ```sh
 sh scripts/prepare-sparkle.sh
-SPARKLE_PUBLIC_ED_KEY="$(dist/sparkle-sdk/bin/generate_keys --account dev.n04h.nekora -p)" sh scripts/bundle.sh debug --sparkle
+SPARKLE_PUBLIC_ED_KEY="$(dist/sparkle-sdk/bin/generate_keys --account jp.n04h.nekora -p)" sh scripts/bundle.sh debug --sparkle
 codesign --verify --deep --strict dist/sparkle/Nekora.app
 python3 -m unittest discover -s scripts -p 'test_release_macos.py' -v
 ```
