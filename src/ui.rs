@@ -15,7 +15,7 @@ use async_channel::Sender;
 use diff_view::PatchState;
 use gpui::prelude::*;
 use gpui::*;
-use std::{collections::HashSet, path::PathBuf, rc::Rc, time::Duration};
+use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 const BG: u32 = 0x1d1f21;
 const SIDE: u32 = 0x222427;
@@ -48,7 +48,8 @@ actions!(
 enum Message {
     Loaded(usize, Result<Repository, String>),
     Detail(usize, u64, Result<Detail, String>),
-    History(usize, u64, Result<Vec<git::Commit>, String>),
+    History(usize, u64, Result<git::HistoryPage, String>),
+    OlderHistory(usize, u64, Result<git::HistoryPage, String>),
     Patch(usize, u64, Result<diff::Preview, String>),
     Operated(
         usize,
@@ -61,19 +62,27 @@ enum DetailRequest {
     Reload { background: bool },
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum HistoryPageLoad {
+    #[default]
+    Idle,
+    Loading,
+    Failed,
+}
+
 struct Tab {
     id: usize,
     path: PathBuf,
     repo: Option<Repository>,
     graph: history::HistoryGraph,
-    history_indices: Rc<Vec<usize>>,
-    history_query: Option<String>,
+    history_revision: u64,
+    older_history_load: HistoryPageLoad,
     history_x: ScrollHandle,
     graph_column_width: Option<f32>,
     expanded_branches: HashSet<(bool, String)>,
     branch_sections: [branch_tree::Section; 2],
     collapsed_files: HashSet<(FileGroup, String)>,
-    message_width: Option<f32>,
+    message_width: Option<(usize, f32)>,
     pending_reveal: bool,
     selection: Option<Selection>,
     detail: Option<Detail>,
@@ -161,6 +170,7 @@ pub struct Nekora {
     focus: FocusHandle,
     search: Entity<TextInput>,
     query: String,
+    history_search: Option<history::HistorySearch>,
     sidebar: bool,
     collapsed: HashSet<String>,
     notice: Option<Notice>,
@@ -359,7 +369,14 @@ impl Nekora {
         let (tx, rx) = async_channel::unbounded();
         let search = cx.new(|cx| TextInput::new("コミットを検索…", cx));
         cx.observe(&search, |this, search, cx| {
-            this.query = search.read(cx).content.to_string();
+            let query = search.read(cx).content.to_string();
+            if this.query == query {
+                return;
+            }
+            this.query = query;
+            this.history_search = None;
+            this.history_scroll_drag = None;
+            this.hovered_graph_ref = None;
             if !this.query.is_empty() {
                 for tab in &mut this.tabs {
                     tab.pending_reveal = false;
@@ -383,6 +400,7 @@ impl Nekora {
             focus: cx.focus_handle(),
             search,
             query: String::new(),
+            history_search: None,
             sidebar: true,
             collapsed: HashSet::new(),
             notice: None,
@@ -511,8 +529,8 @@ impl Nekora {
             path,
             repo: None,
             graph: history::HistoryGraph::default(),
-            history_indices: Rc::new(Vec::new()),
-            history_query: None,
+            history_revision: 0,
+            older_history_load: HistoryPageLoad::Idle,
             history_x: ScrollHandle::new(),
             graph_column_width: None,
             expanded_branches: HashSet::new(),
@@ -587,6 +605,7 @@ impl Nekora {
                     && !tab.loading
                     && !tab.patch.loading
                     && !tab.detail_loading
+                    && tab.older_history_load != HistoryPageLoad::Loading
             })
             .map(|tab| tab.id)
             .collect();
@@ -607,10 +626,20 @@ impl Nekora {
             let tx = self.tx.clone();
             let selection = tab.selection.clone();
             let old_head = tab.repo.as_ref().map(|repo| repo.head.clone());
+            let history_range = tab
+                .repo
+                .as_ref()
+                .and_then(|repo| repo.history_cursor.as_ref())
+                .filter(|_| background)
+                .map(|cursor| cursor.range.clone());
             std::thread::spawn(move || {
+                let loaded = match history_range {
+                    Some(range) => git::load_with_history(&path, range),
+                    None => git::load(&path),
+                };
                 let _ = tx.try_send(Message::Loaded(
                     id,
-                    git::load(&path)
+                    loaded
                         .map(|mut repo| {
                             // Keep a selected historical commit in view when returning to the app.
                             if background
@@ -620,7 +649,7 @@ impl Nekora {
                                 && !repo.commits.iter().any(|c| c.oid == oid)
                                 && let Ok(history) = git::history_at(&path, &oid)
                             {
-                                repo.commits = history;
+                                repo.replace_history(history);
                             }
                             repo
                         })
@@ -836,7 +865,10 @@ impl Nekora {
         }
     }
     fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.active {
+        if let Some(tab) = self.current().filter(|tab| !tab.loading && !tab.busy) {
+            let id = tab.id;
+            tab.history_scroll
+                .scroll_to_item_strict(0, ScrollStrategy::Top);
             self.reload(id, cx);
         }
     }
@@ -869,6 +901,9 @@ impl Nekora {
 
     fn set_font_size(&mut self, value: u8, cx: &mut Context<Self>) {
         self.session.appearance.font_size = value.clamp(11, 18);
+        if let Some(search) = &mut self.history_search {
+            search.reset_message_width();
+        }
         for tab in &mut self.tabs {
             tab.message_width = None;
             tab.commit_input.update(cx, |_, cx| cx.notify());
@@ -2418,8 +2453,9 @@ impl Render for Nekora {
         window.set_rem_size(px(
             16. * f32::from(self.session.appearance.font_size()) / 13.
         ));
+        self.prepare_history_search(cx);
         if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) {
-            tab.prepare_history(self.query.to_lowercase(), window);
+            tab.prepare_history(window);
         }
         if self.restore_focus {
             window.focus(&self.focus);

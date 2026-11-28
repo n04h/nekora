@@ -1,10 +1,15 @@
 //! Git is invoked with separate arguments, literal pathspecs and no shell.
 use anyhow::{Context, Result, bail};
 use std::{
-    io::{BufRead, BufReader},
+    collections::HashSet,
+    io::{BufRead, BufReader, Write},
+    ops::Range,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::Arc,
+    process::{Child, Command, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Clone, Debug, Default)]
@@ -18,6 +23,22 @@ pub struct Commit {
     pub body: String,
     pub refs: Vec<String>,
     pub stash: Option<String>,
+}
+
+impl Commit {
+    pub fn matches_search(&self, query: &str) -> bool {
+        matches_commit_search(&self.oid, &self.subject, &self.author, query)
+            || self
+                .stash
+                .as_ref()
+                .is_some_and(|name| name.to_lowercase().contains(query))
+    }
+}
+
+fn matches_commit_search(oid: &str, subject: &str, author: &str, query: &str) -> bool {
+    oid.starts_with(query)
+        || subject.to_lowercase().contains(query)
+        || author.to_lowercase().contains(query)
 }
 #[derive(Clone, Debug)]
 pub struct Branch {
@@ -110,6 +131,7 @@ pub struct Repository {
     pub branch: String,
     pub head: String,
     pub commits: Vec<Commit>,
+    pub history_cursor: Option<HistoryCursor>,
     pub branches: Vec<Branch>,
     pub tags: Vec<(String, String)>,
     pub stashes: Vec<Stash>,
@@ -117,6 +139,25 @@ pub struct Repository {
     pub changes: Arc<[FileChange]>,
     pub remotes: Vec<String>,
     pub cherry_pick_in_progress: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryCursor {
+    roots: Arc<str>,
+    pub range: Range<usize>,
+    pub has_older: bool,
+}
+
+pub struct HistoryPage {
+    pub commits: Vec<Commit>,
+    pub cursor: HistoryCursor,
+}
+
+impl Repository {
+    pub fn replace_history(&mut self, page: HistoryPage) {
+        self.commits = page.commits;
+        self.history_cursor = Some(page.cursor);
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
@@ -300,6 +341,10 @@ pub fn run(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = command(path, args)
         .output()
         .context("Gitを起動できませんでした")?;
+    checked_stdout(output)
+}
+
+fn checked_stdout(output: Output) -> Result<Vec<u8>> {
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
@@ -334,7 +379,10 @@ fn has_head(path: &Path) -> bool {
     run(path, &["rev-parse", "--verify", "HEAD"]).is_ok()
 }
 fn commits(path: &Path, args: &[&str]) -> Result<Vec<Commit>> {
-    let raw = run(path, args)?;
+    Ok(parse_commits(&run(path, args)?))
+}
+
+fn parse_commits(raw: &[u8]) -> Vec<Commit> {
     let fields: Vec<_> = raw.split(|c| *c == 0).collect();
     let mut result = Vec::new();
     for f in fields.as_chunks::<8>().0 {
@@ -355,7 +403,7 @@ fn commits(path: &Path, args: &[&str]) -> Result<Vec<Commit>> {
             stash: None,
         });
     }
-    Ok(result)
+    result
 }
 const FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%b%x00%D%x00";
 
@@ -375,20 +423,27 @@ fn stashes(path: &Path) -> Result<Vec<Stash>> {
 
 // Stashes are leaves connected only to their saved HEAD. Their index/untracked
 // snapshots remain available to the diff viewer, but do not become graph rows.
-fn with_stashes(path: &Path, mut history: Vec<Commit>, stashes: &[Stash]) -> Result<Vec<Commit>> {
+fn stash_commits(path: &Path, stashes: &[Stash]) -> Result<Vec<Commit>> {
     if stashes.is_empty() {
-        return Ok(history);
+        return Ok(Vec::new());
     }
     let mut args = vec!["log", "--no-walk=unsorted", FORMAT];
     args.extend(stashes.iter().map(|stash| stash.oid.as_str()));
     args.push("--");
-    let snapshots = commits(path, &args)?;
-    // Insert oldest first so equal timestamps retain stash reflog order.
-    for mut snapshot in snapshots.into_iter().rev() {
+    let mut snapshots = commits(path, &args)?;
+    snapshots.retain_mut(|snapshot| {
         let Some(stash) = stashes.iter().find(|stash| stash.oid == snapshot.oid) else {
-            continue;
+            return false;
         };
         snapshot.stash = Some(stash.name.clone());
+        true
+    });
+    Ok(snapshots)
+}
+
+fn insert_stashes(history: &mut Vec<Commit>, snapshots: Vec<Commit>) {
+    // Insert oldest first so equal timestamps retain stash reflog order.
+    for snapshot in snapshots.into_iter().rev() {
         if let Some(existing) = history.iter_mut().find(|commit| commit.oid == snapshot.oid) {
             existing.stash = snapshot.stash;
             continue;
@@ -406,7 +461,6 @@ fn with_stashes(path: &Path, mut history: Vec<Commit>, stashes: &[Stash]) -> Res
             .unwrap_or(base_index);
         history.insert(position, snapshot);
     }
-    Ok(history)
 }
 
 fn history_anchors(stashes: &[Stash], worktrees: &[Worktree]) -> Vec<String> {
@@ -428,33 +482,175 @@ fn history_anchors(stashes: &[Stash], worktrees: &[Worktree]) -> Vec<String> {
     anchors
 }
 
-fn history_window(
-    path: &Path,
-    stashes: &[Stash],
-    worktrees: &[Worktree],
-    skip: usize,
-) -> Result<Vec<Commit>> {
+const HISTORY_PAGE_SIZE: usize = 500;
+
+fn history_roots(path: &Path, stashes: &[Stash], worktrees: &[Worktree]) -> Result<Arc<str>> {
     let bases = history_anchors(stashes, worktrees);
-    let skip = format!("--skip={skip}");
     let mut args = vec![
-        "log",
+        "rev-list",
+        "--no-walk=unsorted",
         "--exclude=refs/stash",
         "--all",
-        "--topo-order",
-        &skip,
-        "-n",
-        "500",
-        FORMAT,
         "HEAD",
     ];
     args.extend(bases.iter().map(String::as_str));
     args.push("--");
-    with_stashes(path, commits(path, &args)?, stashes)
+    // Use the same starting commits on every page even if refs move while scrolling.
+    Ok(String::from_utf8(run(path, &args)?)?.into())
+}
+
+fn history_command(path: &Path, args: &[&str], roots: &str) -> Result<Child> {
+    let mut child = command(path, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Gitを起動できませんでした")?;
+    if let Err(error) = child.stdin.take().unwrap().write_all(roots.as_bytes()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error).context("履歴の参照をGitに渡せませんでした");
+    }
+    Ok(child)
+}
+
+fn history_window(
+    path: &Path,
+    stashes: &[Stash],
+    roots: Arc<str>,
+    range: Range<usize>,
+) -> Result<HistoryPage> {
+    let skip = format!("--skip={}", range.start);
+    let limit = format!("--max-count={}", range.len() + 1);
+    let args = [
+        "log",
+        "--stdin",
+        "--topo-order",
+        &skip,
+        &limit,
+        FORMAT,
+        "--",
+    ];
+    let raw = checked_stdout(history_command(path, &args, &roots)?.wait_with_output()?)?;
+    let mut commits = parse_commits(&raw);
+    let has_older = commits.len() > range.len();
+    commits.truncate(range.len());
+    let end = range.start + commits.len();
+    insert_stashes(&mut commits, stash_commits(path, stashes)?);
+    Ok(HistoryPage {
+        commits,
+        cursor: HistoryCursor {
+            roots,
+            range: range.start..end,
+            has_older,
+        },
+    })
+}
+
+pub fn search_history(
+    path: &Path,
+    cursor: &HistoryCursor,
+    stashes: &[Stash],
+    query: &str,
+    cancelled: &AtomicBool,
+) -> Result<Vec<Commit>> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let mut snapshots = stash_commits(path, stashes)?;
+    snapshots.retain(|stash| stash.matches_search(query));
+    // A matching stash needs its saved HEAD to position it even when that HEAD
+    // does not itself match. Keep normal hits for stashes that also have a ref.
+    let stash_anchors: HashSet<_> = snapshots
+        .iter()
+        .flat_map(|stash| {
+            std::iter::once(stash.oid.as_str()).chain(stash.parents.first().map(String::as_str))
+        })
+        .collect();
+    let args = [
+        "log",
+        "--stdin",
+        "--topo-order",
+        "--no-show-signature",
+        "--no-notes",
+        "--encoding=UTF-8",
+        "--format=%H%x00%P%x00%an%x00%at%x00%s%x00%D",
+        "--",
+    ];
+    let mut child = history_command(path, &args, &cursor.roots)?;
+    let scanned = (|| -> Result<Vec<Commit>> {
+        let mut matches = Vec::new();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = Vec::new();
+        while !cancelled.load(Ordering::Relaxed) && stdout.read_until(b'\n', &mut line)? > 0 {
+            let record = line.strip_suffix(b"\n").unwrap_or(&line);
+            let record = String::from_utf8_lossy(record);
+            let mut fields = record.splitn(6, '\0');
+            if let (
+                Some(oid),
+                Some(parents),
+                Some(author),
+                Some(timestamp),
+                Some(subject),
+                Some(refs),
+            ) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) && (stash_anchors.contains(oid)
+                || matches_commit_search(oid, subject, author, query))
+            {
+                matches.push(Commit {
+                    oid: oid.to_owned(),
+                    parents: parents.split_whitespace().map(str::to_owned).collect(),
+                    author: author.to_owned(),
+                    timestamp: timestamp.parse().unwrap_or(0),
+                    subject: subject.to_owned(),
+                    refs: refs
+                        .split(", ")
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    ..Default::default()
+                });
+            }
+            line.clear();
+        }
+        Ok(matches)
+    })();
+    let was_cancelled = cancelled.load(Ordering::Relaxed);
+    if was_cancelled || scanned.is_err() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output()?;
+    if was_cancelled {
+        return Ok(Vec::new());
+    }
+    let mut matches = scanned?;
+    checked_stdout(output)?;
+    insert_stashes(&mut matches, snapshots);
+    matches.retain(|commit| commit.matches_search(query));
+    Ok(matches)
+}
+
+pub fn older_history(path: &Path, stashes: &[Stash], cursor: HistoryCursor) -> Result<HistoryPage> {
+    let start = cursor.range.end;
+    let mut page = history_window(
+        path,
+        stashes,
+        cursor.roots,
+        start..start + HISTORY_PAGE_SIZE,
+    )?;
+    page.cursor.range.start = cursor.range.start;
+    Ok(page)
 }
 
 /// Keep a bounded window of the same all-refs graph when a ref is older than
 /// the initial 500 commits. Stream IDs to avoid retaining the entire history.
-pub fn history_at(path: &Path, oid: &str) -> Result<Vec<Commit>> {
+pub fn history_at(path: &Path, oid: &str) -> Result<HistoryPage> {
     let stashes = stashes(path)?;
     let worktrees = worktrees(path)?;
     let oid = text(
@@ -466,21 +662,9 @@ pub fn history_at(path: &Path, oid: &str) -> Result<Vec<Commit>> {
     } else {
         oid.clone()
     };
-    let bases = history_anchors(&stashes, &worktrees);
-    let mut args = vec![
-        "rev-list",
-        "--exclude=refs/stash",
-        "--all",
-        "--topo-order",
-        "HEAD",
-    ];
-    args.extend(bases.iter().map(String::as_str));
-    args.push("--");
-    let mut child = command(path, &args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("履歴を読み込めませんでした")?;
+    let roots = history_roots(path, &stashes, &worktrees)?;
+    let args = ["rev-list", "--stdin", "--topo-order", "--"];
+    let mut child = history_command(path, &args, &roots)?;
     let found = (|| -> Result<Option<usize>> {
         for (index, line) in BufReader::new(child.stdout.take().unwrap())
             .lines()
@@ -497,14 +681,20 @@ pub fn history_at(path: &Path, oid: &str) -> Result<Vec<Commit>> {
     let _ = child.wait();
     let index =
         found?.context("選択したコミットが履歴に見つかりません。⌘Rで再読み込みしてください。")?;
-    let history = history_window(path, &stashes, &worktrees, index.saturating_sub(100))?;
-    if !history.iter().any(|c| c.oid == oid) {
+    let start = index.saturating_sub(100);
+    let page = history_window(path, &stashes, roots, start..start + HISTORY_PAGE_SIZE)?;
+    if !page.commits.iter().any(|c| c.oid == oid) {
         bail!("履歴が変更されました。⌘Rで再読み込みしてください。");
     }
-    Ok(history)
+    Ok(page)
 }
 
 pub fn load(path: &Path) -> Result<Repository> {
+    load_with_history(path, 0..HISTORY_PAGE_SIZE)
+}
+
+pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository> {
+    let range = range.start..range.end.max(range.start + HISTORY_PAGE_SIZE);
     let root = text(path, &["rev-parse", "--show-toplevel"])?;
     let path = PathBuf::from(root);
     let branch = text(&path, &["symbolic-ref", "--short", "HEAD"])
@@ -512,10 +702,15 @@ pub fn load(path: &Path) -> Result<Repository> {
     let head = text(&path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
     let stashes = stashes(&path)?;
     let worktrees = worktrees(&path)?;
-    let log = if !head.is_empty() {
-        history_window(&path, &stashes, &worktrees, 0)?
+    let history = if !head.is_empty() {
+        let roots = history_roots(&path, &stashes, &worktrees)?;
+        let mut page = history_window(&path, &stashes, roots.clone(), range.clone())?;
+        if range.start > 0 && page.commits.is_empty() {
+            page = history_window(&path, &stashes, roots, 0..HISTORY_PAGE_SIZE)?;
+        }
+        Some(page)
     } else {
-        vec![]
+        None
     };
     let refs = text(
         &path,
@@ -548,17 +743,20 @@ pub fn load(path: &Path) -> Result<Repository> {
     let changes = status(&path)?;
     // A dirty checkout may be older than the latest 500 commits on other refs.
     // Keep its actual HEAD available so the WIP node can connect to it.
-    let log = if !changes.is_empty() && !head.is_empty() && !log.iter().any(|c| c.oid == head) {
-        history_at(&path, &head)?
+    let history = if !changes.is_empty()
+        && let Some(page) = &history
+        && !page.commits.iter().any(|c| c.oid == head)
+    {
+        Some(history_at(&path, &head)?)
     } else {
-        log
+        history
     };
     let remotes = text(&path, &["remote"])?
         .lines()
         .map(str::to_owned)
         .collect();
     let cherry_pick_in_progress = cherry_pick_in_progress(&path);
-    Ok(Repository {
+    let mut repo = Repository {
         name: path
             .file_name()
             .unwrap_or_default()
@@ -567,7 +765,8 @@ pub fn load(path: &Path) -> Result<Repository> {
         path,
         branch,
         head,
-        commits: log,
+        commits: Vec::new(),
+        history_cursor: None,
         branches,
         tags,
         stashes,
@@ -575,7 +774,11 @@ pub fn load(path: &Path) -> Result<Repository> {
         changes: changes.into(),
         remotes,
         cherry_pick_in_progress,
-    })
+    };
+    if let Some(page) = history {
+        repo.replace_history(page);
+    }
+    Ok(repo)
 }
 
 fn worktrees(path: &Path) -> Result<Vec<Worktree>> {

@@ -60,8 +60,16 @@ impl<'a> Workspace<'a> {
             self.cx.run_until_parked();
             if self.read(|app| {
                 app.tabs.iter().all(|tab| {
-                    !tab.busy && !tab.loading && !tab.detail_loading && !tab.patch.loading
-                })
+                    !tab.busy
+                        && !tab.loading
+                        && !tab.detail_loading
+                        && !tab.patch.loading
+                        && !tab.pending_reveal
+                        && tab.older_history_load != super::HistoryPageLoad::Loading
+                }) && app
+                    .history_search
+                    .as_ref()
+                    .is_none_or(|search| search.result.is_some())
             }) {
                 return;
             }
@@ -201,4 +209,146 @@ fn resize_panels_and_scroll_history(cx: &mut TestAppContext) {
     );
     ui.click("history-scrollbar-1");
     assert!(ui.read(|app| app.current().unwrap().history_x.offset().x < px(0.)));
+}
+
+fn append_history(path: &Path, count: usize) {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let oldest = git(path, &["rev-parse", "HEAD"]);
+    let mut import = Command::new("git")
+        .current_dir(path)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = import.stdin.take().unwrap();
+    for index in 0..count {
+        let subject = format!("history {index}");
+        writeln!(
+            input,
+            "commit refs/heads/main\ncommitter Test <test@example.invalid> {} +0000\ndata {}\n{}",
+            1_700_000_000 + index,
+            subject.len(),
+            subject
+        )
+        .unwrap();
+        if index == 0 {
+            writeln!(input, "from {oldest}").unwrap();
+        }
+        writeln!(input).unwrap();
+    }
+    drop(input);
+    assert!(import.wait().unwrap().success());
+}
+
+#[gpui::test]
+fn scrolling_appends_older_history_without_moving_the_view(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollWheelEvent, point};
+
+    let dir = repository();
+    let path = dir.path();
+    let oldest = git(path, &["rev-parse", "HEAD"]);
+    append_history(path, 1_025);
+    fs::write(path.join("work.txt"), "working\n").unwrap();
+
+    let mut ui = Workspace::open(cx, &[path]);
+    let scroll = ui.read(|app| {
+        let tab = app.current().unwrap();
+        assert_eq!(tab.repo.as_ref().unwrap().commits.len(), 501);
+        assert_eq!(tab.selection, Some(git::Selection::Working));
+        tab.history_scroll.0.borrow().base_handle.clone()
+    });
+    let rail = ui.cx.debug_bounds("history-vertical-scrollbar-1").unwrap();
+    let max = scroll.max_offset().height;
+    ui.cx.simulate_event(ScrollWheelEvent {
+        position: point(rail.left() - px(50.), rail.center().y),
+        delta: ScrollDelta::Pixels(point(px(0.), -max)),
+        ..Default::default()
+    });
+    ui.ready();
+    assert_eq!(scroll.offset().y, -max);
+    ui.read(|app| {
+        let tab = app.current().unwrap();
+        let repo = tab.repo.as_ref().unwrap();
+        assert_eq!(tab.selection, Some(git::Selection::Working));
+        assert_eq!(repo.commits.len(), 1_001);
+        assert_eq!(repo.commits[500].parents[0], repo.commits[501].oid);
+    });
+
+    ui.cx.simulate_click(
+        point(rail.center().x, rail.bottom() - px(2.)),
+        Modifiers::default(),
+    );
+    ui.ready();
+    ui.read(|app| {
+        let repo = app.current().unwrap().repo.as_ref().unwrap();
+        assert_eq!(repo.commits.len(), 1_027);
+        assert_eq!(repo.commits.last().unwrap().oid, oldest);
+        assert!(!repo.history_cursor.as_ref().unwrap().has_older);
+    });
+
+    ui.cx.simulate_keystrokes("cmd-r");
+    ui.ready();
+    assert_eq!(scroll.offset().y, px(0.));
+    ui.read(|app| {
+        assert_eq!(
+            app.current().unwrap().repo.as_ref().unwrap().commits.len(),
+            501
+        )
+    });
+}
+
+#[gpui::test]
+fn history_search_finds_and_reveals_commits_outside_the_loaded_page(cx: &mut TestAppContext) {
+    let dir = repository();
+    let oldest = git(dir.path(), &["rev-parse", "HEAD"]);
+    append_history(dir.path(), 530);
+    let mut ui = Workspace::open(cx, &[dir.path()]);
+    ui.read(|app| {
+        let repo = app.current().unwrap().repo.as_ref().unwrap();
+        assert_eq!(repo.commits.len(), 500);
+        assert!(!repo.commits.iter().any(|commit| commit.oid == oldest));
+    });
+
+    for query in ["INItial", "nekora TEST", &oldest[..12]] {
+        ui.cx.simulate_keystrokes("cmd-f cmd-a");
+        ui.cx.simulate_input(query);
+        ui.cx.run_until_parked();
+        ui.cx.executor().advance_clock(Duration::from_millis(200));
+        ui.ready();
+        ui.read(|app| {
+            let results = app.history_search.as_ref().unwrap().commits();
+            assert_eq!(results.len(), 1, "{query}");
+            assert_eq!(results[0].oid, oldest);
+            assert_eq!(
+                app.current().unwrap().repo.as_ref().unwrap().commits.len(),
+                500
+            );
+        });
+    }
+
+    ui.click("commit-0");
+    ui.read(|app| {
+        let tab = app.current().unwrap();
+        assert_eq!(tab.detail.as_ref().unwrap().commit.oid, oldest);
+        assert!(!app.query.is_empty());
+    });
+    ui.context_menu("commit-0");
+    ui.click("reveal-search-result");
+    ui.read(|app| {
+        let tab = app.current().unwrap();
+        assert!(app.query.is_empty());
+        assert!(app.history_search.is_none());
+        assert!(
+            tab.repo
+                .as_ref()
+                .unwrap()
+                .commits
+                .iter()
+                .any(|commit| commit.oid == oldest)
+        );
+    });
 }

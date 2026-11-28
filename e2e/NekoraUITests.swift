@@ -48,14 +48,20 @@ final class NekoraUITests: XCTestCase {
         try git(directory, arguments)
     }
 
-    private func git(_ directory: URL, _ arguments: [String]) throws -> String {
+    private func git(_ directory: URL, _ arguments: [String], input: Data? = nil) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["NEKORA_GIT_PATH"]))
         process.arguments = ["-C", directory.path] + arguments
         process.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"]
         let output = Pipe()
+        let stdin = input.map { _ in Pipe() }
         process.standardOutput = output
+        process.standardInput = stdin
         try process.run()
+        if let input, let stdin {
+            try stdin.fileHandleForWriting.write(contentsOf: input)
+            try stdin.fileHandleForWriting.close()
+        }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         XCTAssertEqual(process.terminationStatus, 0, "git \(arguments)")
@@ -77,6 +83,31 @@ final class NekoraUITests: XCTestCase {
         try git(directory, "config", "user.email", "test@example.invalid")
         try git(directory, "commit", "--allow-empty", "-m", "Copper Orchard")
         try git(directory, "commit", "--allow-empty", "-m", "Silver Meadow")
+        return directory
+    }
+
+    private func repositoryWithLongHistory() throws -> URL {
+        let directory = try repository()
+        try git(directory, "commit", "--allow-empty", "-m", "Ancient Cedar")
+        let base = try git(directory, "rev-parse", "HEAD")
+        let baseTimestamp = try XCTUnwrap(Int(try git(directory, "show", "-s", "--format=%ct", "HEAD")))
+
+        var stream = ""
+        for index in 1...520 {
+            let subject = switch index {
+            case 21: "Boundary Birch"
+            case 520: "Summit Pine"
+            default: "History Entry \(index)"
+            }
+            stream += "commit refs/heads/main\n"
+            stream += "committer Nekora Test <test@example.invalid> \(baseTimestamp + index) +0000\n"
+            stream += "data \(subject.utf8.count)\n\(subject)\n"
+            if index == 1 { stream += "from \(base)\n" }
+            stream += "\n"
+        }
+        _ = try git(directory, ["fast-import", "--quiet"], input: Data(stream.utf8))
+        XCTAssertEqual(try git(directory, "show", "-s", "--format=%s", "HEAD~499"), "Boundary Birch")
+        XCTAssertEqual(try git(directory, "show", "-s", "--format=%s", "HEAD~520"), "Ancient Cedar")
         return directory
     }
 
@@ -118,6 +149,37 @@ final class NekoraUITests: XCTestCase {
         try git(repo, "commit", "--allow-empty", "-m", "Amber Beacon")
         app.typeKey("r", modifierFlags: .command)
         try expectText(window, showing: "Amber Beacon")
+    }
+
+    func testScrollingLoadsOlderHistory() throws {
+        let repo = try repositoryWithLongHistory()
+        let app = try launch([repo])
+        let window = app.windows["Nekora"]
+        try expectText(window, showing: "Summit Pine", hiding: "Ancient Cedar")
+
+        let history = window.coordinate(withNormalizedOffset: CGVector(dx: 0.48, dy: 0.5))
+        history.scroll(byDeltaX: 0, deltaY: -20_000)
+        try expectText(window, showing: "Boundary Birch")
+        history.scroll(byDeltaX: 0, deltaY: -20_000)
+        try expectText(window, showing: "Ancient Cedar")
+    }
+
+    func testSearchFindsUnloadedCommit() throws {
+        let repo = try repositoryWithLongHistory()
+        let oldestID = try git(repo, "rev-parse", "HEAD~520")
+        let app = try launch([repo])
+        let window = app.windows["Nekora"]
+        try expectText(window, showing: "Summit Pine", hiding: "Ancient Cedar")
+
+        app.typeKey("f", modifierFlags: .command)
+        app.typeText("Ancient Ce")
+        try expectText(window, showing: "Ancient Cedar", hiding: "Boundary Birch")
+
+        app.typeKey("a", modifierFlags: .command)
+        app.typeKey(.delete, modifierFlags: [])
+        try expectText(window, showing: "Summit Pine", hiding: "Ancient Cedar")
+        app.typeText(String(oldestID.prefix(12)))
+        try expectText(window, showing: "Ancient Cedar", hiding: "Boundary Birch")
     }
 
     func testChooseRepositoryAndReturnHome() throws {

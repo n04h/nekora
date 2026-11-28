@@ -1,14 +1,21 @@
 use super::{
-    BAR, BG, CONTROL, LINE, MINT, MUTED, Nekora, PANEL, SECOND, TEXT, Tab, ToolbarHint, column,
-    icon, initials, muted, row,
+    BAR, BG, CONTROL, HistoryPageLoad, LINE, MINT, MUTED, Nekora, PANEL, SECOND, TEXT, Tab,
+    ToolbarHint, column, icon, initials, muted, row,
 };
 use crate::{
     git::{self, Operation, Repository, Selection},
     graph,
 };
 use gpui::{prelude::*, *};
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::{
+    collections::HashMap,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 const WORKING_OID: &str = "nekora:working";
 fn insert_working_row(repo: &mut Repository) {
@@ -32,10 +39,43 @@ fn insert_working_row(repo: &mut Repository) {
 }
 
 const HISTORY_ROW_HEIGHT: f32 = 32.;
+const HISTORY_PREFETCH_ROWS: usize = 20;
+const MIN_MESSAGE_WIDTH: f32 = 560.;
 // Keep room for three lanes, including the trailing node margin.
 const GRAPH_MIN_WIDTH: f32 = graph::LANE_ORIGIN + graph::LANE_SPACING * 2. + 24.;
 const GRAPH_LEFT: f32 = 154.;
 const LABEL_WIDTH: f32 = 142.;
+
+pub(super) struct HistorySearch {
+    tab_id: usize,
+    revision: u64,
+    query: String,
+    pub(super) result: Option<Result<Vec<git::Commit>, String>>,
+    scroll: UniformListScrollHandle,
+    message_width: f32,
+    cancelled: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl HistorySearch {
+    pub(super) fn commits(&self) -> &[git::Commit] {
+        self.result
+            .as_ref()
+            .and_then(|result| result.as_deref().ok())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn reset_message_width(&mut self) {
+        self.message_width = MIN_MESSAGE_WIDTH;
+    }
+}
+
+impl Drop for HistorySearch {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Render-time lookups are tied to the repository snapshot that supplied the rows.
 #[derive(Default)]
 pub(super) struct HistoryGraph {
@@ -77,8 +117,8 @@ fn initial_graph_width(lanes: usize, viewport: f32) -> f32 {
     // Reserve at least 45% of the initial viewport for commit messages.
     needed.clamp(GRAPH_MIN_WIDTH, (viewport * 0.55).max(GRAPH_MIN_WIDTH))
 }
-fn history_message_width(commits: &[git::Commit], window: &Window) -> f32 {
-    commits.iter().fold(560., |width, commit| {
+fn history_message_width(commits: &[git::Commit], width: f32, window: &Window) -> f32 {
+    commits.iter().fold(width, |width, commit| {
         let run = TextRun {
             len: commit.subject.len(),
             font: font(".AppleSystemUIFont"),
@@ -264,12 +304,43 @@ impl Tab {
             crate::branch_tree::section(&repo.branches, remote, &self.expanded_branches)
         });
         self.repo = Some(repo);
-        self.history_query = None;
+        self.history_revision += 1;
+        self.older_history_load = HistoryPageLoad::Idle;
         self.message_width = None;
+    }
+
+    pub(super) fn older_history_cursor(&self) -> Option<&git::HistoryCursor> {
+        if self.loading
+            || self.busy
+            || self.pending_reveal
+            || self.older_history_load != HistoryPageLoad::Idle
+        {
+            return None;
+        }
+        self.repo
+            .as_ref()?
+            .history_cursor
+            .as_ref()
+            .filter(|cursor| cursor.has_older)
+    }
+
+    pub(super) fn append_history(&mut self, page: git::HistoryPage) {
+        let Some(repo) = self.repo.as_mut() else {
+            return;
+        };
+        repo.commits.extend(page.commits);
+        repo.history_cursor = Some(page.cursor);
+        self.graph = HistoryGraph::new(repo);
+        self.history_revision += 1;
+        self.older_history_load = HistoryPageLoad::Idle;
     }
 
     fn graph_width(&self) -> f32 {
         self.graph_column_width.unwrap_or(GRAPH_MIN_WIDTH)
+    }
+    fn message_width(&self) -> f32 {
+        self.message_width
+            .map_or(MIN_MESSAGE_WIDTH, |(_, width)| width)
     }
     fn reveal_lane(&self, lane: usize) {
         let x =
@@ -286,7 +357,7 @@ impl Tab {
             offset.x = width - px(24.) - x;
         }
         // A newly loaded history window may be wider than the previous layout.
-        let max = px(self.graph_width() + 3. + self.message_width.unwrap_or(560.)) - width;
+        let max = px(self.graph_width() + 3. + self.message_width()) - width;
         offset.x = offset.x.clamp(-max.max(px(0.)), px(0.));
         self.history_x.set_offset(offset);
     }
@@ -304,38 +375,98 @@ impl Tab {
         self.pending_reveal = false;
         true
     }
-    pub(super) fn prepare_history(&mut self, query: String, window: &Window) {
-        if self.history_query.as_ref() != Some(&query)
-            && let Some(repo) = &self.repo
+    pub(super) fn prepare_history(&mut self, window: &Window) {
+        let (measured, width) = self.message_width.unwrap_or((0, MIN_MESSAGE_WIDTH));
+        if let Some(repo) = &self.repo
+            && measured < repo.commits.len()
         {
-            self.history_indices = Rc::new(
-                repo.commits
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, commit)| {
-                        query.is_empty()
-                            || commit.subject.to_lowercase().contains(&query)
-                            || commit.author.to_lowercase().contains(&query)
-                            || commit.oid.starts_with(&query)
-                            || commit
-                                .stash
-                                .as_ref()
-                                .is_some_and(|stash| stash.to_lowercase().contains(&query))
-                    })
-                    .map(|(index, _)| index)
-                    .collect(),
-            );
-            self.history_query = Some(query);
-        }
-        if self.message_width.is_none()
-            && let Some(repo) = &self.repo
-        {
-            self.message_width = Some(history_message_width(&repo.commits, window));
+            let width = history_message_width(&repo.commits[measured..], width, window);
+            self.message_width = Some((repo.commits.len(), width));
         }
     }
 }
 
 impl Nekora {
+    pub(super) fn prepare_history_search(&mut self, cx: &mut Context<Self>) {
+        let Some((tab, repo)) = self
+            .current()
+            .and_then(|tab| tab.repo.as_ref().map(|repo| (tab, repo)))
+            .filter(|_| !self.query.is_empty())
+        else {
+            self.history_search = None;
+            return;
+        };
+        let query = self.query.to_lowercase();
+        let (tab_id, revision) = (tab.id, tab.history_revision);
+        if self.history_search.as_ref().is_some_and(|search| {
+            search.tab_id == tab_id && search.revision == revision && search.query == query
+        }) {
+            return;
+        }
+        let path = repo.path.clone();
+        let cursor = repo.history_cursor.clone();
+        let stashes = repo.stashes.clone();
+        let working = repo
+            .commits
+            .first()
+            .filter(|commit| commit.oid == WORKING_OID && commit.matches_search(&query))
+            .cloned();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        let worker_query = query.clone();
+        let delay = cx.background_executor().timer(Duration::from_millis(150));
+        let task = cx.spawn(async move |app, cx| {
+            delay.await;
+            let (tx, rx) = async_channel::bounded(1);
+            let token = worker_cancelled.clone();
+            std::thread::spawn(move || {
+                let result = match cursor {
+                    Some(cursor) => {
+                        git::search_history(&path, &cursor, &stashes, &worker_query, &token)
+                    }
+                    None => Ok(Vec::new()),
+                }
+                .map(|mut commits| {
+                    if let Some(commit) = working {
+                        commits.insert(0, commit);
+                    }
+                    commits
+                })
+                .map_err(|error| error.to_string());
+                let _ = tx.try_send(result);
+            });
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            let _ = app.update(cx, |app, cx| {
+                if let Some(search) = &mut app.history_search
+                    && Arc::ptr_eq(&search.cancelled, &worker_cancelled)
+                {
+                    search.result = Some(result);
+                    cx.notify();
+                }
+            });
+        });
+        self.history_search = Some(HistorySearch {
+            tab_id,
+            revision,
+            query,
+            result: None,
+            scroll: UniformListScrollHandle::new(),
+            message_width: MIN_MESSAGE_WIDTH,
+            cancelled,
+            _task: task,
+        });
+    }
+
+    fn displayed_history_scroll(&self, tab: &Tab) -> UniformListScrollHandle {
+        self.history_search.as_ref().map_or_else(
+            || tab.history_scroll.clone(),
+            |search| search.scroll.clone(),
+        )
+    }
+
     fn scroll_graph(
         &mut self,
         event: &ScrollWheelEvent,
@@ -394,7 +525,12 @@ impl Nekora {
         let Some(tab) = self.current() else {
             return;
         };
-        let handle = tab.history_scroll.0.borrow().base_handle.clone();
+        let handle = self
+            .displayed_history_scroll(tab)
+            .0
+            .borrow()
+            .base_handle
+            .clone();
         let height = f32::from(handle.bounds().size.height);
         let max = f32::from(handle.max_offset().height);
         if height <= 0. || max <= 0. {
@@ -420,7 +556,8 @@ impl Nekora {
             self.history_scroll_drag = None;
             return;
         };
-        let handle = tab.history_scroll.0.borrow().base_handle.clone();
+        let scroll = self.displayed_history_scroll(tab);
+        let handle = scroll.0.borrow().base_handle.clone();
         let height = f32::from(handle.bounds().size.height);
         let max = f32::from(handle.max_offset().height);
         let thumb = (height * height / (height + max)).max(32.).min(height);
@@ -429,7 +566,7 @@ impl Nekora {
             let fraction =
                 ((f32::from(position.y - handle.bounds().top()) - grab) / travel).clamp(0., 1.);
             // A direct drag supersedes any pending branch-jump scroll.
-            tab.history_scroll.0.borrow_mut().deferred_scroll_to_item = None;
+            scroll.0.borrow_mut().deferred_scroll_to_item = None;
             handle.set_offset(point(handle.offset().x, px(-fraction * max)));
             cx.notify();
         }
@@ -550,9 +687,11 @@ impl Nekora {
     fn history_row(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.current().unwrap();
         let repo = tab.repo.as_ref().unwrap();
-        let commit = &repo.commits[index];
-        let g = tab.graph.rows[index].clone();
-        let draw_edges = self.query.is_empty();
+        let (commit, g) = match &self.history_search {
+            Some(search) => (&search.commits()[index], Rc::default()),
+            None => (&repo.commits[index], tab.graph.rows[index].clone()),
+        };
+        let draw_edges = self.history_search.is_none();
         let id = tab.id;
         let oid = commit.oid.clone();
         let is_stash = commit.stash.is_some();
@@ -627,8 +766,7 @@ impl Nekora {
         let merge = !is_stash && commit.parents.len() > 1;
         let scale = f32::from(window.rem_size()) / 16.;
         let row_height = HISTORY_ROW_HEIGHT * scale;
-        row()
-            .id(("commit", index))
+        super::identified(row(), ("commit", index))
             .on_scroll_wheel(cx.listener(Self::scroll_graph))
             .h(px(row_height))
             .w_full()
@@ -953,10 +1091,40 @@ impl Nekora {
             .into_any_element()
     }
     pub(super) fn history(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
-        let indices = tab.history_indices.clone();
-        let count = indices.len();
+        let search = self.history_search.as_ref();
+        let count = search.map_or_else(
+            || tab.repo.as_ref().map_or(0, |repo| repo.commits.len()),
+            |search| search.commits().len(),
+        );
+        let scroll = self.displayed_history_scroll(tab);
+        let scroll_handle = scroll.clone();
         let graph_width = tab.graph_width();
         let tab_id = tab.id;
+        let revision = tab.history_revision;
+        let searching = search.is_some();
+        let can_load_older = !searching && tab.older_history_cursor().is_some();
+        let history_count = match search.map(|search| search.result.as_ref()) {
+            Some(None | Some(Err(_))) => None,
+            None if tab.older_history_load == HistoryPageLoad::Loading => {
+                Some(format!("{count}件 · 古い履歴を読み込み中…"))
+            }
+            _ => Some(format!("{count}件")),
+        };
+        let (empty_title, empty_detail) = match search.map(|search| search.result.as_ref()) {
+            Some(None) => ("履歴を検索中…", None),
+            Some(Some(Err(error))) => ("履歴を検索できませんでした", Some(error.clone())),
+            Some(Some(Ok(_))) => (
+                "一致するコミットがありません",
+                Some("検索条件を変えてください。".into()),
+            ),
+            None => (
+                "コミットがありません",
+                Some("変更をステージして、最初のコミットを作成できます。".into()),
+            ),
+        };
+        let message_width = search.map_or(tab.message_width(), |search| {
+            search.message_width.max(tab.message_width())
+        });
         let content = div()
             .id(("history-horizontal", tab.id))
             .map(|mut element| {
@@ -972,7 +1140,7 @@ impl Nekora {
             .child(
                 column()
                     .relative()
-                    .w(px(graph_width + 3. + tab.message_width.unwrap_or(560.)))
+                    .w(px(graph_width + 3. + message_width))
                     .min_w_full()
                     .h_full()
                     .child(
@@ -993,19 +1161,19 @@ impl Nekora {
                                     .on_scroll_wheel(cx.listener(Self::scroll_graph)),
                             )
                             .child(div().flex_1().pl(px(17.)).child("コミットメッセージ"))
-                            .child(div().pr(px(12.)).child(format!("{count}件"))),
+                            .when_some(history_count, |header, count| {
+                                header.child(div().pr(px(12.)).child(count))
+                            }),
                     )
                     .when(count == 0, |s| {
                         s.child(
                             column()
                                 .p(px(24.))
                                 .gap(rems(8. / 16.))
-                                .child("コミットがありません")
-                                .child(muted(if self.query.is_empty() {
-                                    "変更をステージして、最初のコミットを作成できます。"
-                                } else {
-                                    "検索条件を変えてください。"
-                                })),
+                                .child(empty_title)
+                                .when_some(empty_detail, |column, detail| {
+                                    column.child(muted(detail))
+                                }),
                         )
                     })
                     .when(count > 0, |s| {
@@ -1015,17 +1183,37 @@ impl Nekora {
                                 count,
                                 cx.processor(
                                     move |this, range: std::ops::Range<usize>, window, cx| {
+                                        if let Some(search) = &mut this.history_search {
+                                            let width = history_message_width(
+                                                &search.commits()[range.clone()],
+                                                search.message_width,
+                                                window,
+                                            );
+                                            if width > search.message_width {
+                                                search.message_width = width;
+                                                cx.defer_in(window, |_, _, cx| cx.notify());
+                                            }
+                                        }
+                                        // The 0..1 measurement pass cannot reach the end of a page.
+                                        if can_load_older
+                                            && range.end > 1
+                                            && count - range.end <= HISTORY_PREFETCH_ROWS
+                                        {
+                                            cx.defer_in(window, move |this, _, cx| {
+                                                this.request_older_history(tab_id, revision, cx);
+                                            });
+                                        }
                                         // The list also requests one row for measurement. Initialize
                                         // from its actual visible range, not that measurement pass.
-                                        if (range.len() > 1 || count == 1)
+                                        if !searching
+                                            && (range.len() > 1 || count == 1)
                                             && let Some(tab) =
                                                 this.tabs.iter().find(|t| t.id == tab_id)
                                             && tab.graph_column_width.is_none()
                                         {
                                             let lanes = range
                                                 .clone()
-                                                .filter_map(|i| indices.get(i))
-                                                .map(|&i| tab.graph.rows[i].width)
+                                                .map(|i| tab.graph.rows[i].width)
                                                 .max()
                                                 .unwrap_or(1);
                                             let width = initial_graph_width(
@@ -1042,15 +1230,13 @@ impl Nekora {
                                                 }
                                             });
                                         }
-                                        range
-                                            .map(|i| this.history_row(indices[i], window, cx))
-                                            .collect()
+                                        range.map(|i| this.history_row(i, window, cx)).collect()
                                     },
                                 ),
                             )
                             .flex_1()
                             .min_h_0()
-                            .track_scroll(tab.history_scroll.clone()),
+                            .track_scroll(scroll_handle),
                         )
                     })
                     .child(
@@ -1105,7 +1291,7 @@ impl Nekora {
             )
             .into_any_element();
         let handle = tab.history_x.clone();
-        let vertical = tab.history_scroll.0.borrow().base_handle.clone();
+        let vertical = scroll.0.borrow().base_handle.clone();
         column()
             .flex_1()
             .min_w_0()
@@ -1135,8 +1321,8 @@ impl Nekora {
                                 .on_scroll_wheel(cx.listener(
                                     |this, event: &ScrollWheelEvent, window, cx| {
                                         if let Some(tab) = this.current() {
-                                            let handle =
-                                                tab.history_scroll.0.borrow().base_handle.clone();
+                                            let scroll = this.displayed_history_scroll(tab);
+                                            let handle = scroll.0.borrow().base_handle.clone();
                                             let delta = event.delta.pixel_delta(
                                                 window.rem_size() * (HISTORY_ROW_HEIGHT / 16.),
                                             );

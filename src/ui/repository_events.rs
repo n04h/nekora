@@ -1,4 +1,4 @@
-use super::{DetailRequest, Message, Nekora, Notice};
+use super::{DetailRequest, HistoryPageLoad, Message, Nekora, Notice};
 use crate::{
     diff,
     git::{self, Detail, Operation, Repository, Selection},
@@ -14,6 +14,9 @@ impl Nekora {
             }
             Message::History(id, generation, result) => {
                 self.history_loaded(id, generation, result, cx)
+            }
+            Message::OlderHistory(id, revision, result) => {
+                self.older_history_loaded(id, revision, result, cx)
             }
             Message::Patch(id, generation, result) => self.patch_loaded(id, generation, result, cx),
             Message::Operated(id, op, result) => self.operation_finished(id, op, result, cx),
@@ -202,7 +205,7 @@ impl Nekora {
         &mut self,
         id: usize,
         generation: u64,
-        result: Result<Vec<git::Commit>, String>,
+        result: Result<git::HistoryPage, String>,
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self
@@ -212,11 +215,11 @@ impl Nekora {
         {
             tab.pending_reveal = false;
             match result {
-                Ok(commits) => {
+                Ok(page) => {
                     let Some(mut repo) = tab.repo.take() else {
                         return;
                     };
-                    repo.commits = commits;
+                    repo.replace_history(page);
                     tab.set_repository(repo);
                     if let Some(Selection::Commit(oid) | Selection::Stash(oid)) =
                         tab.selection.clone()
@@ -230,6 +233,68 @@ impl Nekora {
                     ));
                 }
                 Err(e) => self.notice = Some(Notice::new(e, true, cx)),
+            }
+        }
+    }
+
+    pub(super) fn request_older_history(
+        &mut self,
+        id: usize,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active != Some(id) || !self.query.is_empty() {
+            return;
+        }
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id && t.history_revision == revision)
+        else {
+            return;
+        };
+        let (Some(repo), Some(cursor)) = (&tab.repo, tab.older_history_cursor().cloned()) else {
+            return;
+        };
+        let stashes: Vec<_> = repo
+            .stashes
+            .iter()
+            .filter(|stash| !repo.commits.iter().any(|commit| commit.oid == stash.oid))
+            .cloned()
+            .collect();
+        tab.older_history_load = HistoryPageLoad::Loading;
+        let path = tab.path.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = git::older_history(&path, &stashes, cursor).map_err(|e| e.to_string());
+            let _ = tx.try_send(Message::OlderHistory(id, revision, result));
+        });
+        cx.notify();
+    }
+
+    fn older_history_loaded(
+        &mut self,
+        id: usize,
+        revision: u64,
+        result: Result<git::HistoryPage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| {
+            tab.id == id
+                && tab.history_revision == revision
+                && tab.older_history_load == HistoryPageLoad::Loading
+        }) else {
+            return;
+        };
+        match result {
+            Ok(page) => tab.append_history(page),
+            Err(e) => {
+                tab.older_history_load = HistoryPageLoad::Failed;
+                self.notice = Some(Notice::new(
+                    format!("古い履歴を読み込めませんでした。⌘Rで再読み込みできます。{e}"),
+                    true,
+                    cx,
+                ));
             }
         }
     }

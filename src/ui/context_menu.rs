@@ -395,11 +395,17 @@ impl Nekora {
         let ready = !tab.busy && !tab.loading;
         let progress = repo.cherry_pick_in_progress;
         let stash = repo.stashes.iter().find(|stash| stash.oid == menu.oid);
+        let search_results = self
+            .history_search
+            .as_ref()
+            .map_or(&[][..], |search| search.commits());
         let merge = repo
             .commits
             .iter()
+            .chain(search_results)
             .find(|c| c.oid == menu.oid)
             .is_some_and(|c| c.parents.len() > 1);
+        let show_in_graph = !self.query.is_empty();
         let (checkout_label, checkout, current) = match &menu.branch {
             Some((name, true)) => (
                 "Checkout（ローカルブランチに切り替え）",
@@ -548,6 +554,7 @@ impl Nekora {
                 } else {
                     230.
                 }) + delete_actions.len() as f32 * 36.
+                    + if show_in_graph { 32. } else { 0. }
                     + worktree_buttons.len() as f32 * 52.)
                     * scale
                 - 12.)
@@ -555,6 +562,7 @@ impl Nekora {
         );
         let id = menu.tab_id;
         let oid = menu.oid.clone();
+        let reveal_oid = oid.clone();
         div()
             .id("git-actions-dismiss-layer")
             .absolute()
@@ -615,6 +623,17 @@ impl Nekora {
                             ))),
                     )
                     .child(div().h(px(1.)).bg(rgb(LINE)))
+                    .when(show_in_graph, |menu| {
+                        menu.child(
+                            button("reveal-search-result", "グラフで表示", "git-branch").on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.git_action_menu = None;
+                                    this.jump_to_commit(id, reveal_oid.clone(), cx);
+                                    window.focus(&this.focus);
+                                }),
+                            ),
+                        )
+                    })
                     .children(actions.into_iter().enumerate().map(
                         |(index, (label, icon, op, enabled))| {
                             button(("git-action", index), label, icon)

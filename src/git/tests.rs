@@ -1248,6 +1248,7 @@ fn graph_history_includes_detached_worktree_heads_without_duplicate_commits() {
     assert!(
         history_at(p, &head)
             .unwrap()
+            .commits
             .iter()
             .any(|commit| commit.oid == head)
     );
@@ -1674,14 +1675,14 @@ fn reveal_old_branch_remote_and_annotated_tag() {
         target
     );
     for reference in ["old", "origin/old", tag_oid.as_str()] {
-        let history = history_at(p, reference).unwrap();
+        let history = history_at(p, reference).unwrap().commits;
         assert!(history.len() <= 500);
         assert_eq!(history[100].oid, target);
         assert_eq!(history[100].parents[0], history[101].oid);
         assert_eq!(history.last().unwrap().subject, "commit 0");
     }
     // Moving back to a newer ref restores the initial portion of the graph.
-    assert_eq!(history_at(p, "main").unwrap()[0].oid, repo.head);
+    assert_eq!(history_at(p, "main").unwrap().commits[0].oid, repo.head);
     assert!(history_at(p, "missing-ref").is_err());
     operate(p, &Operation::Checkout("old".into())).unwrap();
     std::fs::write(p.join("saved.txt"), "old stash\n").unwrap();
@@ -1693,7 +1694,7 @@ fn reveal_old_branch_remote_and_annotated_tag() {
     let repo = load(p).unwrap();
     let stash = &repo.stashes[0];
     assert!(!repo.commits.iter().any(|commit| commit.oid == stash.oid));
-    let history = history_at(p, &stash.oid).unwrap();
+    let history = history_at(p, &stash.oid).unwrap().commits;
     let snapshot = history
         .iter()
         .position(|commit| commit.oid == stash.oid)
@@ -1704,6 +1705,58 @@ fn reveal_old_branch_remote_and_annotated_tag() {
         .unwrap();
     assert!(snapshot < base);
     assert_eq!(history[snapshot].stash.as_deref(), Some("stash@{0}"));
+
+    let after_jump = history_at(p, "old").unwrap();
+    assert!(after_jump.cursor.range.start > 0);
+    let search = |query: &str| {
+        search_history(
+            p,
+            &after_jump.cursor,
+            &repo.stashes,
+            query,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+    let oldest = text(p, &["rev-parse", "main~619"]).unwrap();
+    for (query, oid) in [
+        ("commit 619", repo.head.as_str()),
+        ("commit 0", oldest.as_str()),
+        (&target[..12], target.as_str()),
+        ("stash@{0}", stash.oid.as_str()),
+    ] {
+        let matches = search(query);
+        assert_eq!(matches.len(), 1, "{query}");
+        assert_eq!(matches[0].oid, oid, "{query}");
+    }
+    assert!(search(&history[snapshot].parents[1]).is_empty());
+
+    // Advancing a ref must not move the boundary of a page already on screen.
+    let expected = text(p, &["rev-list", "main"]).unwrap();
+    commit(p, "new.txt", "new\n", "new HEAD");
+    let cursor = repo.history_cursor.unwrap();
+    assert!(cursor.has_older);
+    let page = older_history(p, &repo.stashes, cursor).unwrap();
+    assert_eq!(page.cursor.range, 0..620);
+    assert!(!page.cursor.has_older);
+    assert_eq!(
+        repo.commits
+            .iter()
+            .chain(&page.commits)
+            .filter(|commit| commit.stash.is_none())
+            .map(|commit| commit.oid.as_str())
+            .collect::<Vec<_>>(),
+        expected.lines().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        page.commits
+            .iter()
+            .find(|commit| commit.oid == stash.oid)
+            .unwrap()
+            .stash
+            .as_deref(),
+        Some("stash@{0}")
+    );
 }
 #[test]
 fn empty_repository_and_initial_commit() {
@@ -1804,7 +1857,7 @@ fn graph_contains_all_stashes_once_and_omits_internal_snapshots() {
         for internal in snapshot.parents.iter().skip(1) {
             assert!(!repo.commits.iter().any(|commit| commit.oid == *internal));
         }
-        let history = history_at(p, &stash.oid).unwrap();
+        let history = history_at(p, &stash.oid).unwrap().commits;
         assert!(history.iter().any(|commit| commit.oid == stash.oid));
         let detail = detail(p, &Selection::Stash(stash.oid.clone())).unwrap();
         assert!(detail.files.iter().any(|file| file.path == "untracked"));
