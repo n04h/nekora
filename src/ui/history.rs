@@ -36,13 +36,11 @@ const HISTORY_ROW_HEIGHT: f32 = 32.;
 const GRAPH_MIN_WIDTH: f32 = graph::LANE_ORIGIN + graph::LANE_SPACING * 2. + 24.;
 const GRAPH_LEFT: f32 = 154.;
 const LABEL_WIDTH: f32 = 142.;
-const EXTRA_BRANCH_WIDTH: f32 = 112.;
 /// Render-time lookups are tied to the repository snapshot that supplied the rows.
 #[derive(Default)]
 pub(super) struct HistoryGraph {
     rows: Vec<Rc<graph::Row>>,
     max_lanes: usize,
-    extra_label_width: f32,
     branches: HashMap<String, Vec<usize>>,
     worktrees: HashMap<String, Rc<Vec<git::Worktree>>>,
 }
@@ -58,14 +56,6 @@ impl HistoryGraph {
         for (index, branch) in repo.branches.iter().enumerate() {
             branches.entry(branch.oid.clone()).or_default().push(index);
         }
-        let extra_label_width = repo
-            .commits
-            .iter()
-            .filter_map(|commit| branches.get(&commit.oid))
-            .map(|indices| indices.len().saturating_sub(1))
-            .max()
-            .unwrap_or(0) as f32
-            * EXTRA_BRANCH_WIDTH;
         let mut worktrees = HashMap::new();
         for tree in repo.worktrees.iter().filter(|tree| !tree.prunable) {
             let trees = worktrees
@@ -76,20 +66,16 @@ impl HistoryGraph {
         Self {
             rows,
             max_lanes,
-            extra_label_width,
             branches,
             worktrees,
         }
     }
 }
 
-fn initial_graph_width(lanes: usize, viewport: f32, extra_label_width: f32) -> f32 {
+fn initial_graph_width(lanes: usize, viewport: f32) -> f32 {
     let needed = graph::LANE_ORIGIN + lanes.saturating_sub(1) as f32 * graph::LANE_SPACING + 24.;
     // Reserve at least 45% of the initial viewport for commit messages.
-    needed.clamp(
-        GRAPH_MIN_WIDTH,
-        (viewport * 0.55 - extra_label_width).max(GRAPH_MIN_WIDTH),
-    )
+    needed.clamp(GRAPH_MIN_WIDTH, (viewport * 0.55).max(GRAPH_MIN_WIDTH))
 }
 fn history_message_width(commits: &[git::Commit], window: &Window) -> f32 {
     commits.iter().fold(560., |width, commit| {
@@ -175,6 +161,56 @@ fn paint_graph_edge(
     }
 }
 
+struct BranchList {
+    owner: WeakEntity<Nekora>,
+    tab_id: usize,
+    selection: Selection,
+}
+
+impl Render for BranchList {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (Selection::Commit(oid) | Selection::Stash(oid)) = &self.selection else {
+            return div().into_any_element();
+        };
+        self.owner
+            .update(cx, |app, cx| {
+                let Some(tab) = app
+                    .current()
+                    .filter(|t| t.id == self.tab_id && app.git_action_menu.is_none())
+                else {
+                    return div().into_any_element();
+                };
+                let Some(branches) = tab.graph.branches.get(oid) else {
+                    return div().into_any_element();
+                };
+                column()
+                    .id("graph-branch-list")
+                    .occlude()
+                    .text_color(rgb(TEXT))
+                    .p(px(4.))
+                    .gap(px(2.))
+                    .rounded(px(5.))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .shadow_md()
+                    .min_w(px(LABEL_WIDTH))
+                    .max_w(window.viewport_size().width * 0.8)
+                    .max_h(window.viewport_size().height * 0.5)
+                    .overflow_y_scroll()
+                    .children(branches.iter().map(|&index| {
+                        app.graph_branch_label(tab, index, &self.selection, cx)
+                            .flex_none()
+                            .h(rems(24. / 16.))
+                            .px(px(6.))
+                            .cursor_pointer()
+                    }))
+                    .into_any_element()
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
 struct WorktreeHint(Rc<Vec<git::Worktree>>);
 impl Render for WorktreeHint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -223,13 +259,12 @@ impl Tab {
     }
 
     fn graph_width(&self) -> f32 {
-        self.graph_column_width.unwrap_or(GRAPH_MIN_WIDTH) + self.graph.extra_label_width
+        self.graph_column_width.unwrap_or(GRAPH_MIN_WIDTH)
     }
     fn reveal_lane(&self, lane: usize) {
-        let x = px((self.graph.extra_label_width
-            + graph::LANE_ORIGIN
-            + lane as f32 * graph::LANE_SPACING)
-            .min(self.graph_width() - 24.));
+        let x =
+            px((graph::LANE_ORIGIN + lane as f32 * graph::LANE_SPACING)
+                .min(self.graph_width() - 24.));
         let width = self.history_x.bounds().size.width;
         if width <= px(0.) {
             return;
@@ -336,11 +371,7 @@ impl Nekora {
                 + tab.graph.max_lanes.saturating_sub(1) as f32 * graph::LANE_SPACING
                 + 24.;
             let max_width = full_width
-                .max(
-                    f32::from(tab.history_x.bounds().size.width)
-                        - tab.graph.extra_label_width
-                        - 160.,
-                )
+                .max(f32::from(tab.history_x.bounds().size.width) - 160.)
                 .max(GRAPH_MIN_WIDTH);
             tab.graph_column_width = Some(
                 (start_width + f32::from(event.position.x) - start_x)
@@ -436,22 +467,12 @@ impl Nekora {
         };
         let click_selection = selection.clone();
         let menu_selection = selection.clone();
-        let hint: SharedString = format!(
-            "{}ブランチ\n{name}",
-            if remote {
-                "リモート"
-            } else {
-                "ローカル"
-            }
-        )
-        .into();
         row().id(("graph-branch", index))
             .flex_grow().min_w_0().gap(rems(4. / 16.)).h_full()
             .rounded(px(3.)).hover(|s| s.bg(rgb(CONTROL)))
             .child(icon(if remote { "cloud" } else { "monitor" }).size(rems(11. / 16.)))
             .when(current, |s| s.child(div().flex_none().text_color(rgb(MINT)).child("✓")))
             .child(div().truncate().text_size(rems(11. / 16.)).child(name.clone()))
-            .tooltip(move |_, cx| cx.new(|_| ToolbarHint(hint.clone())).into())
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 if let Some(action) = &action
@@ -516,9 +537,20 @@ impl Nekora {
                 tree.path.file_name().unwrap_or_default().to_string_lossy()
             ))
         });
-        let extra_width = tab.graph.extra_label_width;
-        let label_width =
-            LABEL_WIDTH + branch_indices.len().saturating_sub(1) as f32 * EXTRA_BRANCH_WIDTH;
+        let primary_branch = branch_indices
+            .iter()
+            .copied()
+            .find(|&i| {
+                let branch = &repo.branches[i];
+                !branch.remote && oid == repo.head && branch.name == repo.branch
+            })
+            .or_else(|| {
+                branch_indices
+                    .iter()
+                    .copied()
+                    .find(|&i| repo.branches[i].remote)
+            })
+            .or_else(|| branch_indices.first().copied());
         let label_oid = oid.clone();
         let label_title = label.clone().unwrap_or_else(|| commit.subject.clone());
         let click_selection = selection.clone();
@@ -530,8 +562,8 @@ impl Nekora {
         let is_tag = label
             .as_ref()
             .is_some_and(|label| label.starts_with("tag: "));
-        let expanded = self.hovered_graph_ref == Some((id, index));
-        let label_max_width = (f32::from(tab.history_x.bounds().size.width) - 24.).max(label_width);
+        let expanded = branch_indices.len() <= 1 && self.hovered_graph_ref == Some((id, index));
+        let label_max_width = (f32::from(tab.history_x.bounds().size.width) - 24.).max(LABEL_WIDTH);
         let lane = g.lane;
         let node_x = graph::LANE_ORIGIN + lane as f32 * graph::LANE_SPACING;
         let merge = !is_stash && commit.parents.len() > 1;
@@ -576,7 +608,7 @@ impl Nekora {
                     .child(
                         div()
                             .absolute()
-                            .left(px(extra_width + node_x.max(GRAPH_LEFT)))
+                            .left(px(node_x.max(GRAPH_LEFT)))
                             .right_0()
                             .top(px(3.))
                             .bottom(px(3.))
@@ -590,13 +622,10 @@ impl Nekora {
                                     w.paint_quad(fill(
                                         Bounds::new(
                                             point(
-                                                bounds.left() + px(12. + label_width - extra_width),
+                                                bounds.left() + px(GRAPH_LEFT),
                                                 bounds.top() + px(row_height / 2. - 0.5),
                                             ),
-                                            size(
-                                                px(node_x + extra_width - 12. - label_width),
-                                                px(1.),
-                                            ),
+                                            size(px(node_x - GRAPH_LEFT), px(1.)),
                                         ),
                                         rgba((color << 8) | 0x60),
                                     ));
@@ -619,11 +648,7 @@ impl Nekora {
                                 });
                             },
                         )
-                        .absolute()
-                        .left(px(extra_width))
-                        .top_0()
-                        .bottom_0()
-                        .right_0(),
+                        .size_full(),
                     )
                     .when(has_label, |s| {
                         let label = row()
@@ -632,14 +657,14 @@ impl Nekora {
                             .left(px(12.))
                             .top(px((row_height - 22. * scale) / 2.))
                             .h(rems(22. / 16.))
-                            .w(px(label_width))
+                            .w(px(LABEL_WIDTH))
                             .px(px(7.))
                             .gap(rems(5. / 16.))
                             .rounded(px(4.))
                             .bg(rgba((color << 8) | 0x35))
                             .when(expanded, |s| {
                                 s.w_auto()
-                                    .min_w(px(label_width))
+                                    .min_w(px(LABEL_WIDTH))
                                     .max_w(px(label_max_width))
                                     .bg(rgb(BG).blend(rgba((color << 8) | 0x70)))
                                     .shadow_sm()
@@ -673,9 +698,32 @@ impl Nekora {
                             .when_some(label, |s, name| {
                                 s.child(div().truncate().text_size(rems(11. / 16.)).child(name))
                             })
-                            .children(branch_indices.iter().map(|&branch_index| {
-                                self.graph_branch_label(tab, branch_index, &branch_selection, cx)
-                            }))
+                            .when_some(primary_branch, |s, index| {
+                                let hidden_count = branch_indices.len() - 1;
+                                let branch =
+                                    self.graph_branch_label(tab, index, &branch_selection, cx);
+                                if hidden_count == 0 {
+                                    let name: SharedString =
+                                        repo.branches[index].name.clone().into();
+                                    return s.child(branch.tooltip(move |_, cx| {
+                                        cx.new(|_| ToolbarHint(name.clone())).into()
+                                    }));
+                                }
+                                let owner = cx.weak_entity();
+                                let selection = branch_selection.clone();
+                                s.child(
+                                    branch
+                                        .child(muted(format!("+{hidden_count}")).flex_none())
+                                        .hoverable_tooltip(move |_, cx| {
+                                            cx.new(|_| BranchList {
+                                                owner: owner.clone(),
+                                                tab_id: id,
+                                                selection: selection.clone(),
+                                            })
+                                            .into()
+                                        }),
+                                )
+                            })
                             .when(
                                 branch_indices.is_empty()
                                     && (worktrees.is_none() || is_stash || is_tag),
@@ -775,9 +823,9 @@ impl Nekora {
                     .child(
                         div()
                             .absolute()
-                            .left(px(extra_width + GRAPH_LEFT))
+                            .left(px(GRAPH_LEFT))
                             .top_0()
-                            .w(px(graph_width - extra_width - GRAPH_LEFT))
+                            .w(px(graph_width - GRAPH_LEFT))
                             .h_full()
                             .overflow_hidden()
                             .child(
@@ -836,7 +884,6 @@ impl Nekora {
         let indices = tab.history_indices.clone();
         let count = indices.len();
         let graph_width = tab.graph_width();
-        let base_width = graph_width - tab.graph.extra_label_width;
         let tab_id = tab.id;
         let content = div()
             .id(("history-horizontal", tab.id))
@@ -912,7 +959,6 @@ impl Nekora {
                                             let width = initial_graph_width(
                                                 lanes,
                                                 f32::from(tab.history_x.bounds().size.width),
-                                                tab.graph.extra_label_width,
                                             );
                                             cx.defer_in(window, move |this, _, cx| {
                                                 if let Some(tab) =
@@ -975,8 +1021,11 @@ impl Nekora {
                                         }
                                         this.graph_resize = None;
                                     } else {
-                                        this.graph_resize =
-                                            Some((tab_id, f32::from(event.position.x), base_width));
+                                        this.graph_resize = Some((
+                                            tab_id,
+                                            f32::from(event.position.x),
+                                            graph_width,
+                                        ));
                                     }
                                     cx.notify();
                                 }),
