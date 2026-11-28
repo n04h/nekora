@@ -29,6 +29,23 @@ impl AssetSource for Assets {
             .collect())
     }
 }
+fn bind_keys(cx: &mut App) {
+    input::bind_keys(cx);
+    cx.bind_keys([
+        KeyBinding::new("tab", ui::FocusNext, None),
+        KeyBinding::new("shift-tab", ui::FocusPrevious, None),
+        KeyBinding::new("escape", ui::Escape, None),
+        KeyBinding::new("cmd-,", ui::OpenSettings, None),
+        KeyBinding::new("cmd-o", ui::OpenRepository, None),
+        KeyBinding::new("cmd-r", ui::Refresh, None),
+        KeyBinding::new("cmd-b", ui::ToggleSidebar, None),
+        KeyBinding::new("cmd-f", ui::Search, None),
+        KeyBinding::new("cmd-1", ui::GoHome, None),
+        KeyBinding::new("cmd-w", ui::CloseTab, None),
+        KeyBinding::new("cmd-q", ui::Quit, None),
+    ]);
+}
+
 fn main() {
     let mut session = true;
     let paths: Vec<PathBuf> = std::env::args()
@@ -46,20 +63,7 @@ fn main() {
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
-            input::bind_keys(cx);
-            cx.bind_keys([
-                KeyBinding::new("tab", ui::FocusNext, None),
-                KeyBinding::new("shift-tab", ui::FocusPrevious, None),
-                KeyBinding::new("escape", ui::Escape, None),
-                KeyBinding::new("cmd-,", ui::OpenSettings, None),
-                KeyBinding::new("cmd-o", ui::OpenRepository, None),
-                KeyBinding::new("cmd-r", ui::Refresh, None),
-                KeyBinding::new("cmd-b", ui::ToggleSidebar, None),
-                KeyBinding::new("cmd-f", ui::Search, None),
-                KeyBinding::new("cmd-1", ui::GoHome, None),
-                KeyBinding::new("cmd-w", ui::CloseTab, None),
-                KeyBinding::new("cmd-q", ui::Quit, None),
-            ]);
+            bind_keys(cx);
             cx.on_action(|_: &ui::Quit, cx| cx.quit());
             #[cfg(feature = "sparkle")]
             {

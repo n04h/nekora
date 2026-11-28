@@ -1,0 +1,142 @@
+use super::*;
+
+#[gpui::test]
+fn stash_and_pop_restore_untracked_and_staged_files(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    fs::write(path.join("note.txt"), "index\n").unwrap();
+    git(path, &["add", "note.txt"]);
+    fs::write(path.join("new.txt"), "untracked\n").unwrap();
+    let before = git(path, &["status", "--porcelain"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("stash");
+    assert_eq!(git(path, &["status", "--porcelain"]), "");
+    assert!(!git(path, &["stash", "list"]).is_empty());
+    ui.click("pop");
+    assert_eq!(git(path, &["stash", "list"]), "");
+    assert_eq!(git(path, &["status", "--porcelain"]), before);
+    assert_eq!(
+        fs::read_to_string(path.join("new.txt")).unwrap(),
+        "untracked\n"
+    );
+}
+
+#[gpui::test]
+fn fetch_pull_and_push_against_a_local_remote(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let remote = tempfile::tempdir().unwrap();
+    let peer = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    let origin = remote.path().to_str().unwrap();
+    git(path, &["remote", "add", "origin", origin]);
+    git(path, &["push", "-u", "origin", "main"]);
+    git(peer.path(), &["clone", origin, "."]);
+    git(
+        peer.path(),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "remote change",
+        ],
+    );
+    git(peer.path(), &["push"]);
+    let advanced = git(peer.path(), &["rev-parse", "HEAD"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("fetch");
+    assert_eq!(git(path, &["rev-parse", "origin/main"]), advanced);
+    assert_ne!(git(path, &["rev-parse", "HEAD"]), advanced);
+    ui.click("pull");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), advanced);
+    git(path, &["commit", "--allow-empty", "-m", "local change"]);
+    ui.cx.simulate_keystrokes("cmd-r");
+    ui.ready();
+    ui.click("push");
+    assert_eq!(
+        git(remote.path(), &["rev-parse", "main"]),
+        git(path, &["rev-parse", "HEAD"])
+    );
+}
+
+#[gpui::test]
+fn branch_tree_cherry_pick_checkout_and_delete(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["switch", "-c", "feature/one"]);
+    fs::write(path.join("feature.txt"), "feature\n").unwrap();
+    git(path, &["add", "feature.txt"]);
+    git(path, &["commit", "-m", "feature commit"]);
+    git(path, &["switch", "main"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("branch-tree-1-false-feature");
+    ui.context_menu("branch-tree-1-false-feature/one");
+    ui.click("git-action-1");
+    assert_eq!(git(path, &["show", "HEAD:feature.txt"]), "feature");
+    assert_eq!(git(path, &["branch", "--show-current"]), "main");
+    ui.context_menu("branch-tree-1-false-feature/one");
+    ui.click("git-action-0");
+    assert_eq!(git(path, &["branch", "--show-current"]), "feature/one");
+    ui.context_menu("branch-tree-1-false-main");
+    ui.click("git-action-0");
+    // A merged branch can be removed only after confirmation.
+    git(path, &["branch", "merged", "HEAD"]);
+    ui.cx.simulate_keystrokes("cmd-r");
+    ui.ready();
+    ui.context_menu("branch-tree-1-false-merged");
+    ui.click("delete-branch-false-merged");
+    assert_eq!(git(path, &["branch", "--list", "merged"]).trim(), "merged");
+    ui.click("confirm-delete-branch");
+    assert_eq!(git(path, &["branch", "--list", "merged"]), "");
+}
+
+#[gpui::test]
+fn worktree_open_lock_detach_and_remove(cx: &mut TestAppContext) {
+    let dir = repository();
+    let parent = tempfile::tempdir().unwrap();
+    let checkout = parent.path().join("linked");
+    let path = dir.path();
+    git(
+        path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.context_menu("worktree-1");
+    ui.click("open-worktree");
+    assert!(
+        ui.read(
+            |app| app.tabs.len() == 2 && git::same_path(&app.current().unwrap().path, &checkout)
+        )
+    );
+    ui.cx.simulate_keystrokes("cmd-w");
+    ui.ready();
+    ui.context_menu("worktree-1");
+    ui.click("worktree-action-1");
+    assert!(git(path, &["worktree", "list", "--porcelain"]).contains("locked"));
+    ui.context_menu("worktree-1");
+    ui.click("worktree-action-1");
+    assert!(!git(path, &["worktree", "list", "--porcelain"]).contains("locked"));
+    ui.context_menu("worktree-1");
+    ui.click("worktree-action-0");
+    ui.click("confirm-worktree-action");
+    assert_eq!(git(&checkout, &["branch", "--show-current"]), "");
+    ui.context_menu("worktree-1");
+    ui.click("worktree-action-2");
+    ui.click("confirm-worktree-action");
+    assert!(!checkout.exists());
+    assert_eq!(git(path, &["branch", "--list", "linked"]).trim(), "linked");
+}

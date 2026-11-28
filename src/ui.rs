@@ -192,9 +192,13 @@ fn muted(text: impl Into<SharedString>) -> Div {
         .text_color(rgb(MUTED))
         .child(text.into())
 }
+// GPUI's test window resolves these selectors after layout.
+fn identified(element: Div, id: impl Into<ElementId>) -> Stateful<Div> {
+    let id = id.into();
+    element.debug_selector(|| id.to_string()).id(id)
+}
 fn button(id: impl Into<ElementId>, label: &str, name: &str) -> Stateful<Div> {
-    row()
-        .id(id)
+    identified(row(), id)
         .tab_index(0)
         .border_1()
         .border_color(gpui::transparent_black())
@@ -210,8 +214,7 @@ fn button(id: impl Into<ElementId>, label: &str, name: &str) -> Stateful<Div> {
         .when(!label.is_empty(), |s| s.child(label.to_owned()))
 }
 fn primary(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
-    row()
-        .id(id)
+    identified(row(), id)
         .tab_index(0)
         .border_1()
         .border_color(gpui::transparent_black())
@@ -464,6 +467,7 @@ impl Nekora {
     }
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.git_action_menu = None;
+        self.restore_focus = true;
         let path = path.canonicalize().unwrap_or(path);
         if let Some(t) = self.tabs.iter().find(|t| t.path == path) {
             self.active = Some(t.id);
@@ -1320,11 +1324,7 @@ impl Nekora {
                 } else {
                     entry.path.clone().into()
                 };
-                row()
-                    .id(SharedString::from(format!(
-                        "branch-tree-{id}-{remote}-{}",
-                        entry.path
-                    )))
+                identified(row(), SharedString::from(format!("branch-tree-{id}-{remote}-{}", entry.path)))
                     .h(rems(28. / 16.))
                     .pl(px(18. + entry.depth as f32 * 12.))
                     .pr(px(8.))
@@ -1483,8 +1483,7 @@ impl Nekora {
                         })
                         .children(repo.stashes.iter().enumerate().map(|(i, stash)| {
                             let oid = stash.oid.clone();
-                            row()
-                                .id(("stash", i))
+                            identified(row(), ("stash", i))
                                 .min_h(rems(44. / 16.))
                                 .flex_none()
                                 .pl(px(18.))
@@ -1520,8 +1519,7 @@ impl Nekora {
                             let path = wt.path.clone();
                             let target = wt.clone();
                             let current = wt.path == repo.path;
-                            row()
-                                .id(("worktree", i))
+                            identified(row(), ("worktree", i))
                                 .min_h(rems(62. / 16.))
                                 .flex_none()
                                 .pl(px(18.))
@@ -1798,8 +1796,7 @@ impl Nekora {
                 [(FileView::List, "リスト"), (FileView::Tree, "ツリー")]
                     .into_iter()
                     .map(|(view, label)| {
-                        row()
-                            .id(label)
+                        identified(row(), label)
                             .tab_index(0)
                             .h(rems(24. / 16.))
                             .px(px(7.))
@@ -1901,10 +1898,10 @@ impl Nekora {
             };
             let file = &detail.files[index];
             let path = file.path.clone();
-            base.id(SharedString::from(format!(
-                "inspector-file-{id}-{}-{index}",
-                group.key()
-            )))
+            identified(
+                base,
+                SharedString::from(format!("inspector-file-{id}-{}-{index}", group.key())),
+            )
             .tab_index(0)
             .border_1()
             .border_color(gpui::transparent_black())
@@ -2017,8 +2014,7 @@ impl Nekora {
                             .child("コミットメッセージ"),
                     )
                     .child(
-                        div()
-                            .id("commit-draft-scroll")
+                        identified(div(), "commit-draft-scroll")
                             .max_h(rems(132. / 16.))
                             .overflow_y_scroll()
                             .p(px(8.))
@@ -2579,3 +2575,6 @@ impl Render for Nekora {
             .when(self.settings_open, |s| s.child(self.settings(cx)))
     }
 }
+
+#[cfg(test)]
+mod workflow_tests;

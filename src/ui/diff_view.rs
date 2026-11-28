@@ -165,8 +165,7 @@ impl Nekora {
                                 .into_iter()
                                 .filter(|m| *m != DiffMode::Image || image_file)
                                 .map(|choice| {
-                                    row()
-                                        .id(choice.label())
+                                    super::identified(row(), choice.label())
                                         .tab_index(0)
                                         .h(rems(28. / 16.))
                                         .px(px(14.))

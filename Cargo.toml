@@ -19,6 +19,9 @@ rust-embed = { version = "8", features = ["debug-embed"] }
 unicode-segmentation = "1"
 tempfile = "3"
 
+[dev-dependencies]
+gpui = { version = "=0.2.2", features = ["test-support"] }
+
 [profile.dev]
 debug = 1
 
