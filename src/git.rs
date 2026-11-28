@@ -1090,11 +1090,8 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
         Operation::Pull => text(path, &["pull", "--ff-only"]),
         Operation::Push => text(path, &["push"]),
         Operation::Checkout(name) => text(path, &["switch", "--", name]),
-        Operation::CheckoutRemote(name) => text(
-            path,
-            &["switch", "--track", "--", &format!("refs/remotes/{name}")],
-        ),
-        Operation::UpdateLocalFromRemote(name) => update_local_from_remote(path, name),
+        Operation::CheckoutRemote(name) => checkout_remote(path, name, false),
+        Operation::UpdateLocalFromRemote(name) => checkout_remote(path, name, true),
         Operation::DeleteBranch {
             name,
             remote,
@@ -1226,11 +1223,13 @@ fn remote_branch_parts<'a>(path: &Path, name: &'a str) -> Result<(&'a str, &'a s
         .context("対応するリモートが見つかりません")
 }
 
-fn update_local_from_remote(path: &Path, name: &str) -> Result<String> {
-    ensure_no_git_operation(
-        path,
-        "進行中のGit操作を完了してからブランチを更新してください",
-    )?;
+fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
+    if update {
+        ensure_no_git_operation(
+            path,
+            "進行中のGit操作を完了してからブランチを更新してください",
+        )?;
+    }
     let (remote, branch) = remote_branch_parts(path, name)?;
     let remote_ref = format!("refs/remotes/{name}");
     text(path, &["check-ref-format", &format!("refs/heads/{branch}")])?;
@@ -1249,40 +1248,41 @@ fn update_local_from_remote(path: &Path, name: &str) -> Result<String> {
             "refs/heads",
         ],
     )?)?;
-    let branches: Vec<_> = branches
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .collect();
-    let tracked: Vec<_> = branches
-        .iter()
-        .filter(|(_, upstream)| *upstream == remote_ref)
-        .collect();
-    if tracked.len() > 1 {
-        bail!("このリモートを追跡するローカルブランチが複数あります。追跡設定を確認してください");
-    }
+    let branches = branches.lines().filter_map(|line| line.split_once('\t'));
     let default_ref = format!("refs/heads/{branch}");
-    let local_ref = tracked
-        .first()
-        .map(|(name, _)| *name)
-        .unwrap_or(&default_ref);
-    let existing = branches.iter().find(|(name, _)| *name == local_ref);
+    let existing = if let Some(same_name) = branches.clone().find(|(name, _)| *name == default_ref)
+    {
+        Some(same_name)
+    } else {
+        let mut tracked = branches.filter(|(_, upstream)| *upstream == remote_ref);
+        let candidate = tracked.next();
+        if tracked.next().is_some() {
+            bail!(
+                "このリモートを追跡するローカルブランチが複数あります。追跡設定を確認してください"
+            );
+        }
+        candidate
+    };
+    let local_ref = existing.map_or(default_ref.as_str(), |(name, _)| name);
     if let Some((_, upstream)) = existing
         && !upstream.is_empty()
-        && *upstream != remote_ref
+        && upstream != remote_ref
     {
         bail!("同名のローカルブランチは別のリモートを追跡しています。追跡先を確認してください");
     }
-    // Fetch only the selected branch; a forced remote update never forces the local branch.
-    text(
-        path,
-        &[
-            "fetch",
-            "--no-tags",
-            "--",
-            remote,
-            &format!("+refs/heads/{branch}:{remote_ref}"),
-        ],
-    )?;
+    if update {
+        // Fetch only the selected branch; a forced remote update never forces the local branch.
+        text(
+            path,
+            &[
+                "fetch",
+                "--no-tags",
+                "--",
+                remote,
+                &format!("+refs/heads/{branch}:{remote_ref}"),
+            ],
+        )?;
+    }
     let target = resolve_commit(path, &remote_ref)?;
     let local_name = local_ref
         .strip_prefix("refs/heads/")
@@ -1293,23 +1293,27 @@ fn update_local_from_remote(path: &Path, name: &str) -> Result<String> {
             &["switch", "-c", local_name, "--track", "--", &remote_ref],
         )?;
     } else {
-        let local = resolve_commit(path, local_ref)?;
-        let ancestor = |a: &str, b: &str| -> Result<bool> {
-            let output = command(path, &["merge-base", "--is-ancestor", a, b]).output()?;
-            match output.status.code() {
-                Some(0) => Ok(true),
-                Some(1) => Ok(false),
-                _ => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+        if update {
+            let local = resolve_commit(path, local_ref)?;
+            let ancestor = |a: &str, b: &str| -> Result<bool> {
+                let output = command(path, &["merge-base", "--is-ancestor", a, b]).output()?;
+                match output.status.code() {
+                    Some(0) => Ok(true),
+                    Some(1) => Ok(false),
+                    _ => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+                }
+            };
+            if !ancestor(&local, &target)? && !ancestor(&target, &local)? {
+                bail!(
+                    "ローカルとリモートの履歴が分岐しています。上書きせず更新を中止しました。マージまたはrebaseで統合してください"
+                );
             }
-        };
-        if !ancestor(&local, &target)? && !ancestor(&target, &local)? {
-            bail!(
-                "ローカルとリモートの履歴が分岐しています。上書きせず更新を中止しました。マージまたはrebaseで統合してください"
-            );
         }
         text(path, &["switch", "--", local_name])?;
         // Git protects staged/working changes and branches checked out in other worktrees.
-        text(path, &["merge", "--ff-only", "--no-edit", &target])?;
+        if update {
+            text(path, &["merge", "--ff-only", "--no-edit", &target])?;
+        }
         if existing.is_some_and(|(_, upstream)| upstream.is_empty()) {
             text(
                 path,
@@ -1322,7 +1326,11 @@ fn update_local_from_remote(path: &Path, name: &str) -> Result<String> {
             )?;
         }
     }
-    Ok(format!("{local_name} を {name} から更新しました"))
+    if update {
+        Ok(format!("{local_name} を {name} から更新しました"))
+    } else {
+        Ok(format!("{local_name} に切り替えました"))
+    }
 }
 
 fn delete_branch(path: &Path, name: &str, remote: bool, expected_oid: &str) -> Result<String> {

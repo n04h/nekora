@@ -868,6 +868,60 @@ fn remote_update_fixture() -> (tempfile::TempDir, tempfile::TempDir, tempfile::T
 }
 
 #[test]
+fn remote_checkout_prefers_the_same_name_over_other_tracking_branches() {
+    let (_server, seed, client) = remote_update_fixture();
+    let p = client.path();
+    let remote = "origin/feature/ui";
+    let base = resolve_commit(p, remote).unwrap();
+    run(p, &["branch", "--track", "alias", remote]).unwrap();
+    run(p, &["branch", "--no-track", "feature/ui", remote]).unwrap();
+    commit(seed.path(), "next", "new", "advance remote");
+    run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
+
+    operate(p, &Operation::CheckoutRemote(remote.into())).unwrap();
+    assert_eq!(
+        text(p, &["branch", "--show-current"]).unwrap(),
+        "feature/ui"
+    );
+    assert_eq!(
+        text(p, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap(),
+        remote
+    );
+    assert_eq!(resolve_commit(p, remote).unwrap(), base);
+    run(p, &["switch", "main"]).unwrap();
+
+    operate(p, &Operation::UpdateLocalFromRemote(remote.into())).unwrap();
+    assert_eq!(
+        text(p, &["branch", "--show-current"]).unwrap(),
+        "feature/ui"
+    );
+    assert_eq!(
+        resolve_commit(p, "HEAD").unwrap(),
+        resolve_commit(seed.path(), "HEAD").unwrap()
+    );
+    assert_eq!(resolve_commit(p, "alias").unwrap(), base);
+}
+
+#[test]
+fn remote_checkout_without_the_same_name_requires_a_unique_tracking_branch() {
+    let (_server, _seed, client) = remote_update_fixture();
+    let p = client.path();
+    let remote = "origin/feature/ui";
+    run(p, &["branch", "--track", "alias", remote]).unwrap();
+    run(p, &["branch", "--track", "second", remote]).unwrap();
+    for op in [
+        Operation::CheckoutRemote(remote.into()),
+        Operation::UpdateLocalFromRemote(remote.into()),
+    ] {
+        assert!(operate(p, &op).unwrap_err().to_string().contains("複数"));
+        assert_eq!(text(p, &["branch", "--show-current"]).unwrap(), "main");
+    }
+    run(p, &["branch", "-d", "second"]).unwrap();
+    operate(p, &Operation::CheckoutRemote(remote.into())).unwrap();
+    assert_eq!(text(p, &["branch", "--show-current"]).unwrap(), "alias");
+}
+
+#[test]
 fn remote_double_click_creates_fetches_and_fast_forwards_tracking_branch() {
     let (_server, seed, client) = remote_update_fixture();
     let p = client.path();

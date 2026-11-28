@@ -402,7 +402,7 @@ impl Nekora {
             .is_some_and(|c| c.parents.len() > 1);
         let (checkout_label, checkout, current) = match &menu.branch {
             Some((name, true)) => (
-                "Checkout（追跡ブランチを作成）",
+                "Checkout（ローカルブランチに切り替え）",
                 Operation::CheckoutRemote(name.clone()),
                 false,
             ),
