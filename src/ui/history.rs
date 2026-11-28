@@ -1,6 +1,6 @@
 use super::{
-    BG, CONTROL, LINE, MINT, MUTED, Nekora, PANEL, TEXT, Tab, ToolbarHint, column, icon, initials,
-    muted, row,
+    BAR, BG, CONTROL, LINE, MINT, MUTED, Nekora, PANEL, SECOND, TEXT, Tab, ToolbarHint, column,
+    icon, initials, muted, row,
 };
 use crate::{
     git::{self, Operation, Repository, Selection},
@@ -161,6 +161,12 @@ fn paint_graph_edge(
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BranchLabelStyle {
+    Graph,
+    List,
+}
+
 struct BranchList {
     owner: WeakEntity<Nekora>,
     tab_id: usize,
@@ -183,29 +189,33 @@ impl Render for BranchList {
                 let Some(branches) = tab.graph.branches.get(oid) else {
                     return div().into_any_element();
                 };
-                column()
+                let list = column()
                     .id("graph-branch-list")
                     .occlude()
                     .text_color(rgb(TEXT))
-                    .p(px(4.))
-                    .gap(px(2.))
-                    .rounded(px(5.))
-                    .bg(rgb(PANEL))
+                    .p(px(5.))
+                    .gap(px(1.))
+                    .rounded(px(7.))
+                    .bg(rgb(BAR))
                     .border_1()
                     .border_color(rgb(LINE))
                     .shadow_md()
-                    .min_w(px(LABEL_WIDTH))
+                    .min_w(rems(184. / 16.))
                     .max_w(window.viewport_size().width * 0.8)
                     .max_h(window.viewport_size().height * 0.5)
                     .overflow_y_scroll()
                     .children(branches.iter().map(|&index| {
-                        app.graph_branch_label(tab, index, &self.selection, cx)
-                            .flex_none()
-                            .h(rems(24. / 16.))
-                            .px(px(6.))
-                            .cursor_pointer()
-                    }))
-                    .into_any_element()
+                        app.graph_branch_label(
+                            tab,
+                            index,
+                            &self.selection,
+                            BranchLabelStyle::List,
+                            cx,
+                        )
+                    }));
+                // The native tooltip can flip above the pointer. Keep the chip visible
+                // and the path into the list hoverable on either side.
+                div().py(rems(22. / 16.)).child(list).into_any_element()
             })
             .unwrap_or_else(|_| div().into_any_element())
     }
@@ -448,6 +458,7 @@ impl Nekora {
         tab: &Tab,
         index: usize,
         selection: &Selection,
+        style: BranchLabelStyle,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let repo = tab.repo.as_ref().unwrap();
@@ -467,12 +478,59 @@ impl Nekora {
         };
         let click_selection = selection.clone();
         let menu_selection = selection.clone();
-        row().id(("graph-branch", index))
-            .flex_grow().min_w_0().gap(rems(4. / 16.)).h_full()
-            .rounded(px(3.)).hover(|s| s.bg(rgb(CONTROL)))
-            .child(icon(if remote { "cloud" } else { "monitor" }).size(rems(11. / 16.)))
-            .when(current, |s| s.child(div().flex_none().text_color(rgb(MINT)).child("✓")))
-            .child(div().truncate().text_size(rems(11. / 16.)).child(name.clone()))
+        let in_list = style == BranchLabelStyle::List;
+        let symbol = if current {
+            "circle-check"
+        } else if remote {
+            "cloud"
+        } else {
+            "monitor"
+        };
+        let label = row()
+            .id(("graph-branch", index))
+            .min_w_0()
+            .cursor_pointer()
+            .when_else(
+                in_list,
+                |s| {
+                    s.flex_none()
+                        .h(rems(29. / 16.))
+                        .px(rems(8. / 16.))
+                        .gap(rems(8. / 16.))
+                        .rounded(px(4.))
+                        .when(current, |s| s.bg(rgba((MINT << 8) | 0x12)))
+                        .hover(|s| s.bg(rgb(CONTROL)))
+                },
+                |s| s.flex_grow().h_full().gap(rems(4. / 16.)),
+            )
+            .child(
+                icon(symbol)
+                    .size(rems(if in_list { 13. } else { 12. } / 16.))
+                    .when(current, |s| s.text_color(rgb(MINT))),
+            )
+            .child(
+                div()
+                    .flex_grow()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(rems(if in_list { 12. } else { 11. } / 16.))
+                    .when(current, |s| s.font_weight(FontWeight::SEMIBOLD))
+                    .child(name.clone()),
+            )
+            .when(in_list, |s| {
+                s.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(SECOND))
+                        .text_size(rems(10. / 16.))
+                        .child(if remote {
+                            "リモート"
+                        } else {
+                            "ローカル"
+                        }),
+                )
+            });
+        label
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 if let Some(action) = &action
@@ -700,8 +758,13 @@ impl Nekora {
                             })
                             .when_some(primary_branch, |s, index| {
                                 let hidden_count = branch_indices.len() - 1;
-                                let branch =
-                                    self.graph_branch_label(tab, index, &branch_selection, cx);
+                                let branch = self.graph_branch_label(
+                                    tab,
+                                    index,
+                                    &branch_selection,
+                                    BranchLabelStyle::Graph,
+                                    cx,
+                                );
                                 if hidden_count == 0 {
                                     let name: SharedString =
                                         repo.branches[index].name.clone().into();
@@ -713,7 +776,16 @@ impl Nekora {
                                 let selection = branch_selection.clone();
                                 s.child(
                                     branch
-                                        .child(muted(format!("+{hidden_count}")).flex_none())
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(4.))
+                                                .rounded(px(4.))
+                                                .bg(rgba(0xffffff16))
+                                                .text_color(rgb(TEXT))
+                                                .text_size(rems(10. / 16.))
+                                                .child(format!("+{hidden_count}")),
+                                        )
                                         .hoverable_tooltip(move |_, cx| {
                                             cx.new(|_| BranchList {
                                                 owner: owner.clone(),
