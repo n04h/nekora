@@ -124,6 +124,32 @@ struct GitActionMenu {
     worktree: Option<git::Worktree>,
 }
 
+struct Notice {
+    message: String,
+    error: bool,
+    // Replacing or closing the notice drops the task and cancels its timer.
+    _dismiss: Task<()>,
+}
+
+impl Notice {
+    fn new(message: String, error: bool, cx: &mut Context<Nekora>) -> Self {
+        let duration = Duration::from_secs(if error { 8 } else { 4 });
+        let timer = cx.background_executor().timer(duration);
+        let dismiss = cx.spawn(async move |app, cx| {
+            timer.await;
+            let _ = app.update(cx, |app, cx| {
+                app.notice = None;
+                cx.notify();
+            });
+        });
+        Self {
+            message,
+            error,
+            _dismiss: dismiss,
+        }
+    }
+}
+
 pub struct Nekora {
     tabs: Vec<Tab>,
     active: Option<usize>,
@@ -137,7 +163,7 @@ pub struct Nekora {
     query: String,
     sidebar: bool,
     collapsed: HashSet<String>,
-    notice: Option<(String, bool)>,
+    notice: Option<Notice>,
     branch_menu: bool,
     git_action_menu: Option<GitActionMenu>,
     settings_open: bool,
@@ -384,9 +410,9 @@ impl Nekora {
             }
         })
         .detach();
-        cx.on_app_quit(|this, _| {
+        cx.on_app_quit(|this, cx| {
             if this.draft_save.is_some() {
-                this.save();
+                this.save(cx);
             }
             std::future::ready(())
         })
@@ -417,7 +443,7 @@ impl Nekora {
         let id = self.active?;
         self.tabs.iter().find(|t| t.id == id)
     }
-    fn save(&mut self) {
+    fn save(&mut self, cx: &mut Context<Self>) {
         if !self.session_enabled {
             return;
         }
@@ -429,7 +455,11 @@ impl Nekora {
             .map(|t| t.path.clone())
             .collect();
         if let Err(e) = self.session.save() {
-            self.notice = Some((format!("セッションを保存できません: {e}"), true));
+            self.notice = Some(Notice::new(
+                format!("セッションを保存できません: {e}"),
+                true,
+                cx,
+            ));
         }
     }
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -463,7 +493,7 @@ impl Nekora {
                     this.draft_save = Some(cx.spawn(async move |weak, cx| {
                         Timer::after(Duration::from_millis(500)).await;
                         let _ = weak.update(cx, |this, cx| {
-                            this.save();
+                            this.save(cx);
                             cx.notify();
                         });
                     }));
@@ -758,7 +788,7 @@ impl Nekora {
             if target_open.is_some_and(|tab| tab.busy || tab.loading)
                 || (matches!(action, git::WorktreeAction::Remove) && target_open.is_some())
             {
-                self.notice = Some(("対象のWorktreeを開いているタブの操作を終え、削除する場合はそのタブを閉じてください".into(), true));
+                self.notice = Some(Notice::new("対象のWorktreeを開いているタブの操作を終え、削除する場合はそのタブを閉じてください".into(), true, cx));
                 cx.notify();
                 return;
             }
@@ -770,9 +800,10 @@ impl Nekora {
             if matches!(op, Operation::Fetch | Operation::Pull | Operation::Push)
                 && tab.repo.as_ref().is_some_and(|r| r.remotes.is_empty())
             {
-                self.notice = Some((
+                self.notice = Some(Notice::new(
                     "リモートが未設定です。Gitでoriginなどのリモートを設定してください。".into(),
                     true,
+                    cx,
                 ));
                 cx.notify();
                 return;
@@ -781,7 +812,7 @@ impl Nekora {
             #[cfg(feature = "sparkle")]
             crate::updater::git_busy(true);
             if !op.is_staging() {
-                self.notice = Some((
+                self.notice = Some(Notice::new(
                     match &op {
                         Operation::UpdateLocalFromRemote(name) => {
                             format!("{name} からFetchしてローカルブランチを更新中…")
@@ -789,6 +820,7 @@ impl Nekora {
                         _ => "Gitを実行中…".into(),
                     },
                     false,
+                    cx,
                 ));
             }
             let (path, tx) = (tab.path.clone(), self.tx.clone());
@@ -841,7 +873,7 @@ impl Nekora {
             }
         }
         self.search.update(cx, |_, cx| cx.notify());
-        self.save();
+        self.save(cx);
         cx.notify();
     }
 
@@ -948,7 +980,11 @@ impl Nekora {
     fn close_id(&mut self, id: usize, cx: &mut Context<Self>) {
         self.git_action_menu = None;
         if self.tabs.iter().any(|t| t.id == id && t.busy) {
-            self.notice = Some(("Git操作が終わってからタブを閉じてください".into(), false));
+            self.notice = Some(Notice::new(
+                "Git操作が終わってからタブを閉じてください".into(),
+                false,
+                cx,
+            ));
             cx.notify();
             return;
         }
@@ -961,7 +997,7 @@ impl Nekora {
         if self.active == Some(id) {
             self.active = self.tabs.get(index.saturating_sub(1)).map(|t| t.id);
         }
-        self.save();
+        self.save(cx);
         cx.notify();
     }
     fn chrome(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1539,7 +1575,7 @@ impl Nekora {
                                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                                     if !matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Left && e.up.click_count == 2) { return; }
                                     if path.is_dir() { this.open(path.clone(), cx); }
-                                    else { this.notice = Some(("Worktreeのフォルダがありません。右クリックから登録を削除できます".into(), true)); cx.notify(); }
+                                    else { this.notice = Some(Notice::new("Worktreeのフォルダがありません。右クリックから登録を削除できます".into(), true, cx)); cx.notify(); }
                                 }))
                                 .on_mouse_down(
                                     MouseButton::Right,
@@ -1570,7 +1606,7 @@ impl Nekora {
         self.graph_resize = None;
         self.history_scroll_drag = None;
         if self.panel_resize.take().is_some() {
-            self.save();
+            self.save(cx);
             cx.notify();
         }
     }
@@ -1643,7 +1679,7 @@ impl Nekora {
                                 this.session.panels.inspector = PanelWidths::default().inspector
                             }
                         }
-                        this.save();
+                        this.save(cx);
                     } else {
                         // Freeze the other visible panel at its current size during this drag.
                         let widths = this.panel_widths(window);
@@ -1781,7 +1817,7 @@ impl Nekora {
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.session.file_view = view;
-                                this.save();
+                                this.save(cx);
                                 cx.notify();
                             }))
                     }),
@@ -2509,7 +2545,7 @@ impl Render for Nekora {
                     ),
             )
             .when(self.branch_menu, |s| s.child(self.branch_popup(cx)))
-            .when_some(self.notice.clone(), |s, (message, error)| {
+            .when_some(self.notice.as_ref(), |s, notice| {
                 s.child(
                     row()
                         .absolute()
@@ -2518,12 +2554,17 @@ impl Render for Nekora {
                         .max_w(px(640.))
                         .p(px(14.))
                         .gap(rems(12. / 16.))
-                        .bg(rgb(if error { 0x422e32 } else { 0x30443b }))
+                        .bg(rgb(if notice.error { 0x422e32 } else { 0x30443b }))
                         .border_1()
-                        .border_color(rgb(if error { 0x87595f } else { 0x638b79 }))
+                        .border_color(rgb(if notice.error { 0x87595f } else { 0x638b79 }))
                         .rounded(px(8.))
                         .shadow_lg()
-                        .child(div().flex_1().text_size(rems(12. / 16.)).child(message))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(rems(12. / 16.))
+                                .child(notice.message.clone()),
+                        )
                         .child(button("dismiss-notice", "", "x").on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.notice = None;

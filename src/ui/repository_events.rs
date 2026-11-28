@@ -1,4 +1,4 @@
-use super::{DetailRequest, Message, Nekora};
+use super::{DetailRequest, Message, Nekora, Notice};
 use crate::{
     diff,
     git::{self, Detail, Operation, Repository, Selection},
@@ -12,8 +12,10 @@ impl Nekora {
             Message::Detail(id, generation, result) => {
                 self.detail_loaded(id, generation, result, cx)
             }
-            Message::History(id, generation, result) => self.history_loaded(id, generation, result),
-            Message::Patch(id, generation, result) => self.patch_loaded(id, generation, result),
+            Message::History(id, generation, result) => {
+                self.history_loaded(id, generation, result, cx)
+            }
+            Message::Patch(id, generation, result) => self.patch_loaded(id, generation, result, cx),
             Message::Operated(id, op, result) => self.operation_finished(id, op, result, cx),
         }
     }
@@ -37,7 +39,7 @@ impl Nekora {
                     self.tabs[index].patch.release_texture(cx);
                     self.tabs.retain(|t| t.id != id);
                     self.active = Some(existing);
-                    self.save();
+                    self.save(cx);
                     return;
                 }
                 self.session.remember(
@@ -104,13 +106,17 @@ impl Nekora {
                 .unwrap_or(Selection::Working);
                 tab.set_repository(repo);
                 self.load_detail(id, selected, DetailRequest::Reload { background }, cx);
-                self.save();
+                self.save(cx);
             }
             Err(e) => {
                 let tab = &mut self.tabs[index];
                 tab.loading = false;
                 tab.background_reload = false;
-                self.notice = Some((format!("リポジトリを開けませんでした: {e}"), true));
+                self.notice = Some(Notice::new(
+                    format!("リポジトリを開けませんでした: {e}"),
+                    true,
+                    cx,
+                ));
                 if tab.repo.is_none() {
                     self.tabs[index].patch.release_texture(cx);
                     self.tabs.retain(|t| t.id != id);
@@ -187,7 +193,7 @@ impl Nekora {
             }
             Err(e) => {
                 tab.pending_reveal = false;
-                self.notice = Some((e, true));
+                self.notice = Some(Notice::new(e, true, cx));
             }
         }
     }
@@ -197,6 +203,7 @@ impl Nekora {
         id: usize,
         generation: u64,
         result: Result<Vec<git::Commit>, String>,
+        cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self
             .tabs
@@ -216,17 +223,24 @@ impl Nekora {
                     {
                         tab.reveal_commit(&oid);
                     }
-                    self.notice = Some((
+                    self.notice = Some(Notice::new(
                         "選択したコミット周辺の履歴を表示しています。⌘Rで最新へ戻ります。".into(),
                         false,
+                        cx,
                     ));
                 }
-                Err(e) => self.notice = Some((e, true)),
+                Err(e) => self.notice = Some(Notice::new(e, true, cx)),
             }
         }
     }
 
-    fn patch_loaded(&mut self, id: usize, generation: u64, result: Result<diff::Preview, String>) {
+    fn patch_loaded(
+        &mut self,
+        id: usize,
+        generation: u64,
+        result: Result<diff::Preview, String>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
             && tab.patch.complete(generation)
         {
@@ -238,7 +252,7 @@ impl Nekora {
                         tab.split_scroll.scroll_to(offset);
                     }
                 }
-                Err(e) => self.notice = Some((e, true)),
+                Err(e) => self.notice = Some(Notice::new(e, true, cx)),
             }
         }
     }
@@ -286,7 +300,7 @@ impl Nekora {
                             .map(|f| (f.path.clone(), tab.staged));
                     }
                     if !staging {
-                        self.notice = Some((
+                        self.notice = Some(Notice::new(
                             match op {
                                 Operation::Undo(_) => {
                                     "コミットを取り消しました。変更内容はステージに残っています。"
@@ -299,6 +313,7 @@ impl Nekora {
                             }
                             .into(),
                             false,
+                            cx,
                         ));
                     }
                     if let Operation::Commit(message) = &op {
@@ -324,7 +339,7 @@ impl Nekora {
                         tab.patch.invalidate();
                     }
                 }
-                Err(e) => self.notice = Some((e, true)),
+                Err(e) => self.notice = Some(Notice::new(e, true, cx)),
             };
             self.reload(id, cx);
             if let Operation::Worktree { target, .. } = &op {
