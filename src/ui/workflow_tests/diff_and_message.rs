@@ -90,3 +90,59 @@ fn image_preview_tree_and_source_diff(cx: &mut TestAppContext) {
             && !app.current().unwrap().show_diff)
     );
 }
+
+#[gpui::test]
+fn tab_drafts_keep_composed_text_and_refresh_external_changes(cx: &mut TestAppContext) {
+    use gpui::{ClipboardItem, EntityInputHandler};
+
+    let first = repository();
+    let second = repository();
+    for path in [first.path(), second.path()] {
+        fs::write(path.join("note.txt"), "work\n").unwrap();
+    }
+    let mut ui = Workspace::open(cx, &[first.path(), second.path()]);
+    ui.click("commit-draft-scroll");
+    let input = ui.read(|app| app.current().unwrap().commit_input.clone());
+    // Exercise the UTF-16 marked-text callbacks used by macOS IMEs.
+    ui.cx.update(|window, cx| {
+        input.update(cx, |field, cx| {
+            field.replace_and_mark_text_in_range(None, "へんこう", Some(4..4), window, cx);
+            assert_eq!(field.marked_text_range(window, cx), Some(0..4));
+            field.replace_text_in_range(None, "変更", window, cx);
+            assert_eq!(field.marked_text_range(window, cx), None);
+        });
+    });
+    ui.cx.simulate_keystrokes("cmd-a cmd-c");
+    assert_eq!(
+        ui.cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some("変更")
+    );
+    ui.click("tab-1");
+    ui.click("commit-draft-scroll");
+    ui.cx
+        .write_to_clipboard(ClipboardItem::new_string("別の下書き".into()));
+    ui.cx.simulate_keystrokes("cmd-v");
+    ui.click("tab-2");
+    ui.cx.deactivate_window();
+    fs::write(second.path().join("external.txt"), "external\n").unwrap();
+    ui.cx.update(|window, _| window.activate_window());
+    ui.ready();
+    assert!(ui.read(|app| {
+        app.current()
+            .unwrap()
+            .repo
+            .as_ref()
+            .unwrap()
+            .changes
+            .iter()
+            .any(|change| change.path == "external.txt")
+    }));
+    ui.cx.cx.read(|cx| {
+        let view = ui.view.read(cx);
+        assert_eq!(
+            view.tabs[0].commit_input.read(cx).content.as_ref(),
+            "別の下書き"
+        );
+        assert_eq!(view.tabs[1].commit_input.read(cx).content.as_ref(), "変更");
+    });
+}

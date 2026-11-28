@@ -1050,8 +1050,7 @@ impl Nekora {
                                     .to_string_lossy()
                                     .into()
                             });
-                        row()
-                            .id(("tab", id))
+                        identified(row(), ("tab", id))
                             .w(px(220.))
                             .h_full()
                             .flex_none()

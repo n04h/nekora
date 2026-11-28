@@ -23,6 +23,7 @@ fn repository() -> tempfile::TempDir {
         ("user.email", "test@example.invalid"),
         ("core.hooksPath", "/dev/null"),
         ("commit.gpgSign", "false"),
+        ("tag.gpgSign", "false"),
     ] {
         git(path, &["config", key, value]);
     }
