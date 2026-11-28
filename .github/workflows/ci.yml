@@ -81,6 +81,18 @@ jobs:
       - name: Build release app
         run: sh scripts/bundle.sh release
 
+      - name: Run macOS UI tests
+        id: ui-tests
+        run: sh e2e/run.sh -resultBundlePath "$RUNNER_TEMP/NekoraUITests.xcresult"
+
+      - name: Upload failed UI test results
+        if: failure() && steps.ui-tests.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: NekoraUITests-results
+          path: ${{ runner.temp }}/NekoraUITests.xcresult
+          retention-days: 7
+
       - name: Verify and archive app
         run: |
           codesign --verify --deep --strict dist/Nekora.app

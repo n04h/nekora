@@ -100,6 +100,10 @@ cargo test --locked
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 
+# macOSのデスクトップ上で実アプリのUIテストを実行
+sh scripts/bundle.sh debug
+sh e2e/run.sh
+
 # 一時ディレクトリに、実際の分岐・マージ・Stash・Worktreeを作成
 python3 scripts/create-demo.py
 # 表示されたパスを指定
@@ -107,6 +111,8 @@ cargo run --locked -- --no-session /path/printed/by/the/script
 ```
 
 自動テストは一時リポジトリだけを操作し、ルートコミット、日本語と特殊文字のファイル名、ステージと解除、rename、分岐・マージ、Stash、Worktree、ローカルbareリモートへの通信、差分行番号を検証します。
+
+XCUITestは専用のBundle IDでアプリのコピーを起動し、`--no-session` で普段のセッションを保護します。`⌘O` でフォルダ選択画面を開き、`Esc` で閉じるところまで確認します。CIではreleaseビルドで同じテストを実行し、失敗時には結果を `NekoraUITests-results` に保存します。
 
 ## Macアプリとしてまとめる
 
