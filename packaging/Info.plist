@@ -3,7 +3,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleName</key><string>Nekora</string>
 <key>CFBundleDisplayName</key><string>Nekora</string>
-<key>CFBundleIdentifier</key><string>dev.n04h.nekora</string>
+<key>CFBundleIdentifier</key><string>jp.n04h.nekora</string>
 <key>CFBundleExecutable</key><string>Nekora</string>
 <key>CFBundleIconFile</key><string>Nekora.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>

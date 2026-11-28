@@ -28,7 +28,7 @@ class ReleaseTests(unittest.TestCase):
             app = Path(temporary) / "Nekora.app"
             info = app / "Contents/Info.plist"
             info.parent.mkdir(parents=True)
-            original = {"CFBundleIdentifier": "dev.n04h.nekora", "CFBundleIconFile": "Nekora.icns", "LSMinimumSystemVersion": "13.0", "CFBundleVersion": "1"}
+            original = {"CFBundleIdentifier": "jp.n04h.nekora", "CFBundleIconFile": "Nekora.icns", "LSMinimumSystemVersion": "13.0", "CFBundleVersion": "1"}
             info.write_bytes(plistlib.dumps(original))
             release.write_metadata(app, "0.2.0-beta.1", "12.2")
             updated = plistlib.loads(info.read_bytes())
