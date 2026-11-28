@@ -85,12 +85,20 @@ jobs:
         id: ui-tests
         run: sh e2e/run.sh -resultBundlePath "$RUNNER_TEMP/NekoraUITests.xcresult"
 
+      - name: Archive failed UI test results
+        if: failure() && steps.ui-tests.outcome == 'failure'
+        run: |
+          if [ -d "$RUNNER_TEMP/NekoraUITests.xcresult" ]; then
+            ditto -c -k --keepParent "$RUNNER_TEMP/NekoraUITests.xcresult" "$RUNNER_TEMP/NekoraUITests-results.zip"
+          fi
+
       - name: Upload failed UI test results
         if: failure() && steps.ui-tests.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: NekoraUITests-results
-          path: ${{ runner.temp }}/NekoraUITests.xcresult
+          name: NekoraUITests-results.zip
+          path: ${{ runner.temp }}/NekoraUITests-results.zip
+          archive: false
           retention-days: 7
 
       - name: Verify and archive app
