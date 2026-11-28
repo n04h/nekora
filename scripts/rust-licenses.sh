@@ -22,7 +22,7 @@ case "$#:${1:-}" in
 esac
 
 if [ "$(cargo about --version 2>/dev/null)" != "cargo-about $version" ]; then
-  echo "Install cargo-about $version with cargo install --locked cargo-about --version $version." >&2
+  echo "Install cargo-about $version with cargo install --locked cargo-about --version $version --features cli." >&2
   exit 1
 fi
 
