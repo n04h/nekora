@@ -22,7 +22,7 @@
 `Cargo.toml` や `Cargo.lock` を変更したら、次の手順で一覧を再生成し、ライセンス本文と著作権表示を確認して依存関係の変更と一緒にコミットします。
 
 ```sh
-cargo install --locked cargo-about --version 0.9.3
+cargo install --locked cargo-about --version 0.9.3 --features cli
 cargo fetch --locked
 sh scripts/rust-licenses.sh
 sh scripts/rust-licenses.sh --check
