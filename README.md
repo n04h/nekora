@@ -112,7 +112,9 @@ cargo run --locked -- --no-session /path/printed/by/the/script
 
 自動テストは一時リポジトリだけを操作し、ルートコミット、日本語と特殊文字のファイル名、ステージと解除、rename、分岐・マージ、Stash、Worktree、ローカルbareリモートへの通信、差分行番号を検証します。
 
-XCUITestは専用のBundle IDでアプリのコピーを起動し、`--no-session` で普段のセッションを保護します。フォルダ選択のキャンセルと確定、ホームへの移動、履歴検索、外部コミットの再読み込みを検証します。GPUI 0.2.2の独自ボタンはXCUITestの要素ツリーに現れないため、履歴の表示はmacOSのVisionでテスト用コミットの件名を読み取って確認します。CIではreleaseビルドで同じテストを実行し、失敗時には結果を `NekoraUITests-results` に保存します。
+XCUITestは専用のBundle IDでアプリのコピーを起動し、`--no-session` で普段のセッションを保護します。フォルダ選択のキャンセルと確定、ホームへの移動、履歴検索、外部コミットの再読み込み、ステージとコミット、StashとPop、ローカルbareリモートへのFetch・Pull・Pushを検証します。GPUI 0.2.2の独自ボタンはXCUITestの要素ツリーに現れないため、macOSのVisionでウィンドウ内のラベルを見つけて操作し、表示内容と一時リポジトリのGit状態を確認します。CIではreleaseビルドで同じテストを実行し、失敗時には `NekoraUITests-results.zip` を保存します。展開した `.xcresult` をXcodeで開くと、操作ログと画面を確認できます。
+
+GPUIの画面操作テストは `cargo test --locked ui::workflow_tests` で個別に実行できます。コミットとUndo/Redo、差分と画像プレビュー、Stash、タグ・ブランチ・Worktree、Cherry-pickの競合解決、ローカルbareリモートとの送受信、日本語変換・コピー・貼り付け、下書きと外部更新、設定・タブ・スクロール・パネル幅を検証します。
 
 ## Macアプリとしてまとめる
 

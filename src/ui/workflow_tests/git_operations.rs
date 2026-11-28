@@ -1,5 +1,12 @@
 use super::*;
 
+fn bare_repository() -> tempfile::TempDir {
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    git(remote.path(), &["config", "core.hooksPath", "/dev/null"]);
+    remote
+}
+
 #[gpui::test]
 fn stash_and_pop_restore_untracked_and_staged_files(cx: &mut TestAppContext) {
     let dir = repository();
@@ -25,13 +32,16 @@ fn stash_and_pop_restore_untracked_and_staged_files(cx: &mut TestAppContext) {
 fn fetch_pull_and_push_against_a_local_remote(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();
-    let remote = tempfile::tempdir().unwrap();
+    let remote = bare_repository();
     let peer = tempfile::tempdir().unwrap();
-    git(remote.path(), &["init", "--bare", "-b", "main"]);
     let origin = remote.path().to_str().unwrap();
     git(path, &["remote", "add", "origin", origin]);
     git(path, &["push", "-u", "origin", "main"]);
-    git(peer.path(), &["clone", origin, "."]);
+    git(
+        peer.path(),
+        &["-c", "core.hooksPath=/dev/null", "clone", origin, "."],
+    );
+    git(peer.path(), &["config", "core.hooksPath", "/dev/null"]);
     git(
         peer.path(),
         &[
@@ -41,8 +51,6 @@ fn fetch_pull_and_push_against_a_local_remote(cx: &mut TestAppContext) {
             "user.email=test@example.invalid",
             "-c",
             "commit.gpgSign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
             "commit",
             "--allow-empty",
             "-m",
@@ -209,9 +217,8 @@ fn tag_menu_copies_sha_and_checks_out_detached(cx: &mut TestAppContext) {
 #[gpui::test]
 fn remote_branch_update_and_confirmed_deletion_preserve_local_branch(cx: &mut TestAppContext) {
     let dir = repository();
-    let remote = tempfile::tempdir().unwrap();
+    let remote = bare_repository();
     let path = dir.path();
-    git(remote.path(), &["init", "--bare", "-b", "main"]);
     git(
         path,
         &["remote", "add", "origin", remote.path().to_str().unwrap()],

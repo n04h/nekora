@@ -3,8 +3,12 @@ import Vision
 import XCTest
 
 final class NekoraUITests: XCTestCase {
-    private func launch(_ repositories: [URL] = []) throws -> XCUIApplication {
+    override func setUp() {
+        super.setUp()
         continueAfterFailure = false
+    }
+
+    private func launch(_ repositories: [URL] = []) throws -> XCUIApplication {
         let path = try XCTUnwrap(ProcessInfo.processInfo.environment["NEKORA_APP_PATH"],
                                  "Launch the UI tests with sh e2e/run.sh")
         let app = XCUIApplication(url: URL(fileURLWithPath: path))
@@ -14,7 +18,9 @@ final class NekoraUITests: XCTestCase {
         app.launch()
         addTeardownBlock {
             if self.testRun?.hasSucceeded == false {
-                self.add(XCTAttachment(screenshot: app.screenshot()))
+                let panel = app.windows["open-panel"]
+                let window = panel.exists ? panel : app.windows["Nekora"]
+                if window.exists { self.add(XCTAttachment(screenshot: window.screenshot())) }
             }
             app.terminate()
         }
@@ -37,66 +43,84 @@ final class NekoraUITests: XCTestCase {
         XCTAssertTrue(window.exists)
     }
 
-    private func git(_ directory: URL, _ arguments: String...) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["NEKORA_GIT_PATH"]))
-        process.arguments = ["-C", directory.path, "-c", "user.name=Nekora Test",
-                             "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=/dev/null"] + arguments
-        process.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"]
-        try process.run()
-        process.waitUntilExit()
-        XCTAssertEqual(process.terminationStatus, 0, "git \(arguments)")
+    @discardableResult
+    private func git(_ directory: URL, _ arguments: String...) throws -> String {
+        try git(directory, arguments)
     }
 
-    private func repository() throws -> URL {
+    private func git(_ directory: URL, _ arguments: [String]) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["NEKORA_GIT_PATH"]))
+        process.arguments = ["-C", directory.path] + arguments
+        process.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"]
+        let output = Pipe()
+        process.standardOutput = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "git \(arguments)")
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+    }
+
+    private func temporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        return directory
+    }
+
+    private func repository() throws -> URL {
+        let directory = try temporaryDirectory()
         try git(directory, "init", "-b", "main")
+        try git(directory, "config", "core.hooksPath", "/dev/null")
+        try git(directory, "config", "user.name", "Nekora Test")
+        try git(directory, "config", "user.email", "test@example.invalid")
         try git(directory, "commit", "--allow-empty", "-m", "Copper Orchard")
         try git(directory, "commit", "--allow-empty", "-m", "Silver Meadow")
         return directory
     }
 
+    private func labels(in window: XCUIElement, languages: [String] = ["en-US"]) throws -> [VNRecognizedText] {
+        let image = try XCTUnwrap(NSBitmapImageRep(data: window.screenshot().pngRepresentation)?.cgImage)
+        let request = VNRecognizeTextRequest()
+        request.revision = VNRecognizeTextRequestRevision3
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = languages
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        return (request.results ?? []).compactMap { $0.topCandidates(1).first }
+    }
+
     // GPUI 0.2.2 exposes only the title bar to XCUITest. Read the actual window
     // to check which fixture commits are visible after a keyboard action.
-    private func expectHistory(_ window: XCUIElement, showing subject: String, hiding other: String? = nil,
+    private func expectText(_ window: XCUIElement, showing subject: String, hiding other: String? = nil,
                                file: StaticString = #filePath, line: UInt = #line) throws {
         var text = ""
         let deadline = Date().addingTimeInterval(15)
         repeat {
-            let image = try XCTUnwrap(NSBitmapImageRep(data: window.screenshot().pngRepresentation)?.cgImage)
-            let request = VNRecognizeTextRequest()
-            request.revision = VNRecognizeTextRequestRevision3
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["en-US"]
-            request.usesLanguageCorrection = false
-            try VNImageRequestHandler(cgImage: image).perform([request])
-            text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+            text = try labels(in: window).map(\.string).joined(separator: "\n")
             if text.contains(subject) && (other.map { !text.contains($0) } ?? true) { return }
         } while Date() < deadline
-        XCTFail("Expected visible commit \(subject), hidden commit \(other ?? "(none)"). Recognized: \(text)", file: file, line: line)
+        XCTFail("Expected visible text \(subject), hidden text \(other ?? "(none)"). Recognized: \(text)", file: file, line: line)
     }
 
     func testHistorySearchAndRefresh() throws {
-        continueAfterFailure = false
         let repo = try repository()
         let app = try launch([repo])
         let window = app.windows["Nekora"]
-        try expectHistory(window, showing: "Copper Orchard")
+        try expectText(window, showing: "Copper Orchard")
         app.typeKey("f", modifierFlags: .command)
         app.typeText("Silver")
-        try expectHistory(window, showing: "Silver Meadow", hiding: "Copper Orchard")
+        try expectText(window, showing: "Silver Meadow", hiding: "Copper Orchard")
         app.typeKey("a", modifierFlags: .command)
         app.typeKey(.delete, modifierFlags: [])
-        try expectHistory(window, showing: "Copper Orchard")
+        try expectText(window, showing: "Copper Orchard")
         try git(repo, "commit", "--allow-empty", "-m", "Amber Beacon")
         app.typeKey("r", modifierFlags: .command)
-        try expectHistory(window, showing: "Amber Beacon")
+        try expectText(window, showing: "Amber Beacon")
     }
 
     func testChooseRepositoryAndReturnHome() throws {
-        continueAfterFailure = false
         let repo = try repository()
         let app = try launch()
         let window = app.windows["Nekora"]
@@ -107,8 +131,107 @@ final class NekoraUITests: XCTestCase {
         app.typeText(repo.path)
         app.typeKey(.return, modifierFlags: [])
         choose.click()
-        try expectHistory(window, showing: "Copper Orchard")
+        try expectText(window, showing: "Copper Orchard")
         app.typeKey("1", modifierFlags: .command)
-        try expectHistory(window, showing: "Silver Meadow", hiding: "Copper Orchard")
+        try expectText(window, showing: "Silver Meadow", hiding: "Copper Orchard")
+    }
+
+    private func clickLabel(_ title: String, in window: XCUIElement, languages: [String] = ["en-US"]) throws {
+        // A tooltip from the previous click can cover the next control.
+        window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.02)).hover()
+        let deadline = Date().addingTimeInterval(15)
+        repeat {
+            // When the Stash sidebar section is also visible, the toolbar is above it.
+            var matches: [CGRect] = []
+            for label in try labels(in: window, languages: languages) {
+                guard let range = label.string.range(of: title),
+                      let box = try label.boundingBox(for: range) else { continue }
+                matches.append(box.boundingBox)
+            }
+            if let box = matches.max(by: { $0.midY < $1.midY }) {
+                window.coordinate(withNormalizedOffset: CGVector(dx: box.midX, dy: 1 - box.midY)).click()
+                return
+            }
+        } while Date() < deadline
+        XCTFail("Visible label missing: \(title)")
+    }
+
+    func testStashAndPopRestoreWorkingFile() throws {
+        let repo = try repository()
+        let file = repo.appendingPathComponent("work-note.txt")
+        try Data("Work in progress".utf8).write(to: file)
+        let app = try launch([repo])
+        let window = app.windows["Nekora"]
+        try expectText(window, showing: "work-note.txt")
+        try clickLabel("Stash", in: window)
+        let removed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            !FileManager.default.fileExists(atPath: file.path)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [removed], timeout: 10), .completed)
+        XCTAssertFalse(try git(repo, "stash", "list").isEmpty)
+        try expectText(window, showing: "On main:", hiding: "work-note.txt")
+        try clickLabel("Pop", in: window)
+        let restored = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            (try? Data(contentsOf: file)) == Data("Work in progress".utf8)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 10), .completed)
+        XCTAssertEqual(try git(repo, "stash", "list"), "")
+    }
+
+    private func expectGit(_ repo: URL, _ arguments: [String], equals value: String,
+                           file: StaticString = #filePath, line: UInt = #line) {
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            (try? self.git(repo, arguments)) == value
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed,
+                       "git \(arguments) should return \(value)", file: file, line: line)
+    }
+
+    func testStageAndCommitWorkingFile() throws {
+        let repo = try repository()
+        let file = repo.appendingPathComponent("work-note.txt")
+        try Data("Committed content".utf8).write(to: file)
+        let app = try launch([repo])
+        let window = app.windows["Nekora"]
+        let japanese = ["ja-JP", "en-US"]
+        try expectText(window, showing: "work-note.txt")
+        try clickLabel("すべてステージ", in: window, languages: japanese)
+        expectGit(repo, ["diff", "--cached", "--name-only"], equals: "work-note.txt")
+        try clickLabel("変更内容を入力", in: window, languages: japanese)
+        app.typeText("Spring Garden")
+        app.typeKey(.tab, modifierFlags: [])
+        try clickLabel("ステージした変更をコミット", in: window, languages: japanese)
+        expectGit(repo, ["log", "-1", "--format=%s"], equals: "Spring Garden")
+        try expectText(window, showing: "Spring Garden")
+        XCTAssertEqual(try git(repo, "show", "HEAD:work-note.txt"), "Committed content")
+    }
+
+    func testFetchPullAndPush() throws {
+        let repo = try repository()
+        let bare = try temporaryDirectory()
+        let peer = try temporaryDirectory()
+        try git(bare, "init", "--bare", "-b", "main")
+        try git(repo, "remote", "add", "origin", bare.path)
+        try git(repo, "push", "-u", "origin", "main")
+        try git(peer, "clone", bare.path, ".")
+        try git(peer, "-c", "user.name=Peer", "-c", "user.email=test@example.invalid",
+                "commit", "--allow-empty", "-m", "Remote Forest")
+        try git(peer, "push")
+
+        let app = try launch([repo])
+        let window = app.windows["Nekora"]
+        try expectText(window, showing: "Copper Orchard")
+        try clickLabel("Fetch", in: window)
+        expectGit(repo, ["log", "-1", "--format=%s", "origin/main"], equals: "Remote Forest")
+        XCTAssertEqual(try git(repo, "log", "-1", "--format=%s"), "Silver Meadow")
+        try expectText(window, showing: "Remote Forest")
+        try clickLabel("Pull", in: window)
+        expectGit(repo, ["log", "-1", "--format=%s"], equals: "Remote Forest")
+
+        try git(repo, "commit", "--allow-empty", "-m", "Local River")
+        app.typeKey("r", modifierFlags: .command)
+        try expectText(window, showing: "Local River")
+        try clickLabel("Push", in: window)
+        expectGit(bare, ["log", "-1", "--format=%s", "main"], equals: "Local River")
     }
 }
