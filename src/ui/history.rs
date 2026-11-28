@@ -35,11 +35,14 @@ const HISTORY_ROW_HEIGHT: f32 = 32.;
 // Keep room for three lanes, including the trailing node margin.
 const GRAPH_MIN_WIDTH: f32 = graph::LANE_ORIGIN + graph::LANE_SPACING * 2. + 24.;
 const GRAPH_LEFT: f32 = 154.;
+const LABEL_WIDTH: f32 = 142.;
+const EXTRA_BRANCH_WIDTH: f32 = 112.;
 /// Render-time lookups are tied to the repository snapshot that supplied the rows.
 #[derive(Default)]
 pub(super) struct HistoryGraph {
     rows: Vec<Rc<graph::Row>>,
     max_lanes: usize,
+    extra_label_width: f32,
     branches: HashMap<String, Vec<usize>>,
     worktrees: HashMap<String, Rc<Vec<git::Worktree>>>,
 }
@@ -55,6 +58,14 @@ impl HistoryGraph {
         for (index, branch) in repo.branches.iter().enumerate() {
             branches.entry(branch.oid.clone()).or_default().push(index);
         }
+        let extra_label_width = repo
+            .commits
+            .iter()
+            .filter_map(|commit| branches.get(&commit.oid))
+            .map(|indices| indices.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0) as f32
+            * EXTRA_BRANCH_WIDTH;
         let mut worktrees = HashMap::new();
         for tree in repo.worktrees.iter().filter(|tree| !tree.prunable) {
             let trees = worktrees
@@ -65,16 +76,20 @@ impl HistoryGraph {
         Self {
             rows,
             max_lanes,
+            extra_label_width,
             branches,
             worktrees,
         }
     }
 }
 
-fn initial_graph_width(lanes: usize, viewport: f32) -> f32 {
+fn initial_graph_width(lanes: usize, viewport: f32, extra_label_width: f32) -> f32 {
     let needed = graph::LANE_ORIGIN + lanes.saturating_sub(1) as f32 * graph::LANE_SPACING + 24.;
     // Reserve at least 45% of the initial viewport for commit messages.
-    needed.clamp(GRAPH_MIN_WIDTH, (viewport * 0.55).max(GRAPH_MIN_WIDTH))
+    needed.clamp(
+        GRAPH_MIN_WIDTH,
+        (viewport * 0.55 - extra_label_width).max(GRAPH_MIN_WIDTH),
+    )
 }
 fn history_message_width(commits: &[git::Commit], window: &Window) -> f32 {
     commits.iter().fold(560., |width, commit| {
@@ -208,12 +223,13 @@ impl Tab {
     }
 
     fn graph_width(&self) -> f32 {
-        self.graph_column_width.unwrap_or(GRAPH_MIN_WIDTH)
+        self.graph_column_width.unwrap_or(GRAPH_MIN_WIDTH) + self.graph.extra_label_width
     }
     fn reveal_lane(&self, lane: usize) {
-        let x =
-            px((graph::LANE_ORIGIN + lane as f32 * graph::LANE_SPACING)
-                .min(self.graph_width() - 24.));
+        let x = px((self.graph.extra_label_width
+            + graph::LANE_ORIGIN
+            + lane as f32 * graph::LANE_SPACING)
+            .min(self.graph_width() - 24.));
         let width = self.history_x.bounds().size.width;
         if width <= px(0.) {
             return;
@@ -320,7 +336,11 @@ impl Nekora {
                 + tab.graph.max_lanes.saturating_sub(1) as f32 * graph::LANE_SPACING
                 + 24.;
             let max_width = full_width
-                .max(f32::from(tab.history_x.bounds().size.width) - 160.)
+                .max(
+                    f32::from(tab.history_x.bounds().size.width)
+                        - tab.graph.extra_label_width
+                        - 160.,
+                )
                 .max(GRAPH_MIN_WIDTH);
             tab.graph_column_width = Some(
                 (start_width + f32::from(event.position.x) - start_x)
@@ -392,6 +412,62 @@ impl Nekora {
             }
         }
     }
+    fn graph_branch_label(
+        &self,
+        tab: &Tab,
+        index: usize,
+        selection: &Selection,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let repo = tab.repo.as_ref().unwrap();
+        let branch = &repo.branches[index];
+        let id = tab.id;
+        let name = branch.name.clone();
+        let oid = branch.oid.clone();
+        let remote = branch.remote;
+        let current = !remote
+            && name == repo.branch
+            && oid == repo.head
+            && matches!(selection, Selection::Commit(_));
+        let action = match (repo.cherry_pick_in_progress, remote, current) {
+            (true, _, _) | (_, false, true) => None,
+            (_, true, _) => Some(Operation::UpdateLocalFromRemote(name.clone())),
+            _ => Some(Operation::Checkout(name.clone())),
+        };
+        let click_selection = selection.clone();
+        let menu_selection = selection.clone();
+        let hint: SharedString = format!(
+            "{}ブランチ\n{name}",
+            if remote {
+                "リモート"
+            } else {
+                "ローカル"
+            }
+        )
+        .into();
+        row().id(("graph-branch", index))
+            .flex_grow().min_w_0().gap(rems(4. / 16.)).h_full()
+            .rounded(px(3.)).hover(|s| s.bg(rgb(CONTROL)))
+            .child(icon(if remote { "cloud" } else { "monitor" }).size(rems(11. / 16.)))
+            .when(current, |s| s.child(div().flex_none().text_color(rgb(MINT)).child("✓")))
+            .child(div().truncate().text_size(rems(11. / 16.)).child(name.clone()))
+            .tooltip(move |_, cx| cx.new(|_| ToolbarHint(hint.clone())).into())
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if let Some(action) = &action
+                    && matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Left && e.up.click_count == 2) {
+                    this.operate(id, action.clone(), cx);
+                } else {
+                    this.choose(id, click_selection.clone(), cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.choose(id, menu_selection.clone(), cx);
+                this.open_graph_git_actions(id, name.clone(), oid.clone(), Some((name.clone(), remote)), event.position, cx);
+            }))
+    }
+
     fn history_row(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.current().unwrap();
         let repo = tab.repo.as_ref().unwrap();
@@ -418,66 +494,44 @@ impl Nekora {
             .get(&oid)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let branches = branch_indices.iter().map(|&index| &repo.branches[index]);
-        let current_branch = !is_stash
-            && oid == repo.head
-            && branches.clone().any(|b| !b.remote && b.name == repo.branch);
-        let mut label = if let Some(stash) = &commit.stash {
-            stash.clone()
-        } else if current_branch {
-            repo.branch.clone()
-        } else {
+        // Git decorations can also name a tag, stash or detached HEAD on this row.
+        // Branch names themselves come from refs/heads and refs/remotes, independent of HEAD.
+        let decoration = commit.stash.as_deref().or_else(|| {
             let reference = commit
                 .refs
                 .iter()
-                .find(|s| s.as_str() == "HEAD" || s.starts_with("HEAD -> "))
-                .or(commit.refs.first())
-                .map(String::as_str)
-                .unwrap_or_default();
-            reference
-                .strip_prefix("HEAD -> ")
-                .unwrap_or(reference)
-                .to_owned()
-        };
-        if label.is_empty()
-            && let Some(tree) = worktrees.and_then(|trees| trees.first())
-        {
-            label = format!(
+                .find(|r| r.as_str() == "HEAD" || r.starts_with("HEAD -> "))
+                .or(commit.refs.first())?;
+            let reference = reference.strip_prefix("HEAD -> ").unwrap_or(reference);
+            (branch_indices.is_empty() || reference == "HEAD" || reference.starts_with("tag: "))
+                .then_some(reference)
+        });
+        let label = decoration.map(str::to_owned).or_else(|| {
+            if !branch_indices.is_empty() {
+                return None;
+            }
+            let tree = worktrees?.first()?;
+            Some(format!(
                 "Worktree: {}",
                 tree.path.file_name().unwrap_or_default().to_string_lossy()
-            );
-        }
-        let label_branch = branches
-            .clone()
-            .find(|b| b.name == label)
-            .map(|b| (b.name.clone(), b.remote));
-        let names = |remote| {
-            branches
-                .clone()
-                .filter(|b| b.remote == remote)
-                .map(|b| b.name.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let local_names = names(false);
-        let remote_names = names(true);
+            ))
+        });
+        let extra_width = tab.graph.extra_label_width;
+        let label_width =
+            LABEL_WIDTH + branch_indices.len().saturating_sub(1) as f32 * EXTRA_BRANCH_WIDTH;
         let label_oid = oid.clone();
-        let label_title = label.clone();
-        let double_click_action = match &label_branch {
-            _ if repo.cherry_pick_in_progress => None,
-            Some((name, true)) => Some(Operation::UpdateLocalFromRemote(name.clone())),
-            Some((name, false)) if name != &repo.branch => Some(Operation::Checkout(name.clone())),
-            _ => None,
-        };
+        let label_title = label.clone().unwrap_or_else(|| commit.subject.clone());
         let click_selection = selection.clone();
         let label_selection = selection.clone();
-        let ref_selection = selection.clone();
+        let branch_selection = selection.clone();
         let commit_title = commit.subject.clone();
         let graph_width = tab.graph_width();
-        let has_label = !label.is_empty();
-        let is_tag = label.starts_with("tag: ");
+        let has_label = label.is_some() || !branch_indices.is_empty();
+        let is_tag = label
+            .as_ref()
+            .is_some_and(|label| label.starts_with("tag: "));
         let expanded = self.hovered_graph_ref == Some((id, index));
-        let label_max_width = (f32::from(tab.history_x.bounds().size.width) - 24.).max(142.);
+        let label_max_width = (f32::from(tab.history_x.bounds().size.width) - 24.).max(label_width);
         let lane = g.lane;
         let node_x = graph::LANE_ORIGIN + lane as f32 * graph::LANE_SPACING;
         let merge = !is_stash && commit.parents.len() > 1;
@@ -491,15 +545,17 @@ impl Nekora {
             .cursor_pointer()
             .bg(rgb(if selected { 0x2b3834 } else { BG }))
             .hover(|s| s.bg(rgb(0x2a2d30)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.choose(id, click_selection.clone(), cx)
-            }))
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.choose(id, click_selection.clone(), cx)),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.choose(id, selection.clone(), cx);
-                    if working { return; }
+                    if working {
+                        return;
+                    }
                     this.open_graph_git_actions(
                         id,
                         commit_title.clone(),
@@ -520,7 +576,7 @@ impl Nekora {
                     .child(
                         div()
                             .absolute()
-                            .left(px(node_x.max(154.)))
+                            .left(px(extra_width + node_x.max(GRAPH_LEFT)))
                             .right_0()
                             .top(px(3.))
                             .bottom(px(3.))
@@ -534,10 +590,13 @@ impl Nekora {
                                     w.paint_quad(fill(
                                         Bounds::new(
                                             point(
-                                                bounds.left() + px(154.),
+                                                bounds.left() + px(12. + label_width - extra_width),
                                                 bounds.top() + px(row_height / 2. - 0.5),
                                             ),
-                                            size(px(node_x.max(154.) - 154.), px(1.)),
+                                            size(
+                                                px(node_x + extra_width - 12. - label_width),
+                                                px(1.),
+                                            ),
                                         ),
                                         rgba((color << 8) | 0x60),
                                     ));
@@ -560,37 +619,31 @@ impl Nekora {
                                 });
                             },
                         )
-                        .size_full(),
+                        .absolute()
+                        .left(px(extra_width))
+                        .top_0()
+                        .bottom_0()
+                        .right_0(),
                     )
-                    .when(!label.is_empty(), |s| {
+                    .when(has_label, |s| {
                         let label = row()
                             .id(("graph-ref", index))
                             .absolute()
                             .left(px(12.))
                             .top(px((row_height - 22. * scale) / 2.))
                             .h(rems(22. / 16.))
-                            .w(px(142.))
+                            .w(px(label_width))
                             .px(px(7.))
                             .gap(rems(5. / 16.))
                             .rounded(px(4.))
                             .bg(rgba((color << 8) | 0x35))
                             .when(expanded, |s| {
                                 s.w_auto()
-                                    .min_w(px(142.))
+                                    .min_w(px(label_width))
                                     .max_w(px(label_max_width))
                                     .bg(rgb(BG).blend(rgba((color << 8) | 0x70)))
                                     .shadow_sm()
                             })
-                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(action) = &double_click_action
-                                    && matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Left && e.up.click_count == 2)
-                                {
-                                    this.operate(id, action.clone(), cx);
-                                } else {
-                                    this.choose(id, ref_selection.clone(), cx);
-                                }
-                            }))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -600,7 +653,7 @@ impl Nekora {
                                         id,
                                         label_title.clone(),
                                         label_oid.clone(),
-                                        label_branch.clone(),
+                                        None,
                                         event.position,
                                         cx,
                                     );
@@ -617,63 +670,101 @@ impl Nekora {
                                     cx.notify();
                                 }
                             }))
-                            .when(current_branch, |s| {
-                                s.child(div().id(("graph-current-branch", index)).flex_none()
-                                    .text_size(rems(12. / 16.)).text_color(rgb(MINT)).child("✓")
-                                    .tooltip(|_, cx| cx.new(|_| ToolbarHint("現在のブランチ".into())).into()))
+                            .when_some(label, |s, name| {
+                                s.child(div().truncate().text_size(rems(11. / 16.)).child(name))
                             })
-                            .child(
-                                div()
-                                    .truncate()
-                                    .flex_1()
-                                    .text_size(rems(11. / 16.))
-                                    .child(label),
+                            .children(branch_indices.iter().map(|&branch_index| {
+                                self.graph_branch_label(tab, branch_index, &branch_selection, cx)
+                            }))
+                            .when(
+                                branch_indices.is_empty()
+                                    && (worktrees.is_none() || is_stash || is_tag),
+                                |s| {
+                                    s.child(
+                                        icon(if is_stash {
+                                            "archive"
+                                        } else if is_tag {
+                                            "tag"
+                                        } else {
+                                            "git-branch"
+                                        })
+                                        .size(px(11.)),
+                                    )
+                                },
                             )
-                            .when(!local_names.is_empty(), |s| {
-                                let local_hint: SharedString = format!("ローカルブランチ\n{local_names}").into();
-                                s.child(
-                                    div()
-                                        .id(("graph-local-icon", index))
-                                        .flex_none()
-                                        .child(icon("monitor").size(rems(11. / 16.)))
-                                        .tooltip(move |_, cx| cx.new(|_| ToolbarHint(local_hint.clone())).into()),
-                                )
-                            })
-                            .when(!remote_names.is_empty(), |s| {
-                                let remote_hint: SharedString = format!("リモートブランチ\n{remote_names}").into();
-                                s.child(
-                                    div()
-                                        .id(("graph-remote-icon", index))
-                                        .flex_none()
-                                        .child(icon("cloud").size(rems(11. / 16.)))
-                                        .tooltip(move |_, cx| cx.new(|_| ToolbarHint(remote_hint.clone())).into()),
-                                )
-                            })
-                            .when(branch_indices.is_empty() && (worktrees.is_none() || is_stash || is_tag), |s| {
-                                s.child(icon(if is_stash { "archive" } else if is_tag { "tag" } else { "git-branch" }).size(px(11.)))
-                            })
                             .when_some(worktrees, |s, worktrees| {
                                 let hint = worktrees.clone();
                                 let click_targets = worktrees.clone();
                                 let right_targets = worktrees.clone();
                                 let click_oid = commit.oid.clone();
                                 let right_oid = commit.oid.clone();
-                                s.child(row().id(("graph-worktree", index)).flex_none().gap(px(2.)).cursor_pointer()
-                                    .child(icon("folders").size(rems(12. / 16.)))
-                                    .when(worktrees.len() > 1, |s| s.child(div().text_size(rems(9. / 16.)).child(worktrees.len().to_string())))
-                                    .tooltip(move |_, cx| cx.new(|_| WorktreeHint(hint.clone())).into())
-                                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        if click_targets.len() == 1 { this.open_worktree_actions(id, click_targets[0].clone(), event.position(), cx); }
-                                        else { this.open_graph_git_actions(id, "Worktree".into(), click_oid.clone(), None, event.position(), cx); }
-                                        window.focus(&this.focus);
-                                    }))
-                                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        if right_targets.len() == 1 { this.open_worktree_actions(id, right_targets[0].clone(), event.position, cx); }
-                                        else { this.open_graph_git_actions(id, "Worktree".into(), right_oid.clone(), None, event.position, cx); }
-                                        window.focus(&this.focus);
-                                    })))
+                                s.child(
+                                    row()
+                                        .id(("graph-worktree", index))
+                                        .flex_none()
+                                        .gap(px(2.))
+                                        .cursor_pointer()
+                                        .child(icon("folders").size(rems(12. / 16.)))
+                                        .when(worktrees.len() > 1, |s| {
+                                            s.child(
+                                                div()
+                                                    .text_size(rems(9. / 16.))
+                                                    .child(worktrees.len().to_string()),
+                                            )
+                                        })
+                                        .tooltip(move |_, cx| {
+                                            cx.new(|_| WorktreeHint(hint.clone())).into()
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, event: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                if click_targets.len() == 1 {
+                                                    this.open_worktree_actions(
+                                                        id,
+                                                        click_targets[0].clone(),
+                                                        event.position(),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.open_graph_git_actions(
+                                                        id,
+                                                        "Worktree".into(),
+                                                        click_oid.clone(),
+                                                        None,
+                                                        event.position(),
+                                                        cx,
+                                                    );
+                                                }
+                                                window.focus(&this.focus);
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |this, event: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    if right_targets.len() == 1 {
+                                                        this.open_worktree_actions(
+                                                            id,
+                                                            right_targets[0].clone(),
+                                                            event.position,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        this.open_graph_git_actions(
+                                                            id,
+                                                            "Worktree".into(),
+                                                            right_oid.clone(),
+                                                            None,
+                                                            event.position,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    window.focus(&this.focus);
+                                                },
+                                            ),
+                                        ),
+                                )
                             });
                         if expanded {
                             s.child(deferred(label).with_priority(1))
@@ -684,9 +775,9 @@ impl Nekora {
                     .child(
                         div()
                             .absolute()
-                            .left(px(GRAPH_LEFT))
+                            .left(px(extra_width + GRAPH_LEFT))
                             .top_0()
-                            .w(px(graph_width - GRAPH_LEFT))
+                            .w(px(graph_width - extra_width - GRAPH_LEFT))
                             .h_full()
                             .overflow_hidden()
                             .child(
@@ -704,8 +795,14 @@ impl Nekora {
                                     .justify_center()
                                     .text_size(rems(8. / 16.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .when(is_stash, |s| s.child(icon("archive").size(px(12.)).text_color(rgb(color))))
-                                    .when(!merge && !is_stash && !working, |s| s.child(initials(&commit.author))),
+                                    .when(is_stash, |s| {
+                                        s.child(
+                                            icon("archive").size(px(12.)).text_color(rgb(color)),
+                                        )
+                                    })
+                                    .when(!merge && !is_stash && !working, |s| {
+                                        s.child(initials(&commit.author))
+                                    }),
                             ),
                     ),
             )
@@ -723,7 +820,15 @@ impl Nekora {
                     .px(px(14.))
                     .text_size(rems(13. / 16.))
                     .whitespace_nowrap()
-                    .child(if working { format!("// WIP    Unstaged {}   ·   Staged {}", repo.changes.iter().filter(|f| f.unstaged).count(), repo.changes.iter().filter(|f| f.staged).count()) } else { commit.subject.clone() }),
+                    .child(if working {
+                        format!(
+                            "// WIP    Unstaged {}   ·   Staged {}",
+                            repo.changes.iter().filter(|f| f.unstaged).count(),
+                            repo.changes.iter().filter(|f| f.staged).count()
+                        )
+                    } else {
+                        commit.subject.clone()
+                    }),
             )
             .into_any_element()
     }
@@ -731,6 +836,7 @@ impl Nekora {
         let indices = tab.history_indices.clone();
         let count = indices.len();
         let graph_width = tab.graph_width();
+        let base_width = graph_width - tab.graph.extra_label_width;
         let tab_id = tab.id;
         let content = div()
             .id(("history-horizontal", tab.id))
@@ -806,6 +912,7 @@ impl Nekora {
                                             let width = initial_graph_width(
                                                 lanes,
                                                 f32::from(tab.history_x.bounds().size.width),
+                                                tab.graph.extra_label_width,
                                             );
                                             cx.defer_in(window, move |this, _, cx| {
                                                 if let Some(tab) =
@@ -868,11 +975,8 @@ impl Nekora {
                                         }
                                         this.graph_resize = None;
                                     } else {
-                                        this.graph_resize = Some((
-                                            tab_id,
-                                            f32::from(event.position.x),
-                                            graph_width,
-                                        ));
+                                        this.graph_resize =
+                                            Some((tab_id, f32::from(event.position.x), base_width));
                                     }
                                     cx.notify();
                                 }),
