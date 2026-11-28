@@ -1643,11 +1643,11 @@ impl Nekora {
     }
 
     fn panel_divider(&self, side: PanelSide, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id(match side {
-                PanelSide::Sidebar => "sidebar-resize",
-                PanelSide::Inspector => "inspector-resize",
-            })
+        let id = match side {
+            PanelSide::Sidebar => "sidebar-resize",
+            PanelSide::Inspector => "inspector-resize",
+        };
+        identified(div(), id)
             .absolute()
             .top_0()
             .bottom_0()

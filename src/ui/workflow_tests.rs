@@ -72,6 +72,17 @@ impl<'a> Workspace<'a> {
         }
     }
 
+    fn drag_horizontally(&mut self, selector: &'static str, distance: f32) {
+        let start = self.cx.debug_bounds(selector).unwrap().center();
+        let end = start + gpui::point(px(distance), px(0.));
+        self.cx
+            .simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        self.cx
+            .simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        self.cx
+            .simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    }
+
     fn context_menu(&mut self, selector: &'static str) {
         let point = self.cx.debug_bounds(selector).unwrap().center();
         self.cx
@@ -142,3 +153,51 @@ fn settings_sidebar_home_and_repository_tabs(cx: &mut TestAppContext) {
 
 mod diff_and_message;
 mod git_operations;
+
+#[gpui::test]
+fn resize_panels_and_scroll_history(cx: &mut TestAppContext) {
+    use gpui::point;
+    let dir = repository();
+    let path = dir.path();
+    // Populate the viewport and leave a long subject to exercise both scrollbars.
+    for index in 0..40 {
+        let subject = format!("row {index} {}", "wide subject ".repeat(18));
+        git(path, &["commit", "--allow-empty", "-m", &subject]);
+    }
+    let mut ui = Workspace::open(cx, &[path]);
+    let width = ui.read(|app| app.session.panels.sidebar);
+    ui.drag_horizontally("sidebar-resize", 50.);
+    assert_eq!(ui.read(|app| app.session.panels.sidebar), width + 50.);
+    let inspector = ui.read(|app| app.session.panels.inspector);
+    ui.drag_horizontally("inspector-resize", -32.);
+    assert_eq!(ui.read(|app| app.session.panels.inspector), inspector + 32.);
+    let graph = ui.read(|app| app.current().unwrap().graph_column_width.unwrap());
+    ui.drag_horizontally("graph-column-resize-1", 24.);
+    assert_eq!(
+        ui.read(|app| app.current().unwrap().graph_column_width.unwrap()),
+        graph + 24.
+    );
+    let rail = ui.cx.debug_bounds("history-vertical-scrollbar-1").unwrap();
+    ui.cx.simulate_click(
+        point(rail.center().x, rail.bottom() - px(2.)),
+        Modifiers::default(),
+    );
+    let scroll = ui.read(|app| {
+        app.current()
+            .unwrap()
+            .history_scroll
+            .0
+            .borrow()
+            .base_handle
+            .clone()
+    });
+    assert!(
+        scroll.offset().y < px(0.),
+        "scroll offset {:?}, max {:?}, rail: {:?}",
+        scroll.offset(),
+        scroll.max_offset(),
+        rail
+    );
+    ui.click("history-scrollbar-1");
+    assert!(ui.read(|app| app.current().unwrap().history_x.offset().x < px(0.)));
+}

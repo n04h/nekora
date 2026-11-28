@@ -1054,8 +1054,7 @@ impl Nekora {
                         )
                     })
                     .child(
-                        div()
-                            .id(("graph-column-resize", tab.id))
+                        super::identified(div(), ("graph-column-resize", tab.id))
                             .absolute()
                             .left(px(graph_width - 4.))
                             .top_0()
@@ -1121,8 +1120,7 @@ impl Nekora {
                         .bg(rgb(PANEL))
                         .child(div().h(rems(30. / 16.)).flex_none())
                         .child(
-                            div()
-                                .id(("history-vertical-scrollbar", tab.id))
+                            super::identified(div(), ("history-vertical-scrollbar", tab.id))
                                 .flex_1()
                                 .w_full()
                                 .cursor_pointer()
@@ -1182,8 +1180,7 @@ impl Nekora {
                 ),
             )
             .child(
-                div()
-                    .id(("history-scrollbar", tab.id))
+                super::identified(div(), ("history-scrollbar", tab.id))
                     .h(px(12.))
                     .flex_none()
                     .bg(rgb(PANEL))

@@ -140,3 +140,96 @@ fn worktree_open_lock_detach_and_remove(cx: &mut TestAppContext) {
     assert!(!checkout.exists());
     assert_eq!(git(path, &["branch", "--list", "linked"]).trim(), "linked");
 }
+
+#[gpui::test]
+fn stash_inspector_applies_without_dropping_the_entry(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    fs::write(path.join("new.txt"), "saved\n").unwrap();
+    git(path, &["stash", "push", "-u", "-m", "saved work"]);
+    let stash = git(path, &["rev-parse", "stash"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("stash-0");
+    ui.click("apply-stash");
+    assert_eq!(fs::read_to_string(path.join("new.txt")).unwrap(), "saved\n");
+    assert_eq!(git(path, &["rev-parse", "stash"]), stash);
+}
+
+#[gpui::test]
+fn cherry_pick_conflict_can_be_aborted_or_resolved(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["switch", "-c", "topic"]);
+    fs::write(path.join("note.txt"), "topic\n").unwrap();
+    git(path, &["commit", "-am", "topic edit"]);
+    git(path, &["switch", "main"]);
+    fs::write(path.join("note.txt"), "main\n").unwrap();
+    git(path, &["commit", "-am", "main edit"]);
+    let original = git(path, &["rev-parse", "HEAD"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.context_menu("branch-tree-1-false-topic");
+    ui.click("git-action-1");
+    assert!(!git(path, &["ls-files", "-u"]).is_empty());
+    ui.click("cherry-pick-progress");
+    ui.click("git-action-3");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), original);
+    assert_eq!(git(path, &["status", "--porcelain"]), "");
+    ui.context_menu("branch-tree-1-false-topic");
+    ui.click("git-action-1");
+    fs::write(path.join("note.txt"), "resolved\n").unwrap();
+    ui.click("working-tree");
+    ui.click("stage-all-files");
+    ui.click("cherry-pick-progress");
+    ui.click("git-action-2");
+    assert_eq!(git(path, &["show", "HEAD:note.txt"]), "resolved");
+    assert_eq!(git(path, &["rev-parse", "HEAD^"]), original);
+    assert!(!path.join(".git/CHERRY_PICK_HEAD").exists());
+}
+
+#[gpui::test]
+fn tag_menu_copies_sha_and_checks_out_detached(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["tag", "v1"]);
+    let tagged = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["commit", "--allow-empty", "-m", "next"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.context_menu("tag-0");
+    ui.click("copy-action-oid");
+    assert_eq!(
+        ui.cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some(tagged.as_str())
+    );
+    ui.context_menu("tag-0");
+    ui.click("git-action-0");
+    assert_eq!(git(path, &["branch", "--show-current"]), "");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), tagged);
+}
+
+#[gpui::test]
+fn remote_branch_update_and_confirmed_deletion_preserve_local_branch(cx: &mut TestAppContext) {
+    let dir = repository();
+    let remote = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    git(
+        path,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(path, &["push", "origin", "main", "HEAD:refs/heads/topic"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("branch-tree-1-true-origin");
+    ui.context_menu("branch-tree-1-true-origin/topic");
+    ui.click("git-action-1"); // Update and check out the selected remote branch.
+    assert_eq!(git(path, &["branch", "--show-current"]), "topic");
+    assert_eq!(
+        git(path, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "origin/topic"
+    );
+    ui.context_menu("branch-tree-1-true-origin/topic");
+    ui.click("delete-branch-true-origin/topic");
+    assert!(!git(remote.path(), &["branch", "--list", "topic"]).is_empty());
+    ui.click("confirm-delete-branch");
+    assert_eq!(git(remote.path(), &["branch", "--list", "topic"]), "");
+    assert_eq!(git(path, &["branch", "--show-current"]), "topic");
+}
