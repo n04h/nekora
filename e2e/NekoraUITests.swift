@@ -158,9 +158,11 @@ final class NekoraUITests: XCTestCase {
         try expectText(window, showing: "Summit Pine", hiding: "Ancient Cedar")
 
         let history = window.coordinate(withNormalizedOffset: CGVector(dx: 0.48, dy: 0.5))
-        history.scroll(byDeltaX: 0, deltaY: -20_000)
-        try expectText(window, showing: "Boundary Birch")
-        history.scroll(byDeltaX: 0, deltaY: -20_000)
+        // A single wheel gesture can reach the oldest row on a small display.
+        for _ in 0..<4 {
+            history.scroll(byDeltaX: 0, deltaY: -20_000)
+            if try labels(in: window).contains(where: { $0.string.contains("Ancient Cedar") }) { break }
+        }
         try expectText(window, showing: "Ancient Cedar")
     }
 
@@ -211,7 +213,13 @@ final class NekoraUITests: XCTestCase {
                 matches.append(box.boundingBox)
             }
             if let box = matches.max(by: { $0.midY < $1.midY }) {
-                window.coordinate(withNormalizedOffset: CGVector(dx: box.midX, dy: 1 - box.midY)).click()
+                // Window screenshots are clipped to the screen, while XCTest
+                // coordinates include the off-screen part of the window.
+                let frame = window.frame
+                let visible = frame.intersection(CGDisplayBounds(CGMainDisplayID()))
+                let offset = CGVector(dx: visible.minX - frame.minX + box.midX * visible.width,
+                                      dy: visible.minY - frame.minY + (1 - box.midY) * visible.height)
+                window.coordinate(withNormalizedOffset: .zero).withOffset(offset).click()
                 return
             }
         } while Date() < deadline
