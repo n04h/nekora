@@ -82,22 +82,23 @@ fn main() {
                 ],
             }]);
             let bounds = Bounds::centered(None, size(px(1440.), px(960.)), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(1100.), px(700.))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Nekora".into()),
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(16.), px(16.))),
-                    }),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| ui::Nekora::new(paths, session, window, cx)),
-            )
-            .expect("ウィンドウを開けませんでした");
-            cx.on_window_closed(|cx| {
-                if cx.windows().is_empty() {
+            let main_window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_min_size: Some(size(px(1100.), px(700.))),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("Nekora".into()),
+                            appears_transparent: true,
+                            traffic_light_position: Some(point(px(16.), px(16.))),
+                        }),
+                        ..Default::default()
+                    },
+                    |window, cx| cx.new(|cx| ui::Nekora::new(paths, session, window, cx)),
+                )
+                .expect("ウィンドウを開けませんでした");
+            cx.on_window_closed(move |cx| {
+                if !cx.windows().contains(&main_window.into()) {
                     cx.quit();
                 }
             })

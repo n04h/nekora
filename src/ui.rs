@@ -2,6 +2,7 @@ mod context_menu;
 mod diff_view;
 mod history;
 mod repository_events;
+mod settings;
 
 use crate::{
     branch_tree,
@@ -176,7 +177,7 @@ pub struct Nekora {
     notice: Option<Notice>,
     branch_menu: bool,
     git_action_menu: Option<GitActionMenu>,
-    settings_open: bool,
+    settings_window: Option<WindowHandle<settings::SettingsWindow>>,
     restore_focus: bool,
     graph_resize: Option<(usize, f32, f32)>,
     panel_resize: Option<(PanelSide, f32, f32)>,
@@ -208,6 +209,11 @@ fn identified(element: Div, id: impl Into<ElementId>) -> Stateful<Div> {
     element.debug_selector(|| id.to_string()).id(id)
 }
 fn button(id: impl Into<ElementId>, label: &str, name: &str) -> Stateful<Div> {
+    button_control(id)
+        .child(icon(name))
+        .when(!label.is_empty(), |s| s.child(label.to_owned()))
+}
+fn button_control(id: impl Into<ElementId>) -> Stateful<Div> {
     identified(row(), id)
         .tab_index(0)
         .border_1()
@@ -220,8 +226,6 @@ fn button(id: impl Into<ElementId>, label: &str, name: &str) -> Stateful<Div> {
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x34383a)))
         .active(|s| s.bg(rgb(SELECT)))
-        .child(icon(name))
-        .when(!label.is_empty(), |s| s.child(label.to_owned()))
 }
 fn primary(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
     identified(row(), id)
@@ -406,7 +410,7 @@ impl Nekora {
             notice: None,
             branch_menu: false,
             git_action_menu: None,
-            settings_open: false,
+            settings_window: None,
             restore_focus: false,
             graph_resize: None,
             panel_resize: None,
@@ -589,7 +593,6 @@ impl Nekora {
     }
     fn refresh_pending_tabs(&mut self, cx: &mut Context<Self>) {
         if self.git_action_menu.is_some()
-            || self.settings_open
             || self.panel_resize.is_some()
             || self.graph_resize.is_some()
             || self.history_scroll_drag.is_some()
@@ -892,10 +895,36 @@ impl Nekora {
     }
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.git_action_menu = None;
-        self.settings_open = true;
         self.branch_menu = false;
         self.finish_resize(cx);
-        window.focus(&self.focus);
+        let workspace = cx.weak_entity();
+        // GPUI draws new windows synchronously. Let Settings read the workspace
+        // after this update has released it.
+        window.defer(cx, move |window, cx| {
+            let Some(workspace) = workspace.upgrade() else {
+                return;
+            };
+            if workspace.read(cx).settings_window.is_some_and(|settings| {
+                settings
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok()
+            }) {
+                return;
+            }
+            let result = settings::SettingsWindow::open(workspace.downgrade(), window, cx);
+            workspace.update(cx, |workspace, cx| match result {
+                Ok(settings) => workspace.settings_window = Some(settings),
+                Err(err) => {
+                    workspace.settings_window = None;
+                    workspace.notice = Some(Notice::new(
+                        format!("設定ウインドウを開けません: {err}"),
+                        true,
+                        cx,
+                    ));
+                    cx.notify();
+                }
+            });
+        });
         cx.notify();
     }
 
@@ -916,102 +945,7 @@ impl Nekora {
         cx.notify();
     }
 
-    fn settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let font_size = self.session.appearance.font_size();
-        let update_settings: Option<AnyElement> = {
-            #[cfg(feature = "sparkle")]
-            {
-                let enabled = crate::updater::automatic();
-                Some(
-                    row()
-                        .justify_between()
-                        .child("アップデートを自動で確認")
-                        .child(
-                            button(
-                                "automatic-updates",
-                                if enabled { "オン" } else { "オフ" },
-                                "",
-                            )
-                            .on_click(cx.listener(
-                                move |_, _, _, cx| {
-                                    crate::updater::set_automatic(!enabled);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .into_any_element(),
-                )
-            }
-            #[cfg(not(feature = "sparkle"))]
-            {
-                None
-            }
-        };
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000080))
-            .occlude()
-            .child(
-                column()
-                    .id("settings-screen")
-                    .w(px(680.))
-                    .max_h(relative(0.85))
-                    .overflow_y_scroll()
-                    .p(px(28.))
-                    .gap(rems(24. / 16.))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .rounded(px(12.))
-                    .shadow_lg()
-                    .child(row().justify_between()
-                        .child(div().text_size(rems(22. / 16.)).font_weight(FontWeight::SEMIBOLD).child("設定"))
-                        .child(button("close-settings", "閉じる", "x")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings_open = false;
-                                window.focus(&this.focus);
-                                cx.notify();
-                            }))))
-                    .child(column().gap(rems(8. / 16.))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MINT)).child("外観"))
-                        .child(muted("文字サイズに合わせて、文字と行間が画面全体にすぐ反映されます。")))
-                    .child(column().gap(rems(14. / 16.))
-                        .child(row().justify_between()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("文字サイズ"))
-                            .child(muted(format!("{font_size} px"))))
-                        .child(row().gap(rems(6. / 16.)).children((11u8..=18).map(|value| {
-                            button(("font-size", usize::from(value)), &value.to_string(), "")
-                                .w(px(62.))
-                                .h(rems(36. / 16.))
-                                .justify_center()
-                                .when(value == font_size, |s| s.bg(rgb(SELECT)).text_color(rgb(MINT)).border_color(rgb(MINT)))
-                                .on_click(cx.listener(move |this, _, _, cx| this.set_font_size(value, cx)))
-                        })))
-                        .child(muted("標準は13 pxです。サイドバー・履歴・コミット詳細・差分に適用します。")))
-                    .child(column().gap(rems(12. / 16.)).p(px(18.)).rounded(px(8.)).bg(rgb(BG)).border_1().border_color(rgb(LINE))
-                        .child(muted("プレビュー"))
-                        .child(row().gap(rems(10. / 16.)).child(icon("git-branch")).child("feature/新しい機能"))
-                        .child(div().child("feat: コミット履歴を見やすくする"))
-                        .child(div().font_family("Menlo").text_size(rems(12. / 16.)).text_color(rgb(0xa8dcb7)).child("+ let font_size = 13;")))
-                    .children(update_settings)
-                    .child(row().justify_between()
-                        .child(button("reset-font-size", "標準に戻す", "")
-                            .on_click(cx.listener(|this, _, _, cx| this.set_font_size(13, cx))))
-                        .child(muted("変更は自動で保存されます"))),
-            )
-            .into_any_element()
-    }
-
     fn close(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open {
-            self.settings_open = false;
-            cx.notify();
-            return;
-        }
         if let Some(id) = self.active {
             self.close_id(id, cx);
         }
@@ -2513,9 +2447,7 @@ impl Render for Nekora {
             .on_action(|_: &FocusNext, w, _| w.focus_next())
             .on_action(|_: &FocusPrevious, w, _| w.focus_prev())
             .on_action(cx.listener(|this, _: &Escape, w, cx| {
-                if this.settings_open {
-                    this.settings_open = false;
-                } else if this.git_action_menu.take().is_some() {
+                if this.git_action_menu.take().is_some() {
                     // Keep the selected commit and viewport when closing its menu.
                 } else if !this.branch_menu && this.notice.is_none() {
                     this.back_to_graph(cx);
@@ -2607,7 +2539,6 @@ impl Render for Nekora {
             .when_some(self.git_action_menu.as_ref(), |s, menu| {
                 s.child(self.git_actions(menu, window, cx))
             })
-            .when(self.settings_open, |s| s.child(self.settings(cx)))
     }
 }
 

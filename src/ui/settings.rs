@@ -1,0 +1,396 @@
+use super::*;
+
+const TITLE: &str = "Nekoraの設定";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Category {
+    Appearance,
+    Updates,
+}
+
+impl Category {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "外観",
+            Self::Updates => "アップデート",
+        }
+    }
+}
+
+pub(super) struct SettingsWindow {
+    workspace: WeakEntity<Nekora>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    category: Category,
+}
+
+impl SettingsWindow {
+    pub(super) fn open(
+        workspace: WeakEntity<Nekora>,
+        workspace_window: &Window,
+        cx: &mut App,
+    ) -> anyhow::Result<WindowHandle<Self>> {
+        let display = workspace_window.display(cx).map(|display| display.id());
+        let bounds = Bounds::centered(display, size(px(700.), px(506.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(610.), px(370.))),
+                display_id: display,
+                titlebar: Some(TitlebarOptions {
+                    title: Some(TITLE.into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(20.), px(16.))),
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus);
+                    Self {
+                        workspace,
+                        focus,
+                        scroll: ScrollHandle::new(),
+                        category: Category::Appearance,
+                    }
+                })
+            },
+        )
+    }
+
+    fn category_button(&self, category: Category, cx: &Context<Self>) -> impl IntoElement {
+        let (id, asset, size) = match category {
+            Category::Appearance => ("settings-appearance", "monitor", 16.),
+            Category::Updates => ("settings-updates", "refresh-cw", 20.),
+        };
+        button_control(id)
+            .w_full()
+            .h(px(36.))
+            .gap(px(10.))
+            .rounded(px(7.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(SECOND))
+            .child(icon(asset).size(px(size)))
+            .child(category.label())
+            .when(self.category == category, |button| {
+                button.bg(rgb(SELECT)).text_color(rgb(MINT))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.category = category;
+                // The scroll view has one direct child per section, followed by the footer.
+                match category {
+                    Category::Appearance => this.scroll.scroll_to_top_of_item(0),
+                    Category::Updates => this.scroll.scroll_to_item(1),
+                }
+                cx.notify();
+            }))
+    }
+
+    fn change_font_size(&self, value: u8, cx: &mut Context<Self>) {
+        if self
+            .workspace
+            .update(cx, |workspace, cx| workspace.set_font_size(value, cx))
+            .is_ok()
+        {
+            cx.notify();
+        }
+    }
+
+    fn appearance(&self, font_size: u8, cx: &Context<Self>) -> impl IntoElement {
+        let standard = crate::state::Appearance::default().font_size();
+        let value = if font_size == standard {
+            format!("{font_size} px · 標準")
+        } else {
+            format!("{font_size} px")
+        };
+        column()
+            .w_full()
+            .flex_none()
+            .gap(px(16.))
+            .child(
+                row()
+                    .justify_between()
+                    .child(heading(Category::Appearance.label(), 21.))
+                    .child(
+                        button_control("reset-font-size")
+                            .child("標準に戻す")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.change_font_size(standard, cx)
+                            })),
+                    ),
+            )
+            .child(
+                column()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .text_size(px(12.))
+                            .text_color(rgb(SECOND))
+                            .child("文字サイズ")
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(SELECT))
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(MINT))
+                                    .child(value),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .p(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .bg(rgb(BG))
+                            .children((11u8..=18).map(|size| {
+                                button_control(("font-size", usize::from(size)))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .max_w(px(49.))
+                                    .h(px(32.))
+                                    .px(px(0.))
+                                    .justify_center()
+                                    .child(size.to_string())
+                                    .when(size == font_size, |button| {
+                                        button
+                                            .bg(rgb(SELECT))
+                                            .border_color(rgb(MINT))
+                                            .text_color(rgb(MINT))
+                                            .focus(|style| style.border_color(rgb(TEXT)))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.change_font_size(size, cx)
+                                    }))
+                            })),
+                    ),
+            )
+            .child(preview(font_size))
+    }
+
+    fn updates(&self, cx: &Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "sparkle")]
+        let (enabled, detail) = (
+            crate::updater::automatic(),
+            "Nekoraの新しいバージョンを確認",
+        );
+        #[cfg(not(feature = "sparkle"))]
+        let (enabled, detail) = (false, "配布版で利用できます");
+
+        let toggle = identified(row(), "automatic-updates")
+            .w(px(54.))
+            .h(px(24.))
+            .flex_none()
+            .px(px(2.))
+            .rounded_full()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .bg(rgb(if enabled { 0x0a74fa } else { CONTROL }))
+            .when(enabled, |track| track.justify_end())
+            .child(div().w(px(30.)).h(px(20.)).rounded_full().bg(rgb(
+                if cfg!(feature = "sparkle") {
+                    TEXT
+                } else {
+                    MUTED
+                },
+            )));
+        #[cfg(feature = "sparkle")]
+        let toggle = toggle
+            .tab_index(0)
+            .cursor_pointer()
+            .focus(|style| style.border_color(rgb(TEXT)))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                crate::updater::set_automatic(!crate::updater::automatic());
+                cx.notify();
+            }));
+        #[cfg(not(feature = "sparkle"))]
+        let _ = cx;
+
+        column()
+            .w_full()
+            .flex_none()
+            .gap(px(8.))
+            .pt(px(16.))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(heading(Category::Updates.label(), 17.))
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        column()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("アップデートを自動で確認"),
+                            )
+                            .child(muted(detail)),
+                    )
+                    .child(toggle),
+            )
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (font_size, session_enabled) = self
+            .workspace
+            .upgrade()
+            .map(|workspace| {
+                let workspace = workspace.read(cx);
+                (
+                    workspace.session.appearance.font_size(),
+                    workspace.session_enabled,
+                )
+            })
+            .unwrap_or((crate::state::Appearance::default().font_size(), false));
+
+        identified(column(), "settings-screen")
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(PANEL))
+            .text_color(rgb(TEXT))
+            .font_family(".AppleSystemUIFont")
+            .text_size(px(13.))
+            .line_height(px(19.))
+            .track_focus(&self.focus)
+            .on_action(|_: &FocusNext, window, _| window.focus_next())
+            .on_action(|_: &FocusPrevious, window, _| window.focus_prev())
+            .on_action(|_: &OpenSettings, window, _| window.activate_window())
+            .on_action(|_: &Escape, window, _| window.remove_window())
+            .on_action(|_: &CloseTab, window, _| window.remove_window())
+            .on_action(cx.listener(|this, action: &OpenRepository, window, cx| {
+                let _ = this
+                    .workspace
+                    .update(cx, |workspace, cx| workspace.pick(action, window, cx));
+            }))
+            .child(
+                row()
+                    .h(px(45.))
+                    .flex_none()
+                    .justify_center()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(BAR))
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                    .child(TITLE),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        column()
+                            .w(px(175.))
+                            .flex_none()
+                            .px(px(16.))
+                            .py(px(20.))
+                            .gap(px(8.))
+                            .border_r_1()
+                            .border_color(rgb(LINE))
+                            .bg(rgb(SIDE))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(MUTED))
+                                    .child("設定項目"),
+                            )
+                            .child(self.category_button(Category::Appearance, cx))
+                            .child(self.category_button(Category::Updates, cx)),
+                    )
+                    .child(
+                        identified(column(), "settings-sections")
+                            .min_w_0()
+                            .flex_1()
+                            .p(px(20.))
+                            .gap(px(16.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(self.appearance(font_size, cx))
+                            .child(self.updates(cx))
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .gap(px(6.))
+                                    .child(icon("circle-check").size(px(20.)))
+                                    .child(muted(if session_enabled {
+                                        "変更は自動で保存されます"
+                                    } else {
+                                        "このセッションにのみ適用されます"
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn heading(label: &'static str, size: f32) -> Div {
+    div()
+        .text_size(px(size))
+        .line_height(px((size * 1.43).round()))
+        .font_weight(FontWeight::BOLD)
+        .child(label)
+}
+
+fn preview(font_size: u8) -> Div {
+    let size = f32::from(font_size);
+    column()
+        .gap(px(10.))
+        .p(px(16.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(rgb(BG))
+        .child(
+            row()
+                .justify_between()
+                .text_size(px(12.))
+                .text_color(rgb(SECOND))
+                .child("プレビュー")
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(MINT)))
+                        .child("即時反映"),
+                ),
+        )
+        .child(
+            row()
+                .gap(px(8.))
+                .text_size(px(size))
+                .line_height(px((size * 1.46).round()))
+                .text_color(rgb(MINT))
+                .font_family("Menlo")
+                .child(icon("git-branch").size(px(20.)))
+                .child("feature/settings"),
+        )
+        .child(
+            div()
+                .text_size(px(size))
+                .line_height(px((size * 1.46).round()))
+                .font_weight(FontWeight::MEDIUM)
+                .child("feat: 履歴の表示を整える"),
+        )
+        .child(
+            div()
+                .text_size(px((size - 1.).max(11.)))
+                .line_height(px((size * 1.38).round()))
+                .text_color(rgb(0xa8dcb7))
+                .font_family("Menlo")
+                .child(format!("+ let font_size = {font_size};")),
+        )
+}

@@ -102,14 +102,16 @@ impl<'a> Workspace<'a> {
     }
 
     fn click(&mut self, selector: &'static str) {
-        let bounds = self
-            .cx
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("missing rendered control {selector}"));
-        self.cx
-            .simulate_click(bounds.center(), Modifiers::default());
+        click(self.cx, selector);
         self.ready();
     }
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing rendered control {selector}"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
 }
 
 #[gpui::test]
@@ -146,12 +148,28 @@ fn settings_sidebar_home_and_repository_tabs(cx: &mut TestAppContext) {
     ui.cx.simulate_keystrokes("cmd-b");
     assert!(!ui.read(|app| app.sidebar));
     ui.cx.simulate_keystrokes("cmd-,");
-    ui.click("font-size-18");
+    let handle = ui.read(|app| app.settings_window.unwrap());
+    let mut settings = VisualTestContext::from_window(handle.into(), &ui.cx.cx);
+    settings.simulate_resize(size(px(700.), px(370.)));
+    let original = settings.debug_bounds("automatic-updates").unwrap();
+    click(&mut settings, "settings-updates");
+    assert!(settings.debug_bounds("automatic-updates").unwrap().top() < original.top());
+    click(&mut settings, "settings-appearance");
+    click(&mut settings, "font-size-18");
     assert_eq!(ui.read(|app| app.session.appearance.font_size()), 18);
-    ui.click("reset-font-size");
+    click(&mut settings, "reset-font-size");
     assert_eq!(ui.read(|app| app.session.appearance.font_size()), 13);
-    ui.click("close-settings");
-    assert!(!ui.read(|app| app.settings_open));
+    ui.click("open-settings");
+    assert_eq!(ui.read(|app| app.settings_window), Some(handle));
+    settings.simulate_keystrokes("escape");
+    assert!(ui.cx.cx.read(|cx| handle.read(cx).is_err()));
+    ui.click("open-settings");
+    let reopened = ui.read(|app| app.settings_window.unwrap());
+    assert_ne!(handle, reopened);
+    let mut settings = VisualTestContext::from_window(reopened.into(), &ui.cx.cx);
+    settings.simulate_keystrokes("cmd-w");
+    assert!(ui.cx.cx.read(|cx| reopened.read(cx).is_err()));
+    assert!(ui.read(|app| app.tabs.len() == 2 && app.active == Some(2)));
     ui.cx.simulate_keystrokes("cmd-1");
     assert!(ui.read(|app| app.active.is_none()));
     ui.click("resume");
