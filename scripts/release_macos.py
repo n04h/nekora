@@ -179,12 +179,17 @@ def signing_credentials(directory, env):
         run(["security", "create-keychain", "-p", password, keychain], quiet=True)
         run(["security", "set-keychain-settings", "-lut", "21600", keychain], quiet=True)
         run(["security", "unlock-keychain", "-p", password, keychain], quiet=True)
+        print("Importing the Developer ID signing identity.", flush=True)
         run(["security", "import", certificate_path, "-k", keychain, "-P", env["MACOS_CERTIFICATE_PASSWORD"], "-t", "cert", "-f", "pkcs12", "-T", "/usr/bin/codesign"], quiet=True)
         # Apple's current Developer ID intermediate, imported only into this keychain.
         intermediate = directory / "DeveloperIDG2CA.cer"
         with urllib.request.urlopen("https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer", timeout=30) as response:
             intermediate.write_bytes(response.read())
-        run(["security", "import", intermediate, "-k", keychain], quiet=True)
+        fingerprint = hashlib.sha256(intermediate.read_bytes()).hexdigest().upper()
+        installed = run(["security", "find-certificate", "-a", "-Z", keychain], capture=True).stdout
+        if f"SHA-256 hash: {fingerprint}" not in installed.splitlines():
+            print("Importing the Developer ID G2 intermediate certificate.", flush=True)
+            run(["security", "import", intermediate, "-k", keychain], quiet=True)
         run(["security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", password, keychain], quiet=True)
         identity = select_identity(run(["security", "find-identity", "-v", "-p", "codesigning", keychain], capture=True).stdout, env["APPLE_TEAM_ID"])
         run(["xcrun", "notarytool", "store-credentials", "NekoraRelease", "--apple-id", env["APPLE_ID"], "--team-id", env["APPLE_TEAM_ID"], "--password", env["APPLE_APP_SPECIFIC_PASSWORD"], "--keychain", keychain, "--validate"], quiet=True)
@@ -321,6 +326,7 @@ def main(argv=None):
     validate = sub.add_parser("validate")
     validate.add_argument("--tag", required=True)
     notarize_parser = sub.add_parser("notarize")
+    notarize_parser.add_argument("--source-root", type=Path, default=ROOT)
     notarize_parser.add_argument("--tag", required=True)
     notarize_parser.add_argument("--build-number", required=True)
     sub.add_parser("cleanup")
@@ -337,7 +343,7 @@ def main(argv=None):
                 raise ReleaseError("Cleanup requires RUNNER_TEMP.")
             cleanup_credentials(Path(os.environ["RUNNER_TEMP"]) / "nekora-signing")
         else:
-            release(ROOT, args.tag, args.build_number, os.environ)
+            release(args.source_root.resolve(), args.tag, args.build_number, os.environ)
     except subprocess.CalledProcessError as error:
         # CalledProcessError.__str__ includes the full command, which may contain secrets.
         print(f"{Path(str(error.cmd[0])).name} failed (exit {error.returncode}); see the preceding tool output.", file=sys.stderr)

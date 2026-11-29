@@ -95,6 +95,9 @@ jobs:
           SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
         run: sh scripts/bundle.sh release --sparkle
 
+      - name: Prepare signing tool from the workflow commit
+        run: git show "${GITHUB_SHA}:scripts/release_macos.py" > "$RUNNER_TEMP/release_macos.py"
+
       - name: Developer ID sign, notarize and package
         env:
           SPARKLE_PRIVATE_ED_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
@@ -103,7 +106,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-        run: python3 scripts/release_macos.py notarize --tag "$RELEASE_TAG" --build-number "$NEKORA_BUILD_NUMBER"
+        run: python3 "$RUNNER_TEMP/release_macos.py" notarize --source-root "$GITHUB_WORKSPACE" --tag "$RELEASE_TAG" --build-number "$NEKORA_BUILD_NUMBER"
 
       - name: Remove temporary signing credentials
         if: ${{ always() }}
