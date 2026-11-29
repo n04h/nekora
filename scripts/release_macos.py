@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -137,8 +138,14 @@ def select_identity(output, team):
     if not re.fullmatch(r"[A-Z0-9]{10}", team):
         raise ReleaseError("APPLE_TEAM_ID must be a 10-character Team ID.")
     matches = re.findall(r'^\s*\d+\) ([A-Fa-f0-9]{40}) "Developer ID Application: [^"\n]+ \(' + re.escape(team) + r'\)"\s*$', output, re.M)
-    if len(matches) != 1:
-        raise ReleaseError("The temporary keychain must contain exactly one valid Developer ID Application identity for APPLE_TEAM_ID.")
+    if not matches:
+        if "Developer ID Application:" in output:
+            raise ReleaseError("A valid Developer ID Application identity exists, but its name does not match APPLE_TEAM_ID.")
+        if re.search(r'^\s*\d+\) [A-Fa-f0-9]{40} "', output, re.M):
+            raise ReleaseError("Valid signing identities were imported, but none is a Developer ID Application identity.")
+        raise ReleaseError("The temporary keychain contains no valid code signing identity. Check the private key, certificate validity and chain.")
+    if len(matches) > 1:
+        raise ReleaseError("Multiple valid Developer ID Application identities match APPLE_TEAM_ID.")
     return matches[0]
 
 
@@ -166,6 +173,7 @@ def signing_credentials(directory, env):
     directory.mkdir(mode=0o700, parents=True)
     keychain = directory / "release.keychain-db"
     password = secrets.token_urlsafe(32)
+    original_search_list = None
     try:
         try:
             certificate = base64.b64decode("".join(env["MACOS_CERTIFICATE_BASE64"].split()), validate=True)
@@ -176,7 +184,9 @@ def signing_credentials(directory, env):
         certificate_path = directory / "DeveloperID.p12"
         certificate_path.write_bytes(certificate)
         certificate_path.chmod(0o600)
+        original_search_list = shlex.split(run(["security", "list-keychains", "-d", "user"], capture=True).stdout)
         run(["security", "create-keychain", "-p", password, keychain], quiet=True)
+        run(["security", "list-keychains", "-d", "user", "-s", keychain, *original_search_list], quiet=True)
         run(["security", "set-keychain-settings", "-lut", "21600", keychain], quiet=True)
         run(["security", "unlock-keychain", "-p", password, keychain], quiet=True)
         print("Importing the Developer ID signing identity.", flush=True)
@@ -191,11 +201,23 @@ def signing_credentials(directory, env):
             print("Importing the Developer ID G2 intermediate certificate.", flush=True)
             run(["security", "import", intermediate, "-k", keychain], quiet=True)
         run(["security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", password, keychain], quiet=True)
-        identity = select_identity(run(["security", "find-identity", "-v", "-p", "codesigning", keychain], capture=True).stdout, env["APPLE_TEAM_ID"])
+        valid = run(["security", "find-identity", "-v", "-p", "codesigning", keychain], capture=True).stdout
+        try:
+            identity = select_identity(valid, env["APPLE_TEAM_ID"])
+        except ReleaseError:
+            identities = run(["security", "find-identity", "-p", "codesigning", keychain], capture=True).stdout
+            print(f"Developer ID Application identity present: {'Developer ID Application:' in identities}. "
+                  f"Certificate for configured team present: {('(' + env['APPLE_TEAM_ID'] + ')') in installed}. "
+                  f"Trust errors: {sorted(set(re.findall(r'CSSMERR_[A-Z_]+', identities)))}.", flush=True)
+            raise
         run(["xcrun", "notarytool", "store-credentials", "NekoraRelease", "--apple-id", env["APPLE_ID"], "--team-id", env["APPLE_TEAM_ID"], "--password", env["APPLE_APP_SPECIFIC_PASSWORD"], "--keychain", keychain, "--validate"], quiet=True)
         yield keychain, identity
     finally:
-        cleanup_credentials(directory)
+        try:
+            if original_search_list is not None:
+                run(["security", "list-keychains", "-d", "user", "-s", *original_search_list], quiet=True)
+        finally:
+            cleanup_credentials(directory)
 
 
 def cleanup_credentials(directory):

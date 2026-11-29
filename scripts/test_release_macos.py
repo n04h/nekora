@@ -92,6 +92,8 @@ class ReleaseTests(unittest.TestCase):
             calls = []
             def command(args, **kwargs):
                 calls.append(args)
+                if args[:4] == ["security", "list-keychains", "-d", "user"]:
+                    return SimpleNamespace(returncode=0, stdout='"login.keychain-db"\n')
                 if args[:2] == ["security", "create-keychain"]:
                     Path(args[-1]).touch()
                 if args[:2] == ["security", "import"]:
@@ -102,6 +104,7 @@ class ReleaseTests(unittest.TestCase):
                     self.fail("Failed import must not yield credentials")
             self.assertFalse(directory.exists())
             self.assertTrue(any(call[:2] == ["security", "delete-keychain"] for call in calls))
+            self.assertIn(["security", "list-keychains", "-d", "user", "-s", "login.keychain-db"], calls)
 
     def test_notary_rejection_and_timeout_are_not_success(self):
         identifier = "12345678-1234-1234-1234-123456789abc"
