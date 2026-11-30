@@ -1,6 +1,65 @@
 use super::*;
 
 #[gpui::test]
+fn horizontal_scroll_moves_only_the_hovered_hunk(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollWheelEvent, point};
+
+    let dir = repository();
+    let path = dir.path();
+    let note = path.join("note.txt");
+    let mut lines: Vec<_> = (0..100).map(|i| format!("line {i}")).collect();
+    fs::write(&note, lines.join("\n") + "\n").unwrap();
+    git(path, &["add", "note.txt"]);
+    git(path, &["commit", "-m", "multiple hunks"]);
+    lines[2] = "one ".repeat(300);
+    lines[25] = "two ".repeat(300);
+    for line in &mut lines[50..] {
+        line.push_str(" changed");
+    }
+    fs::write(&note, lines.join("\n") + "\n").unwrap();
+
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    let first = "diff-code-4";
+    let short_line = "diff-code-1";
+    let second = "diff-code-17";
+    let initial = ui.cx.debug_bounds(first).unwrap();
+    let short_x = ui.cx.debug_bounds(short_line).unwrap().left();
+    let second_x = ui.cx.debug_bounds(second).unwrap().left();
+    let action = ui.cx.debug_bounds("apply-diff-hunk-0").unwrap();
+    let position = point(initial.left() + px(20.), initial.center().y);
+    ui.cx.simulate_event(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(-160.), px(-5.))),
+        ..Default::default()
+    });
+    assert_eq!(
+        ui.cx.debug_bounds(first).unwrap().left(),
+        initial.left() - px(160.)
+    );
+    assert_eq!(
+        ui.cx.debug_bounds(short_line).unwrap().left(),
+        short_x - px(160.)
+    );
+    assert_eq!(ui.cx.debug_bounds(second).unwrap().left(), second_x);
+    assert_eq!(ui.cx.debug_bounds("apply-diff-hunk-0"), Some(action));
+
+    ui.cx.simulate_event(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-72.))),
+        ..Default::default()
+    });
+    assert_eq!(
+        ui.cx.debug_bounds(first).unwrap().top(),
+        initial.top() - px(72.)
+    );
+    assert_eq!(
+        ui.cx.debug_bounds(first).unwrap().left(),
+        initial.left() - px(160.)
+    );
+}
+
+#[gpui::test]
 fn file_diff_modes_and_hunk_staging(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();

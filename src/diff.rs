@@ -36,7 +36,7 @@ pub struct Preview {
     pub hunk_actions: Vec<Option<usize>>,
     pub staging: Option<Arc<HunkPatch>>,
     pub split_rows: Vec<SplitRow>,
-    pub widest_line: Option<usize>,
+    pub sections: Vec<TextSection>,
 }
 
 impl Preview {
@@ -101,7 +101,7 @@ impl Preview {
             } else {
                 split_rows(&lines)
             },
-            widest_line: widest_line(&lines),
+            sections: text_sections(&lines),
             staging: staging.map(Arc::new),
             lines,
             hunk_actions,
@@ -115,7 +115,30 @@ pub enum SplitRow {
     Meta(usize),
 }
 
-pub fn widest_line(lines: &[DiffLine]) -> Option<usize> {
+pub struct TextSection {
+    pub start: usize,
+    pub widest_line: Option<usize>,
+}
+
+fn text_sections(lines: &[DiffLine]) -> Vec<TextSection> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = std::iter::once(0)
+        .chain((1..lines.len()).filter(|&index| lines[index].kind == '@'))
+        .peekable();
+    let mut sections = Vec::new();
+    while let Some(start) = starts.next() {
+        let end = starts.peek().copied().unwrap_or(lines.len());
+        sections.push(TextSection {
+            start,
+            widest_line: widest_line(&lines[start..end]).map(|index| start + index),
+        });
+    }
+    sections
+}
+
+fn widest_line(lines: &[DiffLine]) -> Option<usize> {
     lines
         .iter()
         .enumerate()

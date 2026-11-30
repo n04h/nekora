@@ -7,10 +7,30 @@ use crate::{
     git::{DiffLine, Operation, Selection},
 };
 use gpui::{prelude::*, *};
+use std::collections::HashMap;
+
+const CODE_ROW_HEIGHT: f32 = 22. / 16.;
+const CODE_FONT_SIZE: f32 = 12. / 16.;
+const LINE_NUMBER_WIDTH: f32 = 52.;
+const SIGN_WIDTH: f32 = 22.;
+const CODE_RIGHT_PADDING: f32 = 20.;
+
+struct HunkScroll {
+    offset: Pixels,
+    width_in_rems: f32,
+}
+
+impl HunkScroll {
+    fn max_offset(&self, viewport_width: Pixels, rem_size: Pixels) -> Pixels {
+        let gutters = px(2. * LINE_NUMBER_WIDTH + SIGN_WIDTH + CODE_RIGHT_PADDING);
+        (rem_size * self.width_in_rems + gutters - viewport_width).max(px(0.))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct PatchState {
     generation: u64,
+    hunk_scroll: HashMap<usize, HunkScroll>,
     pub(super) loading: bool,
     pub(super) preview: diff::Preview,
 }
@@ -26,6 +46,7 @@ impl PatchState {
     pub(super) fn invalidate(&mut self) {
         self.generation += 1;
         self.loading = false;
+        self.hunk_scroll.clear();
         self.preview = diff::Preview::default();
     }
 
@@ -61,10 +82,11 @@ fn diff_sign(kind: char) -> &'static str {
 }
 fn line_number(number: Option<usize>) -> Div {
     div()
-        .w(px(52.))
+        .w(px(LINE_NUMBER_WIDTH))
         .flex_none()
         .text_right()
         .pr(px(10.))
+        .truncate()
         .text_color(rgb(MUTED))
         .child(number.map(|n| n.to_string()).unwrap_or_default())
 }
@@ -72,13 +94,14 @@ fn diff_meta(line: &DiffLine) -> Div {
     let (bg, fg) = diff_colors(line.kind);
     div()
         .w_full()
-        .min_h(rems(22. / 16.))
+        .h(rems(CODE_ROW_HEIGHT))
         .px(px(16.))
         .font_family("Menlo")
         .text_size(rems(12. / 16.))
         .line_height(rems(22. / 16.))
         .bg(rgb(bg))
         .text_color(rgb(fg))
+        .truncate()
         .child(line.text.clone())
 }
 fn split_cell(line: Option<&DiffLine>, old: bool) -> Div {
@@ -116,6 +139,44 @@ fn split_cell(line: Option<&DiffLine>, old: bool) -> Div {
                 ),
         )
 }
+
+fn unified_code_row(line: &DiffLine, index: usize, offset: Pixels) -> Div {
+    let (bg, fg) = diff_colors(line.kind);
+    row()
+        .h(rems(CODE_ROW_HEIGHT))
+        .w_full()
+        .font_family("Menlo")
+        .text_size(rems(CODE_FONT_SIZE))
+        .line_height(rems(CODE_ROW_HEIGHT))
+        .bg(rgb(bg))
+        .text_color(rgb(fg))
+        .child(line_number(line.old))
+        .child(line_number(line.new))
+        .child(
+            div()
+                .w(px(SIGN_WIDTH))
+                .flex_none()
+                .child(diff_sign(line.kind)),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .debug_selector(|| format!("diff-code-{index}"))
+                        .absolute()
+                        .left(-offset)
+                        .top_0()
+                        .whitespace_nowrap()
+                        .child(line.text.replace('\t', "    ")),
+                ),
+        )
+}
+
 impl Nekora {
     pub(super) fn diff(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
         let file = tab.detail.as_ref().and_then(|d| d.files.get(tab.file));
@@ -366,47 +427,41 @@ impl Nekora {
                         tab.patch.preview.lines.len(),
                         cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                             let tab = this.current().unwrap();
-                            let viewport_width = f32::from(window.viewport_size().width)
-                                - this.panel_widths(window).inspector;
-                            let offset = tab.diff_scroll.0.borrow().base_handle.offset().x;
+                            let preview = &tab.patch.preview;
+                            let viewport_width =
+                                tab.diff_scroll.0.borrow().base_handle.bounds().size.width;
                             range
                                 .map(|i| {
-                                    let l = &tab.patch.preview.lines[i];
-                                    if l.kind == '@' {
-                                        // Keep the operation in view while long code lines scroll.
-                                        return this
-                                            .diff_hunk_header(tab, i, cx)
-                                            .relative()
-                                            .left(-offset)
-                                            .w(px(viewport_width.max(0.)))
-                                            .into_any_element();
-                                    }
-                                    let (bg, fg) = diff_colors(l.kind);
-                                    row()
-                                        .h(rems(22. / 16.))
-                                        .w_full()
-                                        .font_family("Menlo")
-                                        .text_size(rems(12. / 16.))
-                                        .bg(rgb(bg))
-                                        .text_color(rgb(fg))
-                                        .child(line_number(l.old))
-                                        .child(line_number(l.new))
-                                        .child(
-                                            div().w(px(22.)).flex_none().child(diff_sign(l.kind)),
-                                        )
-                                        .child(
-                                            div()
-                                                .whitespace_nowrap()
-                                                .pr(px(20.))
-                                                .child(l.text.replace('\t', "    ")),
-                                        )
+                                    let section = preview
+                                        .sections
+                                        .partition_point(|section| section.start <= i)
+                                        - 1;
+                                    let offset = tab.patch.hunk_scroll.get(&section).map_or(
+                                        px(0.),
+                                        |scroll| {
+                                            scroll.offset.min(
+                                                scroll
+                                                    .max_offset(viewport_width, window.rem_size()),
+                                            )
+                                        },
+                                    );
+                                    let line = &preview.lines[i];
+                                    let element = if line.kind == '@' {
+                                        this.diff_hunk_header(tab, i, cx)
+                                    } else {
+                                        unified_code_row(line, i, offset)
+                                    };
+                                    element
+                                        .on_scroll_wheel(cx.listener(
+                                            move |this, event, window, cx| {
+                                                this.scroll_diff_hunk(section, event, window, cx);
+                                            },
+                                        ))
                                         .into_any_element()
                                 })
                                 .collect::<Vec<_>>()
                         }),
                     )
-                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                    .with_width_from_item(tab.patch.preview.widest_line)
                     .flex_1()
                     .min_h_0()
                     .track_scroll(tab.diff_scroll.clone()),
@@ -414,6 +469,58 @@ impl Nekora {
             })
             .into_any_element()
     }
+
+    fn scroll_diff_hunk(
+        &mut self,
+        section: usize,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rem_size = window.rem_size();
+        let delta = event.delta.pixel_delta(rem_size * CODE_ROW_HEIGHT);
+        let dx = if event.shift && delta.x == px(0.) {
+            delta.y
+        } else {
+            delta.x
+        };
+        if dx == px(0.) || (!event.shift && delta.x.abs() < delta.y.abs()) {
+            return;
+        }
+        let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) else {
+            return;
+        };
+        let preview = &tab.patch.preview;
+        let Some(line) = preview.sections[section].widest_line else {
+            return;
+        };
+        let scroll = tab.patch.hunk_scroll.entry(section).or_insert_with(|| {
+            let text = preview.lines[line].text.replace('\t', "    ");
+            let run = TextRun {
+                len: text.len(),
+                font: font("Menlo"),
+                color: rgb(SECOND).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let width = window
+                .text_system()
+                .shape_line(text.into(), rem_size * CODE_FONT_SIZE, &[run], None)
+                .width;
+            HunkScroll {
+                width_in_rems: width / rem_size,
+                offset: px(0.),
+            }
+        });
+        let viewport_width = tab.diff_scroll.0.borrow().base_handle.bounds().size.width;
+        let max_offset = scroll.max_offset(viewport_width, rem_size);
+        let offset = scroll.offset.min(max_offset);
+        scroll.offset = (offset - dx).clamp(px(0.), max_offset);
+        cx.notify();
+        cx.stop_propagation();
+    }
+
     fn diff_hunk_header(&self, tab: &Tab, line_index: usize, cx: &mut Context<Self>) -> Div {
         let line = &tab.patch.preview.lines[line_index];
         let Some(hunk) = tab
