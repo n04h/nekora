@@ -287,6 +287,77 @@ fn stages_and_unstages_one_replacement_without_moving_neighboring_lines() {
 }
 
 #[test]
+fn selected_rows_across_hunks_form_one_patch_with_adjusted_line_numbers() {
+    use super::partial::HunkLines;
+
+    let d = fixture();
+    let p = d.path();
+    let name = "ranges.txt";
+    let base: String = (1..=40).map(|i| format!("line {i:02}\n")).collect();
+    commit(p, name, &base, "base");
+    let selected_result = base
+        .replace("line 03\n", "line 03\nselected insert\n")
+        .replace("line 25\n", "selected replacement\n");
+    let work = selected_result.replace("line 26\n", "leave unstaged\n");
+    std::fs::write(p.join(name), &work).unwrap();
+    let selections = |patch: &HunkPatch| {
+        let mut hunks = Vec::<HunkLines>::new();
+        let mut index = None;
+        let mut offset = 0;
+        for line in diff_lines(&patch.patch) {
+            if line.kind == '@' {
+                index = Some(index.map_or(0, |index| index + 1));
+                offset = 0;
+            }
+            if (line.kind == '+' && line.text.starts_with("selected "))
+                || (line.kind == '-' && line.text == "line 25")
+            {
+                let index = index.unwrap();
+                if hunks.last().is_none_or(|hunk| hunk.index != index) {
+                    hunks.push(HunkLines {
+                        index,
+                        offsets: Vec::new(),
+                    });
+                }
+                hunks.last_mut().unwrap().offsets.push(offset);
+            }
+            offset += 1;
+        }
+        hunks
+    };
+    for (staged, expected) in [(false, selected_result.as_str()), (true, base.as_str())] {
+        let file = status(p).unwrap().remove(0);
+        let patch = hunk_patch(p, &file, staged).unwrap();
+        let rows = selections(&patch);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[1].offsets.len(),
+            2,
+            "both sides of one replacement are selected"
+        );
+        let patch = patch.selected_lines(&rows, staged).unwrap();
+        let mut input = tempfile::NamedTempFile::new().unwrap();
+        input.write_all(patch.as_bytes()).unwrap();
+        run(
+            p,
+            &[
+                "apply",
+                "--cached",
+                "--unidiff-zero",
+                "--",
+                input.path().to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            run(p, &["show", ":ranges.txt"]).unwrap(),
+            expected.as_bytes()
+        );
+        assert_eq!(std::fs::read_to_string(p.join(name)).unwrap(), work);
+    }
+}
+
+#[test]
 fn one_line_operations_preserve_file_presence_and_final_newlines() {
     let d = fixture();
     let p = d.path();

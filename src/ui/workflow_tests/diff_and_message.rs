@@ -220,6 +220,110 @@ fn dragged_text_targets_one_line_for_staging_and_unstaging(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn dragged_rows_can_be_copied_staged_and_unstaged_as_a_range(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let note = path.join("note.txt");
+    fs::write(&note, "start\nold alpha\nold bravo\nold charlie\nend\n").unwrap();
+    git(path, &["add", "note.txt"]);
+    git(path, &["commit", "-m", "three adjacent rows"]);
+    let changed = "start\nnew alpha\nnew bravo\nnew charlie\nend\n";
+    fs::write(&note, changed).unwrap();
+
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    drag_diff_rows(&mut ui, "diff-code-5", "diff-code-6");
+    ui.cx.simulate_keystrokes("cmd-c");
+    assert_eq!(
+        ui.cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some("new alpha\nnew bravo")
+    );
+    ui.context_menu("diff-code-6");
+    ui.click("menu-stage-diff-range");
+    assert_eq!(
+        git::run(path, &["show", ":note.txt"]).unwrap(),
+        b"start\nnew alpha\nnew bravo\nold charlie\nend\n"
+    );
+
+    ui.click("apply-diff-hunk-0");
+    ui.click("staged");
+    ui.click("Split");
+    drag_diff_rows(&mut ui, "diff-split-after-6", "diff-split-after-7");
+    ui.cx.simulate_keystrokes("cmd-c");
+    assert_eq!(
+        ui.cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some("new bravo\nnew charlie")
+    );
+    ui.context_menu("diff-split-after-6");
+    ui.click("menu-stage-diff-range");
+    assert_eq!(
+        git::run(path, &["show", ":note.txt"]).unwrap(),
+        b"start\nnew alpha\nold bravo\nold charlie\nend\n"
+    );
+    assert_eq!(fs::read_to_string(note).unwrap(), changed);
+}
+
+fn drag_diff_rows(ui: &mut Workspace<'_>, first: &'static str, last: &'static str) {
+    use gpui::point;
+    let first = ui.cx.debug_bounds(first).unwrap();
+    let last = ui.cx.debug_bounds(last).unwrap();
+    let start = point(first.left() + px(1.), first.center().y);
+    // Stay in the column while taking the drag past the final glyph.
+    let end = point(last.left() + px(160.), last.center().y);
+    ui.cx
+        .simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    ui.cx
+        .simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    ui.cx
+        .simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+}
+
+#[gpui::test]
+fn shift_click_extends_a_range_backward_across_hunks(cx: &mut TestAppContext) {
+    use gpui::point;
+
+    let dir = repository();
+    let path = dir.path();
+    let note = path.join("note.txt");
+    let base: String = (1..=55).map(|i| format!("line {i:02}\n")).collect();
+    fs::write(&note, &base).unwrap();
+    git(path, &["add", "note.txt"]);
+    git(path, &["commit", "-m", "three separated changes"]);
+    let selected = base
+        .replace("line 03\n", "first change\n")
+        .replace("line 24\n", "second change\n");
+    let work = selected.replace("line 44\n", "outside the range\n");
+    fs::write(&note, &work).unwrap();
+
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    let first = ui.cx.debug_bounds("diff-code-4").unwrap();
+    let last = ui.cx.debug_bounds("diff-code-17").unwrap();
+    ui.cx.simulate_click(
+        point(last.right() + px(12.), last.center().y),
+        Modifiers::default(),
+    );
+    ui.cx.simulate_click(
+        point(first.left() + px(1.), first.center().y),
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    ui.cx.simulate_keystrokes("cmd-c");
+    let clip = ui.cx.read_from_clipboard().unwrap().text().unwrap();
+    assert!(clip.starts_with("first change\n") && clip.ends_with("\nsecond change"));
+    assert!(!clip.contains("@@"));
+    ui.context_menu("diff-code-4");
+    ui.click("menu-stage-diff-range");
+    assert_eq!(
+        git::run(path, &["show", ":note.txt"]).unwrap(),
+        selected.as_bytes()
+    );
+    assert_eq!(fs::read_to_string(note).unwrap(), work);
+}
+
+#[gpui::test]
 fn discarding_from_the_button_and_menu_requires_confirmation(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();

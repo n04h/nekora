@@ -1,6 +1,7 @@
 //! Git is invoked with separate arguments, literal pathspecs and no shell.
 mod partial;
 use anyhow::{Context, Result, bail};
+pub use partial::HunkLines;
 use std::{
     collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Read, Seek, Write},
@@ -1448,13 +1449,19 @@ enum HunkAction {
     Discard,
 }
 
+#[derive(Clone, Copy)]
+enum HunkSelection<'a> {
+    Hunk(usize),
+    Line { index: usize, offset: usize },
+    Lines(&'a [HunkLines]),
+}
+
 fn apply_hunk(
     path: &Path,
     file: &FileChange,
     action: HunkAction,
     expected: &str,
-    index: usize,
-    line: Option<usize>,
+    selection: HunkSelection<'_>,
 ) -> Result<String> {
     let current = hunk_patch(path, file, action == HunkAction::Unstage)?;
     if current.patch != expected {
@@ -1463,9 +1470,11 @@ fn apply_hunk(
     if action == HunkAction::Discard && !current.can_discard() {
         bail!("この差分はHunk単位で取り消せません");
     }
-    let patch = match line {
-        Some(offset) => current.selected_line(index, offset, action == HunkAction::Unstage)?,
-        None => current.selected(index, action != HunkAction::Discard)?,
+    let reverse = action == HunkAction::Unstage;
+    let patch = match selection {
+        HunkSelection::Line { index, offset } => current.selected_line(index, offset, reverse)?,
+        HunkSelection::Lines(lines) => current.selected_lines(lines, reverse)?,
+        HunkSelection::Hunk(index) => current.selected(index, action != HunkAction::Discard)?,
     };
     let mut args = vec!["apply", "--whitespace=nowarn"];
     if action == HunkAction::Discard {
@@ -1473,7 +1482,8 @@ fn apply_hunk(
     } else {
         args.push("--cached");
     }
-    if line.is_some() {
+    let partial = !matches!(selection, HunkSelection::Hunk(_));
+    if partial {
         args.extend(["--unidiff-zero", "--no-ignore-whitespace"]);
     } else if action != HunkAction::Stage {
         args.push("--reverse");
@@ -1495,11 +1505,11 @@ fn apply_hunk(
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
     write_result?;
-    Ok(match (action, line) {
-        (HunkAction::Stage, Some(_)) => "行をステージしました",
-        (HunkAction::Unstage, Some(_)) => "行のステージを解除しました",
-        (HunkAction::Stage, None) => "Hunkをステージしました",
-        (HunkAction::Unstage, None) => "Hunkのステージを解除しました",
+    Ok(match (action, partial) {
+        (HunkAction::Stage, true) => "行をステージしました",
+        (HunkAction::Unstage, true) => "行のステージを解除しました",
+        (HunkAction::Stage, false) => "Hunkをステージしました",
+        (HunkAction::Unstage, false) => "Hunkのステージを解除しました",
         (HunkAction::Discard, _) => "Hunkの変更を取り消しました",
     }
     .into())
@@ -1614,6 +1624,12 @@ pub enum Operation {
         index: usize,
         offset: usize,
     },
+    ApplyHunkLines {
+        file: FileChange,
+        staged: bool,
+        expected: String,
+        lines: Vec<HunkLines>,
+    },
     DiscardHunk {
         file: FileChange,
         expected: String,
@@ -1641,6 +1657,7 @@ impl Operation {
                 | Self::UnstageAll
                 | Self::ApplyHunk { .. }
                 | Self::ApplyHunkLine { .. }
+                | Self::ApplyHunkLines { .. }
         )
     }
 }
@@ -1722,8 +1739,7 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
                 HunkAction::Stage
             },
             expected,
-            *index,
-            None,
+            HunkSelection::Hunk(*index),
         ),
         Operation::ApplyHunkLine {
             file,
@@ -1740,14 +1756,38 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
                 HunkAction::Stage
             },
             expected,
-            *index,
-            Some(*offset),
+            HunkSelection::Line {
+                index: *index,
+                offset: *offset,
+            },
+        ),
+        Operation::ApplyHunkLines {
+            file,
+            staged,
+            expected,
+            lines,
+        } => apply_hunk(
+            path,
+            file,
+            if *staged {
+                HunkAction::Unstage
+            } else {
+                HunkAction::Stage
+            },
+            expected,
+            HunkSelection::Lines(lines),
         ),
         Operation::DiscardHunk {
             file,
             expected,
             index,
-        } => apply_hunk(path, file, HunkAction::Discard, expected, *index, None),
+        } => apply_hunk(
+            path,
+            file,
+            HunkAction::Discard,
+            expected,
+            HunkSelection::Hunk(*index),
+        ),
         Operation::Commit(message) => {
             if message.trim().is_empty() {
                 bail!("コミットメッセージを入力してください");

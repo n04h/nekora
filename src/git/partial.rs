@@ -1,6 +1,12 @@
-use super::HunkPatch;
+use super::{Hunk, HunkPatch};
 use anyhow::{Context, Result, bail, ensure};
-use std::fmt::Write as _;
+use std::{collections::HashSet, fmt::Write as _};
+
+#[derive(Clone, Debug)]
+pub struct HunkLines {
+    pub index: usize,
+    pub offsets: Vec<usize>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Line<'a> {
@@ -39,88 +45,53 @@ impl HunkPatch {
         offset: usize,
         reverse: bool,
     ) -> Result<String> {
+        self.selected_lines(
+            &[HunkLines {
+                index,
+                offsets: vec![offset],
+            }],
+            reverse,
+        )
+    }
+
+    pub(super) fn selected_lines(&self, selections: &[HunkLines], reverse: bool) -> Result<String> {
         ensure!(self.can_stage_line(), "この差分は行単位で操作できません");
-        let hunk = self.hunks.get(index).context("Hunkが見つかりません")?;
-        let metadata = &self.patch[..self.hunks[0].start];
-        let mut body = self.patch[hunk.start..hunk.end].split_terminator('\n');
-        let header = body.next().context("Hunkが見つかりません")?;
-        let (old_path, new_path) = (field(metadata, "--- ")?, field(metadata, "+++ ")?);
-        let (source_path, destination_path, source_sign, destination_sign, range) = if reverse {
-            (new_path, old_path, b'+', b'-', update_range(header, '+')?)
-        } else {
-            (old_path, new_path, b'-', b'+', update_range(header, '-')?)
-        };
-
-        let mut rows: Vec<Row<'_>> = Vec::new();
-        for (i, raw) in body.enumerate() {
-            match raw.as_bytes().first().copied() {
-                Some(sign @ (b' ' | b'-' | b'+')) => rows.push(Row {
-                    offset: i + 1,
-                    sign,
-                    line: Line {
-                        text: &raw[1..],
-                        newline: true,
-                    },
-                }),
-                Some(b'\\') => {
-                    rows.last_mut()
-                        .context("差分の改行情報が無効です")?
-                        .line
-                        .newline = false
-                }
-                _ => bail!("差分の行を読み込めませんでした"),
-            }
-        }
-        let selected = rows
-            .iter()
-            .position(|row| row.offset == offset && row.sign != b' ')
-            .context("変更行が見つかりません")?;
-        let start = rows[..selected]
-            .iter()
-            .rposition(|row| row.sign == b' ')
-            .map_or(0, |i| i + 1);
-        let end = rows[selected..]
-            .iter()
-            .position(|row| row.sign == b' ')
-            .map_or(rows.len(), |i| selected + i);
-
-        // Use the same pairing as Split: the nth removal and addition in each
-        // contiguous change become one replacement, with any excess left unpaired.
-        let ordinal = rows[start..selected]
-            .iter()
-            .filter(|row| row.sign == rows[selected].sign)
-            .count();
-        let source_count = rows[start..end]
-            .iter()
-            .filter(|row| row.sign == source_sign)
-            .count();
-        let before_run = rows[..start]
-            .iter()
-            .filter(|row| row.sign != destination_sign)
-            .count();
-        let insertion = rows[start..end]
-            .iter()
-            .filter(|row| row.sign == destination_sign)
-            .nth(ordinal)
-            .map(|row| row.line);
-        let source: Vec<_> = rows
-            .iter()
-            .filter(|row| row.sign != destination_sign)
-            .map(|row| row.line)
-            .collect();
-        let position = before_run + ordinal.min(source_count);
-        let mut target = source.clone();
-        target.splice(
-            position..position + usize::from(ordinal < source_count),
-            insertion,
+        ensure!(
+            selections
+                .windows(2)
+                .all(|pair| pair[0].index < pair[1].index),
+            "選択したHunkの順序が無効です"
         );
-        // An existing unterminated EOF line needs a separator if an insertion follows it.
-        if let Some((_, prefix)) = target.split_last_mut() {
-            for line in prefix {
-                line.newline = true;
+        let metadata = &self.patch[..self.hunks[0].start];
+        let (old_path, new_path) = (field(metadata, "--- ")?, field(metadata, "+++ ")?);
+        let (source_path, destination_path) = if reverse {
+            (new_path, old_path)
+        } else {
+            (old_path, new_path)
+        };
+        let mut body = String::new();
+        let mut line_delta = 0isize;
+        let mut deletes_file = false;
+        for selection in selections {
+            let hunk = self
+                .hunks
+                .get(selection.index)
+                .context("Hunkが見つかりません")?;
+            let edit = self.project_lines(hunk, &selection.offsets, reverse)?;
+            if edit.source == edit.target {
+                continue;
             }
+            // Git numbers nonempty ranges from one and empty ranges from zero.
+            let source_offset = edit.start - usize::from(!edit.source.is_empty());
+            let target_start = source_offset
+                .checked_add_signed(line_delta)
+                .context("Hunkの行番号が無効です")?
+                + usize::from(!edit.target.is_empty());
+            edit.write(&mut body, target_start)?;
+            line_delta += edit.target.len() as isize - edit.source.len() as isize;
+            deletes_file |= destination_path == "/dev/null" && edit.target.is_empty();
         }
-        ensure!(source != target, "選択した行に反映できる変更がありません");
+        ensure!(!body.is_empty(), "選択した行に反映できる変更がありません");
 
         let path = if source_path == "/dev/null" {
             destination_path
@@ -139,7 +110,7 @@ impl HunkPatch {
                 },
             )?;
             writeln!(patch, "new file mode {mode}\n--- /dev/null\n+++ {path}")?;
-        } else if destination_path == "/dev/null" && target.is_empty() {
+        } else if deletes_file {
             let mode = field(
                 metadata,
                 if reverse {
@@ -152,21 +123,107 @@ impl HunkPatch {
         } else {
             writeln!(patch, "--- {path}\n+++ {path}")?;
         }
+        patch.push_str(&body);
+        Ok(patch)
+    }
 
-        let target_start = match (source.is_empty(), target.is_empty()) {
-            (true, false) => range + 1,
-            (false, true) => range.saturating_sub(1),
-            _ => range,
+    fn project_lines(&self, hunk: &Hunk, offsets: &[usize], reverse: bool) -> Result<HunkEdit<'_>> {
+        let mut body = self.patch[hunk.start..hunk.end].split_terminator('\n');
+        let header = body.next().context("Hunkが見つかりません")?;
+        let (source_sign, target_sign, source_range) = if reverse {
+            (b'+', b'-', update_range(header, '+')?)
+        } else {
+            (b'-', b'+', update_range(header, '-')?)
         };
+        let mut rows: Vec<Row<'_>> = Vec::new();
+        for (index, raw) in body.enumerate() {
+            match raw.as_bytes().first().copied() {
+                Some(sign @ (b' ' | b'-' | b'+')) => rows.push(Row {
+                    offset: index + 1,
+                    sign,
+                    line: Line {
+                        text: &raw[1..],
+                        newline: true,
+                    },
+                }),
+                Some(b'\\') => {
+                    rows.last_mut()
+                        .context("差分の改行情報が無効です")?
+                        .line
+                        .newline = false;
+                }
+                _ => bail!("差分の行を読み込めませんでした"),
+            }
+        }
+        let mut selected: HashSet<_> = offsets.iter().copied().collect();
+        let mut source = Vec::new();
+        let mut target = Vec::new();
+        for run in rows.chunk_by(|a, b| (a.sign == b' ') == (b.sign == b' ')) {
+            if run[0].sign == b' ' {
+                source.extend(run.iter().map(|row| row.line));
+                target.extend(run.iter().map(|row| row.line));
+                continue;
+            }
+
+            // Pair replacements the same way as Split. Selecting either side applies
+            // that pair once, while excess additions and deletions stand on their own.
+            let mut before = run.iter().filter(|row| row.sign == source_sign);
+            let mut after = run.iter().filter(|row| row.sign == target_sign);
+            loop {
+                let old = before.next();
+                let new = after.next();
+                if old.is_none() && new.is_none() {
+                    break;
+                }
+                let old_selected = old.is_some_and(|row| selected.remove(&row.offset));
+                let new_selected = new.is_some_and(|row| selected.remove(&row.offset));
+                source.extend(old.map(|row| row.line));
+                let result = if old_selected || new_selected {
+                    new
+                } else {
+                    old
+                };
+                target.extend(result.map(|row| row.line));
+            }
+        }
+        ensure!(selected.is_empty(), "選択した変更行が見つかりません");
+        // An existing unterminated EOF line needs a separator if an insertion follows it.
+        if let Some((_, prefix)) = target.split_last_mut() {
+            for line in prefix {
+                line.newline = true;
+            }
+        }
+        ensure!(
+            source_range > 0 || source.is_empty(),
+            "Hunkの行番号が無効です"
+        );
+        Ok(HunkEdit {
+            start: source_range,
+            source,
+            target,
+        })
+    }
+}
+
+struct HunkEdit<'a> {
+    start: usize,
+    source: Vec<Line<'a>>,
+    target: Vec<Line<'a>>,
+}
+
+impl HunkEdit<'_> {
+    fn write(&self, patch: &mut String, target_start: usize) -> Result<()> {
+        let (source, target) = (&self.source, &self.target);
         writeln!(
             patch,
-            "@@ -{range},{} +{target_start},{} @@",
+            "@@ -{},{} +{target_start},{} @@",
+            self.start,
             source.len(),
             target.len()
         )?;
         let prefix = source
             .iter()
-            .zip(&target)
+            .zip(target)
             .take_while(|(a, b)| a == b)
             .count();
         let suffix = source[prefix..]
@@ -188,7 +245,7 @@ impl HunkPatch {
                 }
             }
         }
-        Ok(patch)
+        Ok(())
     }
 }
 

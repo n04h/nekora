@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     diff::{self, Mode as DiffMode, SplitRow},
-    git::{DiffLine, Operation, Selection},
+    git::{DiffLine, HunkLines, Operation, Selection},
 };
 use gpui::{prelude::*, *};
 use std::{collections::HashMap, ops::Range};
@@ -20,17 +20,19 @@ const DISCARD_HUNK_LABEL: &str = "変更を取り消す";
 pub(super) struct DiffHunkTarget {
     tab_id: usize,
     generation: u64,
-    index: usize,
+    index: Option<usize>,
     line_offset: Option<usize>,
+    range: Option<DiffTextSelection>,
 }
 
 impl DiffHunkTarget {
-    fn new(tab: &Tab, index: usize) -> Self {
+    fn new(tab: &Tab, index: Option<usize>) -> Self {
         Self {
             tab_id: tab.id,
             generation: tab.patch.generation,
             index,
             line_offset: None,
+            range: None,
         }
     }
 }
@@ -39,6 +41,7 @@ impl DiffHunkTarget {
 enum DiffAction {
     Hunk,
     Line(usize),
+    Range(DiffTextSelection),
     Discard,
 }
 
@@ -80,17 +83,94 @@ struct DiffTextCell {
     side: Option<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DiffTextPoint {
+    line: usize,
+    byte: usize,
+}
+
+#[derive(Clone, Copy)]
 struct DiffTextSelection {
-    cell: DiffTextCell,
-    anchor: usize,
-    end: usize,
+    side: Option<bool>,
+    anchor: DiffTextPoint,
+    end: DiffTextPoint,
     dragging: bool,
 }
 
 impl DiffTextSelection {
-    fn range(&self) -> Range<usize> {
-        self.anchor.min(self.end)..self.anchor.max(self.end)
+    fn bounds(&self) -> (DiffTextPoint, DiffTextPoint) {
+        (self.anchor.min(self.end), self.anchor.max(self.end))
     }
+
+    fn range(&self, cell: DiffTextCell, len: usize) -> Option<Range<usize>> {
+        let (start, end) = self.bounds();
+        if self.side != cell.side || cell.line < start.line || cell.line > end.line {
+            return None;
+        }
+        let from = if cell.line == start.line {
+            start.byte
+        } else {
+            0
+        };
+        let to = if cell.line == end.line { end.byte } else { len };
+        Some(from..to)
+    }
+
+    fn covers_cell(&self, cell: DiffTextCell, len: usize) -> bool {
+        self.range(cell, len).is_some_and(|range| {
+            !range.is_empty() || (len == 0 && cell.line < self.bounds().1.line)
+        })
+    }
+
+    fn rows<'a>(&self, preview: &'a diff::Preview) -> impl Iterator<Item = (usize, &'a DiffLine)> {
+        let (start, end) = self.bounds();
+        let side = self.side;
+        (start.line..=end.line)
+            .zip(&preview.lines[start.line..=end.line])
+            .filter(move |(_, line)| match side {
+                Some(true) => matches!(line.kind, ' ' | '-'),
+                Some(false) => matches!(line.kind, ' ' | '+'),
+                None => line.kind != '@',
+            })
+    }
+
+    fn changes(&self, preview: &diff::Preview) -> Vec<HunkLines> {
+        let mut hunks: Vec<HunkLines> = Vec::new();
+        if !preview
+            .staging
+            .as_ref()
+            .is_some_and(|patch| patch.can_stage_line())
+        {
+            return hunks;
+        }
+        for (line, content) in self.rows(preview) {
+            let cell = DiffTextCell {
+                line,
+                side: self.side,
+            };
+            if !matches!(content.kind, '+' | '-')
+                || !self.covers_cell(cell, diff_text_len(&content.text))
+            {
+                continue;
+            }
+            let Some((index, offset)) = preview.hunk_position(line) else {
+                continue;
+            };
+            if let Some(hunk) = hunks.last_mut().filter(|hunk| hunk.index == index) {
+                hunk.offsets.push(offset);
+            } else {
+                hunks.push(HunkLines {
+                    index,
+                    offsets: vec![offset],
+                });
+            }
+        }
+        hunks
+    }
+}
+
+fn diff_text_len(text: &str) -> usize {
+    text.len() + 3 * text.bytes().filter(|&byte| byte == b'\t').count()
 }
 
 fn text_index(layout: &TextLayout, text: &str, position: Point<Pixels>) -> usize {
@@ -120,6 +200,10 @@ pub(super) struct PatchState {
 }
 
 impl PatchState {
+    pub(super) fn clear_text_selection(&mut self) {
+        self.text_selection = None;
+    }
+
     pub(super) fn release_texture(&mut self, cx: &mut App) {
         if let Some(Ok(preview)) = self.preview.image.take() {
             // Click handlers can run while the current window is borrowed.
@@ -131,7 +215,7 @@ impl PatchState {
         self.generation += 1;
         self.loading = false;
         self.hunk_scroll.clear();
-        self.text_selection = None;
+        self.clear_text_selection();
         self.preview = diff::Preview::default();
     }
 
@@ -300,15 +384,15 @@ impl Nekora {
             .replace('\t', "    ")
             .into();
         let mut text = StyledText::new(content.clone());
-        if let Some(selection) = tab
+        if let Some(range) = tab
             .patch
             .text_selection
             .as_ref()
-            .filter(|selection| selection.cell == cell)
-            && !selection.range().is_empty()
+            .and_then(|selection| selection.range(cell, content.len()))
+            .filter(|range| !range.is_empty())
         {
             text = text.with_highlights([(
-                selection.range(),
+                range,
                 HighlightStyle {
                     background_color: Some(rgb(0x35698d).into()),
                     color: Some(rgb(super::TEXT).into()),
@@ -333,13 +417,27 @@ impl Nekora {
                     else {
                         return;
                     };
-                    let index = text_index(&down_layout, &down_text, event.position);
-                    tab.patch.text_selection = Some(DiffTextSelection {
-                        cell,
-                        anchor: index,
-                        end: index,
-                        dragging: true,
-                    });
+                    let point = DiffTextPoint {
+                        line: cell.line,
+                        byte: text_index(&down_layout, &down_text, event.position),
+                    };
+                    if event.modifiers.shift
+                        && let Some(selection) = tab
+                            .patch
+                            .text_selection
+                            .as_mut()
+                            .filter(|selection| selection.side == cell.side)
+                    {
+                        selection.end = point;
+                        selection.dragging = true;
+                    } else {
+                        tab.patch.text_selection = Some(DiffTextSelection {
+                            side: cell.side,
+                            anchor: point,
+                            end: point,
+                            dragging: true,
+                        });
+                    }
                     window.focus(&this.focus);
                     cx.notify();
                 }),
@@ -359,13 +457,16 @@ impl Nekora {
                     .patch
                     .text_selection
                     .as_mut()
-                    .filter(|selection| selection.cell == cell && selection.dragging)
+                    .filter(|selection| selection.side == cell.side && selection.dragging)
                 else {
                     return;
                 };
-                let index = text_index(&layout, &content, event.position);
-                if selection.end != index {
-                    selection.end = index;
+                let point = DiffTextPoint {
+                    line: cell.line,
+                    byte: text_index(&layout, &content, event.position),
+                };
+                if selection.end != point {
+                    selection.end = point;
                     cx.notify();
                 }
             }))
@@ -422,15 +523,24 @@ impl Nekora {
     ) {
         if let Some(tab) = self.current().filter(|tab| tab.show_diff)
             && let Some(selection) = tab.patch.text_selection.as_ref()
-            && !selection.range().is_empty()
+            && selection.anchor != selection.end
         {
-            let text = tab.patch.preview.lines[selection.cell.line]
-                .text
-                .replace('\t', "    ");
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                text[selection.range()].to_owned(),
-            ));
-            cx.stop_propagation();
+            let lines: Vec<_> = selection
+                .rows(&tab.patch.preview)
+                .map(|(line, content)| {
+                    let text = content.text.replace('\t', "    ");
+                    let cell = DiffTextCell {
+                        line,
+                        side: selection.side,
+                    };
+                    let range = selection.range(cell, text.len()).unwrap();
+                    text[range].to_owned()
+                })
+                .collect();
+            if !lines.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
+                cx.stop_propagation();
+            }
         }
     }
 
@@ -712,20 +822,31 @@ impl Nekora {
                                         .child(this.diff_hunk_row(
                                             tab,
                                             this.split_cell(tab, left, true, number_width, cx),
-                                            left,
+                                            left.map(|line| DiffTextCell {
+                                                line,
+                                                side: Some(true),
+                                            }),
                                             cx,
                                         ))
                                         .child(this.diff_hunk_row(
                                             tab,
                                             this.split_cell(tab, right, false, number_width, cx),
-                                            right,
+                                            right.map(|line| DiffTextCell {
+                                                line,
+                                                side: Some(false),
+                                            }),
                                             cx,
                                         )),
                                     None,
                                 ),
                             };
-                            this.diff_hunk_row(tab, element, line_index, cx)
-                                .into_any_element()
+                            this.diff_hunk_row(
+                                tab,
+                                element,
+                                line_index.map(|line| DiffTextCell { line, side: None }),
+                                cx,
+                            )
+                            .into_any_element()
                         }),
                     )
                     .flex_1()
@@ -765,15 +886,19 @@ impl Nekora {
                                     } else {
                                         this.unified_code_row(tab, i, offset, number_width, cx)
                                     };
-                                    this.diff_hunk_row(tab, element, Some(i), cx)
-                                        .on_scroll_wheel(cx.listener(
-                                            move |this, event, window, cx| {
-                                                this.scroll_diff_hunk(
-                                                    section, i, event, window, cx,
-                                                );
-                                            },
-                                        ))
-                                        .into_any_element()
+                                    this.diff_hunk_row(
+                                        tab,
+                                        element,
+                                        Some(DiffTextCell {
+                                            line: i,
+                                            side: None,
+                                        }),
+                                        cx,
+                                    )
+                                    .on_scroll_wheel(cx.listener(move |this, event, window, cx| {
+                                        this.scroll_diff_hunk(section, i, event, window, cx);
+                                    }))
+                                    .into_any_element()
                                 })
                                 .collect::<Vec<_>>()
                         }),
@@ -843,30 +968,43 @@ impl Nekora {
         &self,
         tab: &Tab,
         element: Div,
-        line: Option<usize>,
+        cell: Option<DiffTextCell>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some(line) = line else {
+        let Some(cell) = cell else {
             return element;
         };
-        let Some((index, offset)) = tab.patch.preview.hunk_position(line) else {
+        let preview = &tab.patch.preview;
+        if preview.staging.is_none() {
             return element;
-        };
-        let mut target = DiffHunkTarget::new(tab, index);
-        target.line_offset = tab.patch.preview.can_stage_line(line).then_some(offset);
+        }
+        let position = preview.hunk_position(cell.line);
+        let mut target = DiffHunkTarget::new(tab, position.map(|(index, _)| index));
+        target.line_offset = position
+            .filter(|_| preview.can_stage_line(cell.line))
+            .map(|(_, offset)| offset);
         element.on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                if this.active_diff_hunk(target).is_some() {
+                if let Some(tab) = this.active_diff_hunk(target) {
+                    let preview = &tab.patch.preview;
+                    let selected = tab.patch.text_selection.filter(|selection| {
+                        let line = &preview.lines[cell.line];
+                        line.kind != '@' && selection.covers_cell(cell, diff_text_len(&line.text))
+                    });
+                    let mut target = target;
+                    target.range = selected.filter(|selection| {
+                        selection.anchor.line != selection.end.line
+                            && !selection.changes(preview).is_empty()
+                    });
+                    if target.index.is_none() && target.range.is_none() {
+                        return;
+                    }
                     cx.stop_propagation();
                     if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == target.tab_id)
-                        && tab
-                            .patch
-                            .text_selection
-                            .as_ref()
-                            .is_some_and(|selection| selection.cell.line != line)
+                        && selected.is_none()
                     {
-                        tab.patch.text_selection = None;
+                        tab.patch.clear_text_selection();
                     }
                     this.branch_menu = false;
                     this.git_action_menu = Some(GitActionMenu {
@@ -901,7 +1039,7 @@ impl Nekora {
                     .preview
                     .staging
                     .as_ref()
-                    .is_some_and(|patch| target.index < patch.hunks.len())
+                    .is_some_and(|patch| target.index.is_none_or(|index| index < patch.hunks.len()))
         })
     }
 
@@ -924,27 +1062,38 @@ impl Nekora {
         let Some(patch) = tab.patch.preview.staging.as_ref() else {
             return;
         };
-        let index = target.index;
-        let op = match action {
-            DiffAction::Discard if can_discard_hunk(tab) => Operation::DiscardHunk {
+        let op = match (action, target.index) {
+            (DiffAction::Discard, Some(index)) if can_discard_hunk(tab) => Operation::DiscardHunk {
                 file: file.clone(),
                 expected: patch.patch.clone(),
                 index,
             },
-            DiffAction::Discard => return,
-            DiffAction::Hunk => Operation::ApplyHunk {
+            (DiffAction::Hunk, Some(index)) => Operation::ApplyHunk {
                 file: file.clone(),
                 staged: tab.staged,
                 expected: patch.patch.clone(),
                 index,
             },
-            DiffAction::Line(offset) => Operation::ApplyHunkLine {
+            (DiffAction::Line(offset), Some(index)) => Operation::ApplyHunkLine {
                 file: file.clone(),
                 staged: tab.staged,
                 expected: patch.patch.clone(),
                 index,
                 offset,
             },
+            (DiffAction::Range(selection), _) => {
+                let lines = selection.changes(&tab.patch.preview);
+                if lines.is_empty() {
+                    return;
+                }
+                Operation::ApplyHunkLines {
+                    file: file.clone(),
+                    staged: tab.staged,
+                    expected: patch.patch.clone(),
+                    lines,
+                }
+            }
+            _ => return,
         };
         self.operate(target.tab_id, op, cx);
     }
@@ -957,7 +1106,7 @@ impl Nekora {
     ) {
         let Some(tab) = self
             .active_diff_hunk(target)
-            .filter(|tab| can_discard_hunk(tab))
+            .filter(|tab| target.index.is_some() && can_discard_hunk(tab))
         else {
             return;
         };
@@ -1017,10 +1166,18 @@ impl Nekora {
         };
         let viewport = window.viewport_size();
         let margin = px(8.);
-        let width = window.rem_size() * (212. / 16.);
-        let discard = can_discard_hunk(tab);
-        let items_height =
-            28. + 32. * (u8::from(discard) + u8::from(target.line_offset.is_some())) as f32;
+        let width = window.rem_size() * (236. / 16.);
+        let discard = target.index.is_some() && can_discard_hunk(tab);
+        let item_count = [
+            target.range.is_some(),
+            target.line_offset.is_some(),
+            target.index.is_some(),
+            discard,
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+        let items_height = 32. * item_count as f32 - 4.;
         let height = window.rem_size() * (items_height / 16.) + px(14.);
         let x = position
             .x
@@ -1054,6 +1211,26 @@ impl Nekora {
                     .shadow_lg()
                     .occlude()
                     .on_click(|_, _, cx| cx.stop_propagation())
+                    .when_some(target.range, |s, selection| {
+                        s.child(
+                            button(
+                                "menu-stage-diff-range",
+                                if tab.staged {
+                                    "選択範囲のステージを解除"
+                                } else {
+                                    "選択範囲をステージ"
+                                },
+                                stage_hunk_icon(tab.staged),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    window.focus(&this.focus);
+                                    this.apply_diff_hunk(target, DiffAction::Range(selection), cx);
+                                },
+                            )),
+                        )
+                    })
                     .when_some(target.line_offset, |s, offset| {
                         s.child(
                             button(
@@ -1070,20 +1247,22 @@ impl Nekora {
                             )),
                         )
                     })
-                    .child(
-                        button(
-                            "menu-stage-diff-hunk",
-                            stage_hunk_label(tab.staged),
-                            stage_hunk_icon(tab.staged),
+                    .when(target.index.is_some(), |s| {
+                        s.child(
+                            button(
+                                "menu-stage-diff-hunk",
+                                stage_hunk_label(tab.staged),
+                                stage_hunk_icon(tab.staged),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    window.focus(&this.focus);
+                                    this.apply_diff_hunk(target, DiffAction::Hunk, cx);
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                window.focus(&this.focus);
-                                this.apply_diff_hunk(target, DiffAction::Hunk, cx);
-                            },
-                        )),
-                    )
+                    })
                     .when(discard, |s| {
                         s.child(
                             button("menu-discard-diff-hunk", DISCARD_HUNK_LABEL, "undo")
@@ -1111,7 +1290,7 @@ impl Nekora {
         else {
             return diff_meta(line);
         };
-        let target = DiffHunkTarget::new(tab, hunk);
+        let target = DiffHunkTarget::new(tab, Some(hunk));
         let enabled = self.active_diff_hunk(target).is_some();
         row()
             .w_full()

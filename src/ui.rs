@@ -837,6 +837,7 @@ impl Nekora {
             } else {
                 tab.diff_scroll = UniformListScrollHandle::new();
                 tab.split_scroll.reset(tab.patch.preview.split_rows.len());
+                tab.patch.clear_text_selection();
             }
             cx.notify();
         }
