@@ -9,6 +9,7 @@ use std::{
 };
 
 const MAX_EDGE: u32 = 2048;
+pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct ImagePreview {
     pub image: Arc<RenderImage>,

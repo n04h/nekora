@@ -138,7 +138,9 @@ fn image_preview_uses_the_selected_snapshot_and_recovers_deleted_content() {
     commit(p, name, "original", "add image");
     let revision = Selection::Commit(text(p, &["rev-parse", "HEAD"]).unwrap());
     let read = |selection: &Selection, file: &FileChange, staged| {
-        image_bytes(p, selection, file, staged).unwrap().unwrap()
+        preview_bytes(p, selection, file, staged, crate::image_preview::MAX_BYTES)
+            .unwrap()
+            .unwrap()
     };
     let working = Selection::Working;
     std::fs::write(p.join(name), b"index").unwrap();
@@ -154,7 +156,11 @@ fn image_preview_uses_the_selected_snapshot_and_recovers_deleted_content() {
     run(p, &["add", "-u"]).unwrap();
     let f = status(p).unwrap().remove(0);
     assert_eq!(read(&working, &f, true), (b"original".to_vec(), true));
-    assert!(image_bytes(p, &working, &f, false).unwrap().is_none());
+    assert!(
+        preview_bytes(p, &working, &f, false, crate::image_preview::MAX_BYTES)
+            .unwrap()
+            .is_none()
+    );
     run(p, &["commit", "-m", "delete image"]).unwrap();
     assert_eq!(
         read(&Selection::Commit("HEAD".into()), &f, false),
@@ -195,15 +201,75 @@ fn image_preview_reads_an_untracked_image_from_the_worktree_and_stash() {
     let file = status(p).unwrap().remove(0);
     let expected = Some((vec![0, 1, 255], false));
     assert_eq!(
-        image_bytes(p, &Selection::Working, &file, false).unwrap(),
+        preview_bytes(
+            p,
+            &Selection::Working,
+            &file,
+            false,
+            crate::image_preview::MAX_BYTES
+        )
+        .unwrap(),
         expected
     );
     run(p, &["stash", "push", "-u"]).unwrap();
     let stash = Selection::Stash(text(p, &["rev-parse", "stash"]).unwrap());
     let detail = detail(p, &stash).unwrap();
     assert_eq!(
-        image_bytes(p, &stash, &detail.files[0], false).unwrap(),
+        preview_bytes(
+            p,
+            &stash,
+            &detail.files[0],
+            false,
+            crate::image_preview::MAX_BYTES
+        )
+        .unwrap(),
         expected
+    );
+}
+
+#[test]
+fn markdown_preview_reads_each_selected_snapshot_and_deleted_version() {
+    use crate::{
+        diff::{Mode, Preview},
+        markdown_preview::Node,
+    };
+    use pulldown_cmark::Tag;
+
+    let d = fixture();
+    let p = d.path();
+    let name = "notes.MD";
+    commit(p, name, "# Original\n", "initial");
+    std::fs::write(p.join(name), "# Indexed\n").unwrap();
+    run(p, &["add", "--", name]).unwrap();
+    std::fs::write(p.join(name), "# Working\n").unwrap();
+    let check = |selection: &Selection, staged, title: &str, deleted| {
+        let detail = detail(p, selection).unwrap();
+        let file = detail.files.iter().find(|file| file.path == name).unwrap();
+        let preview = Preview::load(p, selection, file, staged, Mode::Markdown).unwrap();
+        let document = preview.markdown.unwrap().unwrap();
+        assert_eq!(document.deleted, deleted);
+        let [Node::Element(Tag::Heading { .. }, children)] = document.blocks.as_slice() else {
+            panic!("expected a heading");
+        };
+        assert!(matches!(children.as_slice(), [Node::Text(value)] if value.as_ref() == title));
+    };
+    let working = Selection::Working;
+    check(&Selection::Commit("HEAD".into()), false, "Original", false);
+    check(&working, true, "Indexed", false);
+    check(&working, false, "Working", false);
+    std::fs::remove_file(p.join(name)).unwrap();
+    check(&working, false, "Indexed", true);
+    run(p, &["add", "--", name]).unwrap();
+    check(&working, true, "Original", true);
+    run(p, &["commit", "-m", "delete note"]).unwrap();
+    check(&Selection::Commit("HEAD".into()), false, "Original", true);
+    std::fs::write(p.join(name), "# Untracked stash\n").unwrap();
+    run(p, &["stash", "push", "--include-untracked"]).unwrap();
+    check(
+        &Selection::Stash("stash".into()),
+        false,
+        "Untracked stash",
+        false,
     );
 }
 fn commit(path: &Path, file: &str, content: &str, message: &str) {

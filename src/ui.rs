@@ -1,6 +1,7 @@
 mod context_menu;
 mod diff_view;
 mod history;
+mod markdown_view;
 mod repository_events;
 mod settings;
 
@@ -93,6 +94,7 @@ struct Tab {
     show_diff: bool,
     diff_mode: DiffMode,
     image_diff_mode: DiffMode,
+    markdown_diff_mode: DiffMode,
     split_scroll: ListState,
     generation: u64,
     loading: bool,
@@ -109,6 +111,16 @@ struct Tab {
     background_reload: bool,
     preserve_diff_scroll: bool,
     restore_split_scroll: Option<ListOffset>,
+}
+
+impl Tab {
+    fn diff_mode_for(&self, preview: Option<DiffMode>) -> DiffMode {
+        match preview {
+            Some(DiffMode::Image) => self.image_diff_mode,
+            Some(DiffMode::Markdown) => self.markdown_diff_mode,
+            _ => self.diff_mode,
+        }
+    }
 }
 struct MessageEditor {
     oid: String,
@@ -569,6 +581,7 @@ impl Nekora {
             show_diff: false,
             diff_mode: DiffMode::default(),
             image_diff_mode: DiffMode::Image,
+            markdown_diff_mode: DiffMode::Hunk,
             split_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
             generation: 0,
             loading: false,
@@ -790,11 +803,7 @@ impl Nekora {
                 cx.notify();
                 return;
             }
-            let mode = if crate::image_preview::supported(&file.path) {
-                tab.image_diff_mode
-            } else {
-                tab.diff_mode
-            };
+            let mode = tab.diff_mode_for(DiffMode::preview_for(&file.path));
             let (path, tx) = (tab.path.clone(), self.tx.clone());
             std::thread::spawn(move || {
                 let _ = tx.try_send(Message::Patch(
@@ -816,15 +825,18 @@ impl Nekora {
     }
     fn set_diff_mode(&mut self, id: usize, mode: DiffMode, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-            let image_file = tab
+            let preview = tab
                 .detail
                 .as_ref()
                 .and_then(|d| d.files.get(tab.file))
-                .is_some_and(|f| crate::image_preview::supported(&f.path));
-            let current = if image_file {
-                &mut tab.image_diff_mode
-            } else {
-                &mut tab.diff_mode
+                .and_then(|file| DiffMode::preview_for(&file.path));
+            if mode.is_preview() && preview != Some(mode) {
+                return;
+            }
+            let current = match preview {
+                Some(DiffMode::Image) => &mut tab.image_diff_mode,
+                Some(DiffMode::Markdown) => &mut tab.markdown_diff_mode,
+                _ => &mut tab.diff_mode,
             };
             if *current == mode {
                 return;
@@ -836,7 +848,7 @@ impl Nekora {
                 self.choose_file(id, file, staged, cx);
             } else {
                 tab.diff_scroll = UniformListScrollHandle::new();
-                tab.split_scroll.reset(tab.patch.preview.split_rows.len());
+                tab.split_scroll.reset(tab.patch.preview.list_len());
                 tab.patch.clear_text_selection();
             }
             cx.notify();

@@ -505,6 +505,66 @@ fn image_preview_tree_and_source_diff(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn markdown_preview_switches_between_rendered_markdown_and_source_diff(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let name = "README.md";
+    fs::write(path.join(name), "# Indexed heading\n").unwrap();
+    git(path, &["add", name]);
+    fs::write(
+        path.join(name),
+        concat!(
+            "# Working heading\n\n**Bold** and [link](https://example.com).\n\n",
+            "- [x] Complete\n\n| Key | Value |\n| --- | --- |\n| A | B |\n\n",
+            "```sh\necho test\n```\n",
+        ),
+    )
+    .unwrap();
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    assert!(ui.cx.debug_bounds("apply-diff-hunk-0").is_some());
+    ui.click("プレビュー");
+    assert!(ui.cx.debug_bounds("markdown-preview").is_some());
+    assert!(ui.cx.debug_bounds("markdown-block-4").is_some());
+    ui.click("staged");
+    assert!(ui.read(|app| {
+        let tab = app.current().unwrap();
+        tab.staged
+            && tab
+                .patch
+                .preview
+                .markdown
+                .as_ref()
+                .is_some_and(|preview| preview.as_ref().is_ok_and(|doc| doc.blocks.len() == 1))
+    }));
+    ui.click("Inline");
+    assert!(ui.read(|app| {
+        app.current()
+            .unwrap()
+            .patch
+            .preview
+            .lines
+            .iter()
+            .any(|line| line.text == "# Indexed heading")
+    }));
+
+    ui.click("open-settings");
+    let settings_handle = ui.read(|app| app.settings_window.unwrap());
+    let mut settings = VisualTestContext::from_window(settings_handle.into(), &ui.cx.cx);
+    settings.simulate_resize(size(px(700.), px(370.)));
+    click(&mut settings, "font-size-18");
+    settings.simulate_keystrokes("escape");
+    ui.ready();
+    ui.drag_horizontally("inspector-resize", -520.);
+    ui.cx.simulate_resize(size(px(1100.), px(700.)));
+    let right = ui.cx.debug_bounds("inspector-resize").unwrap().center().x;
+    assert!(right <= px(321.));
+    for mode in ["プレビュー", "Hunk", "Inline", "Split"] {
+        assert!(ui.cx.debug_bounds(mode).unwrap().right() <= right, "{mode}");
+    }
+}
+
+#[gpui::test]
 fn tab_drafts_keep_composed_text_and_refresh_external_changes(cx: &mut TestAppContext) {
     use gpui::{ClipboardItem, EntityInputHandler};
 

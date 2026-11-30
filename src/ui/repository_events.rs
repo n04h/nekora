@@ -312,7 +312,7 @@ impl Nekora {
             match result {
                 Ok(preview) => {
                     tab.patch.preview = preview;
-                    tab.split_scroll.reset(tab.patch.preview.split_rows.len());
+                    tab.split_scroll.reset(tab.patch.preview.list_len());
                     if let Some(offset) = tab.restore_split_scroll.take() {
                         tab.split_scroll.scroll_to(offset);
                     }

@@ -6,6 +6,7 @@ const MAX_DISPLAY_LINE_BYTES: usize = 8 * 1024;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
     Image,
+    Markdown,
     #[default]
     Hunk,
     Inline,
@@ -15,6 +16,7 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Image => "画像",
+            Self::Markdown => "プレビュー",
             Self::Hunk => "Hunk",
             Self::Inline => "Inline",
             Self::Split => "Split",
@@ -22,9 +24,23 @@ impl Mode {
     }
     pub fn context(self) -> usize {
         match self {
-            Self::Image => 0,
+            Self::Image | Self::Markdown => 0,
             Self::Hunk => git::HUNK_CONTEXT,
             Self::Inline | Self::Split => 1_000_000,
+        }
+    }
+
+    pub fn is_preview(self) -> bool {
+        matches!(self, Self::Image | Self::Markdown)
+    }
+
+    pub fn preview_for(path: &str) -> Option<Self> {
+        if crate::markdown_preview::supported(path) {
+            Some(Self::Markdown)
+        } else if crate::image_preview::supported(path) {
+            Some(Self::Image)
+        } else {
+            None
         }
     }
 }
@@ -34,6 +50,7 @@ impl Mode {
 #[derive(Default)]
 pub struct Preview {
     pub image: Option<Result<crate::image_preview::ImagePreview, String>>,
+    pub markdown: Option<Result<crate::markdown_preview::MarkdownPreview, String>>,
     pub limit: Option<git::PreviewLimit>,
     pub lines: Vec<DiffLine>,
     pub hunk_actions: Vec<Option<usize>>,
@@ -45,6 +62,13 @@ pub struct Preview {
 }
 
 impl Preview {
+    pub fn list_len(&self) -> usize {
+        self.markdown
+            .as_ref()
+            .and_then(|document| document.as_ref().ok())
+            .map_or(self.split_rows.len(), |document| document.blocks.len())
+    }
+
     pub fn hunk_position(&self, line: usize) -> Option<(usize, usize)> {
         let patch = self.staging.as_ref()?;
         let section = self
@@ -72,18 +96,46 @@ impl Preview {
         mode: Mode,
     ) -> anyhow::Result<Self> {
         if mode == Mode::Image {
-            let image = git::image_bytes(path, selection, file, staged)
-                .and_then(|snapshot| {
-                    snapshot
-                        .map(|(data, deleted)| {
-                            crate::image_preview::ImagePreview::decode(&file.path, &data, deleted)
-                        })
-                        .transpose()
-                })
-                .map_err(|e| format!("画像を表示できませんでした（{e}）"))
-                .transpose();
+            let image = git::preview_bytes(
+                path,
+                selection,
+                file,
+                staged,
+                crate::image_preview::MAX_BYTES,
+            )
+            .and_then(|snapshot| {
+                snapshot
+                    .map(|(data, deleted)| {
+                        crate::image_preview::ImagePreview::decode(&file.path, &data, deleted)
+                    })
+                    .transpose()
+            })
+            .map_err(|e| format!("画像を表示できませんでした（{e}）"))
+            .transpose();
             return Ok(Self {
                 image,
+                ..Self::default()
+            });
+        }
+        if mode == Mode::Markdown {
+            let markdown = git::preview_bytes(
+                path,
+                selection,
+                file,
+                staged,
+                crate::markdown_preview::MAX_BYTES,
+            )
+            .and_then(|snapshot| {
+                snapshot
+                    .map(|(data, deleted)| {
+                        crate::markdown_preview::MarkdownPreview::parse(&data, deleted)
+                    })
+                    .transpose()
+            })
+            .map_err(|error| format!("Markdown を表示できませんでした（{error}）"))
+            .transpose();
+            return Ok(Self {
+                markdown,
                 ..Self::default()
             });
         }

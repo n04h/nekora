@@ -554,12 +554,8 @@ impl Nekora {
         let file = tab.detail.as_ref().and_then(|d| d.files.get(tab.file));
         let id = tab.id;
         let index = tab.file;
-        let image_file = file.is_some_and(|f| crate::image_preview::supported(&f.path));
-        let mode = if image_file {
-            tab.image_diff_mode
-        } else {
-            tab.diff_mode
-        };
+        let preview = file.and_then(|file| DiffMode::preview_for(&file.path));
+        let mode = tab.diff_mode_for(preview);
         let split = mode == DiffMode::Split;
         let compact = viewport_width < window.rem_size() * (460. / 16.);
         let panel = column()
@@ -602,13 +598,13 @@ impl Nekora {
                             .bg(rgb(BG))
                             .children(
                                 [
-                                    DiffMode::Image,
-                                    DiffMode::Hunk,
-                                    DiffMode::Inline,
-                                    DiffMode::Split,
+                                    preview,
+                                    Some(DiffMode::Hunk),
+                                    Some(DiffMode::Inline),
+                                    Some(DiffMode::Split),
                                 ]
                                 .into_iter()
-                                .filter(|m| *m != DiffMode::Image || image_file)
+                                .flatten()
                                 .map(|choice| {
                                     super::identified(row(), choice.label())
                                         .tab_index(0)
@@ -616,6 +612,9 @@ impl Nekora {
                                         .whitespace_nowrap()
                                         .h(rems(28. / 16.))
                                         .px(px(if compact { 6. } else { 14. }))
+                                        .when(compact && preview == Some(DiffMode::Markdown), |s| {
+                                            s.text_size(rems(11. / 16.))
+                                        })
                                         .rounded(px(4.))
                                         .border_1()
                                         .border_color(gpui::transparent_black())
@@ -650,7 +649,7 @@ impl Nekora {
                             .child(file.map(|f| f.path.clone()).unwrap_or_default()),
                     )
                     .when_some(
-                        file.filter(|_| mode != DiffMode::Image)
+                        file.filter(|_| !mode.is_preview())
                             .and_then(|file| file.diff_stats(None)),
                         |s, stats| s.child(super::diff_stats_badges(stats, 11.)),
                     )
@@ -675,6 +674,11 @@ impl Nekora {
                         )
                     }),
             );
+        if mode == DiffMode::Markdown {
+            return panel
+                .child(self.markdown_preview(tab, cx))
+                .into_any_element();
+        }
         if mode == DiffMode::Image {
             let content = match &tab.patch.preview.image {
                 Some(Ok(preview)) => {
