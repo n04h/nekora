@@ -1,6 +1,6 @@
 use super::{
-    BAR, BG, CONTROL, LINE, MINT, MUTED, Nekora, PANEL, SECOND, SELECT, Tab, button, column, icon,
-    muted, row,
+    BAR, BG, CONTROL, GitActionMenu, LINE, MINT, MUTED, Nekora, Notice, PANEL, SECOND, SELECT, Tab,
+    button, column, icon, muted, row,
 };
 use crate::{
     diff::{self, Mode as DiffMode, SplitRow},
@@ -14,6 +14,42 @@ const CODE_FONT_SIZE: f32 = 12. / 16.;
 const LINE_NUMBER_WIDTH: f32 = 52.;
 const SIGN_WIDTH: f32 = 22.;
 const CODE_RIGHT_PADDING: f32 = 20.;
+const DISCARD_HUNK_LABEL: &str = "変更を取り消す";
+
+#[derive(Clone, Copy)]
+pub(super) struct DiffHunkTarget {
+    tab_id: usize,
+    generation: u64,
+    index: usize,
+}
+
+impl DiffHunkTarget {
+    fn new(tab: &Tab, index: usize) -> Self {
+        Self {
+            tab_id: tab.id,
+            generation: tab.patch.generation,
+            index,
+        }
+    }
+}
+
+fn stage_hunk_label(staged: bool) -> &'static str {
+    if staged { "Unstage Hunk" } else { "Stage Hunk" }
+}
+
+fn stage_hunk_icon(staged: bool) -> &'static str {
+    if staged { "x" } else { "plus" }
+}
+
+fn can_discard_hunk(tab: &Tab) -> bool {
+    !tab.staged
+        && tab
+            .patch
+            .preview
+            .staging
+            .as_ref()
+            .is_some_and(|patch| patch.can_discard())
+}
 
 struct HunkScroll {
     offset: Pixels,
@@ -487,25 +523,28 @@ impl Nekora {
                         cx.processor(|this, index, _, cx| {
                             let tab = this.current().unwrap();
                             let number_width = number_width(&tab.patch.preview);
-                            match tab.patch.preview.split_rows[index] {
-                                SplitRow::Meta(i) => {
-                                    this.diff_hunk_header(tab, i, cx).into_any_element()
-                                }
-                                SplitRow::Pair(left, right) => div()
-                                    .flex()
-                                    .w_full()
-                                    .child(split_cell(
-                                        left.map(|i| &tab.patch.preview.lines[i]),
-                                        true,
-                                        number_width,
-                                    ))
-                                    .child(split_cell(
-                                        right.map(|i| &tab.patch.preview.lines[i]),
-                                        false,
-                                        number_width,
-                                    ))
-                                    .into_any_element(),
-                            }
+                            let (element, line_index) = match tab.patch.preview.split_rows[index] {
+                                SplitRow::Meta(i) => (this.diff_hunk_header(tab, i, cx), Some(i)),
+                                SplitRow::Pair(left, right) => (
+                                    div()
+                                        .flex()
+                                        .w_full()
+                                        .debug_selector(|| format!("split-diff-row-{index}"))
+                                        .child(split_cell(
+                                            left.map(|i| &tab.patch.preview.lines[i]),
+                                            true,
+                                            number_width,
+                                        ))
+                                        .child(split_cell(
+                                            right.map(|i| &tab.patch.preview.lines[i]),
+                                            false,
+                                            number_width,
+                                        )),
+                                    left.or(right),
+                                ),
+                            };
+                            this.diff_hunk_row(tab, element, line_index, cx)
+                                .into_any_element()
                         }),
                     )
                     .flex_1()
@@ -545,7 +584,7 @@ impl Nekora {
                                     } else {
                                         unified_code_row(line, i, offset, number_width)
                                     };
-                                    element
+                                    this.diff_hunk_row(tab, element, Some(i), cx)
                                         .on_scroll_wheel(cx.listener(
                                             move |this, event, window, cx| {
                                                 this.scroll_diff_hunk(
@@ -619,6 +658,227 @@ impl Nekora {
         cx.stop_propagation();
     }
 
+    fn diff_hunk_row(
+        &self,
+        tab: &Tab,
+        element: Div,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(index) = line.and_then(|line| tab.patch.preview.hunk_at(line)) else {
+            return element;
+        };
+        let target = DiffHunkTarget::new(tab, index);
+        element.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if this.active_diff_hunk(target).is_some() {
+                    cx.stop_propagation();
+                    this.branch_menu = false;
+                    this.git_action_menu = Some(GitActionMenu {
+                        tab_id: target.tab_id,
+                        position: event.position,
+                        title: String::new(),
+                        oid: String::new(),
+                        branch: None,
+                        delete_branches: Vec::new(),
+                        confirmation: None,
+                        worktree: None,
+                        diff_hunk: Some(target),
+                    });
+                    window.focus(&this.focus);
+                    cx.notify();
+                }
+            }),
+        )
+    }
+
+    fn active_diff_hunk(&self, target: DiffHunkTarget) -> Option<&Tab> {
+        self.current().filter(|tab| {
+            tab.id == target.tab_id
+                && tab.selection == Some(Selection::Working)
+                && tab.show_diff
+                && !tab.busy
+                && !tab.loading
+                && !tab.patch.loading
+                && tab.patch.generation == target.generation
+                && tab
+                    .patch
+                    .preview
+                    .staging
+                    .as_ref()
+                    .is_some_and(|patch| target.index < patch.hunks.len())
+        })
+    }
+
+    fn apply_diff_hunk(&mut self, target: DiffHunkTarget, discard: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_diff_hunk(target) else {
+            return;
+        };
+        let Some(file) = tab
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.files.get(tab.file))
+        else {
+            return;
+        };
+        let Some(patch) = tab.patch.preview.staging.as_ref() else {
+            return;
+        };
+        let index = target.index;
+        let op = if discard {
+            if !can_discard_hunk(tab) {
+                return;
+            }
+            Operation::DiscardHunk {
+                file: file.clone(),
+                expected: patch.patch.clone(),
+                index,
+            }
+        } else {
+            Operation::ApplyHunk {
+                file: file.clone(),
+                staged: tab.staged,
+                expected: patch.patch.clone(),
+                index,
+            }
+        };
+        self.operate(target.tab_id, op, cx);
+    }
+
+    fn confirm_discard_diff_hunk(
+        &mut self,
+        target: DiffHunkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .active_diff_hunk(target)
+            .filter(|tab| can_discard_hunk(tab))
+        else {
+            return;
+        };
+        let Some(file) = tab
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.files.get(tab.file))
+        else {
+            return;
+        };
+        let effect = if file.status == "??" {
+            "この未追跡ファイルは削除されます。"
+        } else {
+            "このHunkの未ステージの変更が失われます。ステージ済みの内容は保持されます。"
+        };
+        let detail = format!("{}\n\n{effect}", file.path);
+        self.git_action_menu = None;
+        let response = window.prompt(
+            PromptLevel::Warning,
+            "このHunkの変更を取り消しますか？",
+            Some(&detail),
+            &[
+                PromptButton::cancel("キャンセル"),
+                PromptButton::new(DISCARD_HUNK_LABEL),
+            ],
+            cx,
+        );
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            if response.await == Ok(1) {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.active_diff_hunk(target).is_some() {
+                        this.apply_diff_hunk(target, true, cx);
+                    } else {
+                        this.notice = Some(Notice::new(
+                            "差分が変更されました。Hunkを選び直してください".into(),
+                            true,
+                            cx,
+                        ));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn diff_hunk_actions(
+        &self,
+        target: DiffHunkTarget,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(tab) = self.active_diff_hunk(target) else {
+            return div().into_any_element();
+        };
+        let viewport = window.viewport_size();
+        let margin = px(8.);
+        let width = window.rem_size() * (180. / 16.);
+        let discard = can_discard_hunk(tab);
+        let items_height = if discard { 60. } else { 28. };
+        let height = window.rem_size() * (items_height / 16.) + px(14.);
+        let x = position
+            .x
+            .clamp(margin, (viewport.width - width - margin).max(margin));
+        let y = position
+            .y
+            .clamp(margin, (viewport.height - height - margin).max(margin));
+        div()
+            .id("diff-hunk-menu-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.git_action_menu = None;
+                cx.notify();
+            }))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                column()
+                    .id("diff-hunk-menu")
+                    .absolute()
+                    .left(x)
+                    .top(y)
+                    .w(width)
+                    .p(px(6.))
+                    .gap(rems(4. / 16.))
+                    .bg(rgb(CONTROL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded(px(8.))
+                    .shadow_lg()
+                    .occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        button(
+                            "menu-stage-diff-hunk",
+                            stage_hunk_label(tab.staged),
+                            stage_hunk_icon(tab.staged),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&this.focus);
+                                this.apply_diff_hunk(target, false, cx);
+                            },
+                        )),
+                    )
+                    .when(discard, |s| {
+                        s.child(
+                            button("menu-discard-diff-hunk", DISCARD_HUNK_LABEL, "undo")
+                                .text_color(rgb(0xff9292))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    window.focus(&this.focus);
+                                    this.confirm_discard_diff_hunk(target, window, cx);
+                                })),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn diff_hunk_header(&self, tab: &Tab, line_index: usize, cx: &mut Context<Self>) -> Div {
         let line = &tab.patch.preview.lines[line_index];
         let Some(hunk) = tab
@@ -631,16 +891,8 @@ impl Nekora {
         else {
             return diff_meta(line);
         };
-        let Some(file) = tab.detail.as_ref().and_then(|d| d.files.get(tab.file)) else {
-            return diff_meta(line);
-        };
-        let Some(patch) = tab.patch.preview.staging.as_ref() else {
-            return diff_meta(line);
-        };
-        let (id, staged) = (tab.id, tab.staged);
-        let enabled = !tab.busy && !tab.loading && !tab.patch.loading;
-        let file = file.clone();
-        let expected = patch.clone();
+        let target = DiffHunkTarget::new(tab, hunk);
+        let enabled = self.active_diff_hunk(target).is_some();
         row()
             .w_full()
             .h(rems(22. / 16.))
@@ -664,12 +916,10 @@ impl Nekora {
                     ("apply-diff-hunk", hunk),
                     if tab.busy {
                         "処理中…"
-                    } else if staged {
-                        "Unstage Hunk"
                     } else {
-                        "Stage Hunk"
+                        stage_hunk_label(tab.staged)
                     },
-                    if staged { "x" } else { "plus" },
+                    stage_hunk_icon(tab.staged),
                 )
                 .flex_none()
                 .h(rems(20. / 16.))
@@ -681,19 +931,27 @@ impl Nekora {
                 .when(enabled, |s| {
                     s.on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.operate(
-                            id,
-                            Operation::ApplyHunk {
-                                file: file.clone(),
-                                staged,
-                                expected: expected.patch.clone(),
-                                index: hunk,
-                            },
-                            cx,
-                        );
+                        this.apply_diff_hunk(target, false, cx);
                     }))
                 }),
             )
+            .when(can_discard_hunk(tab), |s| {
+                s.child(
+                    button(("discard-diff-hunk", hunk), DISCARD_HUNK_LABEL, "undo")
+                        .flex_none()
+                        .h(rems(20. / 16.))
+                        .text_size(rems(11. / 16.))
+                        .text_color(rgb(0xff9292))
+                        .border_color(rgb(0x87595f))
+                        .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                        .when(enabled, |s| {
+                            s.on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.confirm_discard_diff_hunk(target, window, cx);
+                            }))
+                        }),
+                )
+            })
     }
 }
 

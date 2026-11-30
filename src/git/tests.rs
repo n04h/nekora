@@ -452,6 +452,109 @@ fn hunk_staging_rejects_stale_diff_and_invalid_selection_without_changing_index(
 }
 
 #[test]
+fn discarding_one_hunk_preserves_the_index_other_hunks_and_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = fixture();
+    let p = d.path();
+    let base: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+    let name = "note.txt";
+    commit(p, name, &base, "base");
+    run(p, &["config", "core.filemode", "true"]).unwrap();
+    let file_path = p.join(name);
+    let staged = base.replace("line 3\n", "staged\n");
+    std::fs::write(&file_path, &staged).unwrap();
+    run(p, &["add", "--", name]).unwrap();
+    let remaining = staged.replace("line 42\n", "remaining\n");
+    let changed = remaining.replace("staged\n", "unstaged on the same line\n");
+    std::fs::write(&file_path, changed).unwrap();
+    std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let file = status(p).unwrap().remove(0);
+    let snapshot = hunk_patch(p, &file, false).unwrap();
+    let tree = text(p, &["write-tree"]).unwrap();
+    assert_eq!(snapshot.hunks.len(), 2);
+    operate(
+        p,
+        &Operation::DiscardHunk {
+            file,
+            expected: snapshot.patch,
+            index: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), remaining);
+    assert_eq!(text(p, &["write-tree"]).unwrap(), tree);
+    assert_ne!(
+        std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o100,
+        0
+    );
+}
+
+#[test]
+fn discarding_file_additions_and_deletions_rechecks_the_preview() {
+    let d = fixture();
+    let p = d.path();
+    commit(p, "deleted", "original\n", "base");
+    std::fs::remove_file(p.join("deleted")).unwrap();
+    let name = "new \"file\".txt";
+    std::fs::write(p.join(name), "before").unwrap();
+    let operation = |name: &str| {
+        let file = status(p)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.path == name)
+            .unwrap();
+        let snapshot = hunk_patch(p, &file, false).unwrap();
+        Operation::DiscardHunk {
+            file,
+            expected: snapshot.patch,
+            index: 0,
+        }
+    };
+    let tree = text(p, &["write-tree"]).unwrap();
+    let stale = operation(name);
+    std::fs::write(p.join(name), "after").unwrap();
+    assert!(
+        operate(p, &stale)
+            .unwrap_err()
+            .to_string()
+            .contains("差分が変更")
+    );
+    assert_eq!(std::fs::read_to_string(p.join(name)).unwrap(), "after");
+    operate(p, &operation(name)).unwrap();
+    assert!(!p.join(name).exists());
+    operate(p, &operation("deleted")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(p.join("deleted")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(text(p, &["write-tree"]).unwrap(), tree);
+}
+
+#[test]
+fn replacing_a_binary_file_with_a_symlink_has_no_independent_hunk() {
+    let d = fixture();
+    let p = d.path();
+    std::fs::write(p.join("link"), [0, 1, 2]).unwrap();
+    run(p, &["add", "--", "link"]).unwrap();
+    run(p, &["commit", "-m", "binary"]).unwrap();
+    std::fs::remove_file(p.join("link")).unwrap();
+    std::os::unix::fs::symlink("missing-target", p.join("link")).unwrap();
+    let file = status(p).unwrap().remove(0);
+    assert!(hunk_patch(p, &file, false).unwrap().hunks.is_empty());
+}
+
+#[test]
+fn gitlink_diffs_cannot_be_discarded_as_file_content() {
+    let patch = HunkPatch::parse(concat!(
+        "diff --git a/module b/module\nindex 123..456 160000\n",
+        "--- a/module\n+++ b/module\n@@ -1 +1 @@\n-Subproject commit 123\n+Subproject commit 456\n",
+    ).into());
+    assert_eq!(patch.hunks.len(), 1);
+    assert!(!patch.can_discard());
+}
+
+#[test]
 fn bulk_staging_handles_many_files_renames_deletions_and_literal_names() {
     let d = fixture();
     let p = d.path();

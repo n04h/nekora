@@ -101,6 +101,68 @@ fn file_diff_modes_and_hunk_staging(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn right_click_stages_and_unstages_the_hunk_under_the_pointer(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let note = path.join("note.txt");
+    let base: String = (0..50).map(|n| format!("line {n}\n")).collect();
+    fs::write(&note, &base).unwrap();
+    git(path, &["add", "note.txt"]);
+    git(path, &["commit", "-m", "base lines"]);
+    let second = base.replace("line 22\n", "second change\n");
+    let changed = second.replace("line 2\n", "first change\n");
+    fs::write(&note, &changed).unwrap();
+
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    ui.click("Inline");
+    ui.context_menu("diff-code-12");
+    assert!(ui.cx.debug_bounds("menu-stage-diff-hunk").is_none());
+    ui.click("Split");
+    ui.context_menu("split-diff-row-24");
+    assert!(ui.cx.debug_bounds("menu-discard-diff-hunk").is_some());
+    ui.click("menu-stage-diff-hunk");
+    assert_eq!(
+        git::run(path, &["show", ":note.txt"]).unwrap(),
+        second.as_bytes()
+    );
+
+    ui.click("staged");
+    assert!(ui.read(|app| app.current().unwrap().staged));
+    ui.context_menu("split-diff-row-23");
+    ui.click("menu-stage-diff-hunk");
+    assert_eq!(
+        git::run(path, &["show", ":note.txt"]).unwrap(),
+        base.as_bytes()
+    );
+    assert_eq!(fs::read_to_string(note).unwrap(), changed);
+}
+
+#[gpui::test]
+fn discarding_from_the_button_and_menu_requires_confirmation(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let note = path.join("note.txt");
+    fs::write(&note, "after\n").unwrap();
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    ui.click("discard-diff-hunk-0");
+    assert!(ui.cx.cx.has_pending_prompt());
+    ui.cx.cx.simulate_prompt_answer("キャンセル");
+    ui.ready();
+    assert_eq!(fs::read_to_string(&note).unwrap(), "after\n");
+
+    ui.context_menu("diff-code-2");
+    ui.click("menu-discard-diff-hunk");
+    assert!(ui.cx.cx.has_pending_prompt());
+    assert_eq!(fs::read_to_string(&note).unwrap(), "after\n");
+    ui.cx.cx.simulate_prompt_answer("変更を取り消す");
+    ui.ready();
+    assert_eq!(fs::read_to_string(&note).unwrap(), "before\n");
+    assert!(git(path, &["diff", "--cached"]).is_empty());
+}
+
+#[gpui::test]
 fn narrow_diff_keeps_controls_visible_and_stages_the_complete_long_line(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();
@@ -141,6 +203,7 @@ fn narrow_diff_keeps_controls_visible_and_stages_the_complete_long_line(cx: &mut
         );
     }
     ui.click("Split");
+    assert!(ui.cx.debug_bounds("discard-diff-hunk-0").unwrap().right() <= right);
     assert!(ui.cx.debug_bounds("diff-shortened-lines").is_some());
     assert!(ui.read(|app| {
         app.current()

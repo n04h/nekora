@@ -24,6 +24,7 @@ impl Nekora {
             delete_branches: vec![],
             confirmation: None,
             worktree: Some(target),
+            diff_hunk: None,
         });
         cx.notify();
     }
@@ -292,6 +293,7 @@ impl Nekora {
             branch,
             confirmation: None,
             worktree: None,
+            diff_hunk: None,
         });
         cx.notify();
     }
@@ -380,6 +382,9 @@ impl Nekora {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(target) = menu.diff_hunk {
+            return self.diff_hunk_actions(target, menu.position, window, cx);
+        }
         if let Some(target) = &menu.worktree {
             return self.worktree_actions(menu, target, window, cx);
         }

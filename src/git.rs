@@ -85,6 +85,7 @@ impl FileChange {
 pub struct Hunk {
     start: usize,
     end: usize,
+    pub line_count: usize,
 }
 #[derive(Clone, Debug, Default)]
 pub struct HunkPatch {
@@ -95,13 +96,17 @@ impl HunkPatch {
     fn parse(patch: String) -> Self {
         let mut hunks: Vec<Hunk> = Vec::new();
         let mut offset = 0;
+        let mut seen_file = false;
         for line in patch.split_inclusive('\n') {
-            if line.starts_with("diff --git ") && !hunks.is_empty() {
-                // Each request is restricted to one literal file, without rename detection.
-                return Self {
-                    patch,
-                    hunks: Vec::new(),
-                };
+            if line.starts_with("diff --git ") {
+                if seen_file {
+                    // A type change can produce two records for the same path.
+                    return Self {
+                        patch,
+                        hunks: Vec::new(),
+                    };
+                }
+                seen_file = true;
             }
             if line.starts_with("@@ ") {
                 if let Some(hunk) = hunks.last_mut() {
@@ -110,7 +115,10 @@ impl HunkPatch {
                 hunks.push(Hunk {
                     start: offset,
                     end: 0,
+                    line_count: 1,
                 });
+            } else if let Some(hunk) = hunks.last_mut() {
+                hunk.line_count += 1;
             }
             offset += line.len();
         }
@@ -119,13 +127,33 @@ impl HunkPatch {
         }
         Self { patch, hunks }
     }
-    fn selected(&self, index: usize) -> Result<String> {
+
+    pub fn can_discard(&self) -> bool {
+        self.hunks.first().is_some_and(|first| {
+            !self.patch[..first.start].lines().any(|line| {
+                line.ends_with(" 160000")
+                    && (line.starts_with("index ")
+                        || line.starts_with("new file mode ")
+                        || line.starts_with("deleted file mode "))
+            })
+        })
+    }
+
+    fn selected(&self, index: usize, keep_mode_changes: bool) -> Result<String> {
         let hunk = self.hunks.get(index).context("Hunkが見つかりません")?;
-        Ok(format!(
-            "{}{}",
-            &self.patch[..self.hunks[0].start],
-            &self.patch[hunk.start..hunk.end]
-        ))
+        let header = &self.patch[..self.hunks[0].start];
+        let mut patch = String::with_capacity(header.len() + hunk.end - hunk.start);
+        // A content-only discard must preserve executable-bit changes. Keep new/deleted
+        // file headers so reversing an addition or deletion retains its Git semantics.
+        for line in header.split_inclusive('\n') {
+            if keep_mode_changes
+                || !(line.starts_with("old mode ") || line.starts_with("new mode "))
+            {
+                patch.push_str(line);
+            }
+        }
+        patch.push_str(&self.patch[hunk.start..hunk.end]);
+        Ok(patch)
     }
 }
 #[derive(Clone, Debug)]
@@ -1231,20 +1259,35 @@ pub fn hunk_patch(path: &Path, file: &FileChange, staged: bool) -> Result<HunkPa
     Ok(HunkPatch::parse(patch))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HunkAction {
+    Stage,
+    Unstage,
+    Discard,
+}
+
 fn apply_hunk(
     path: &Path,
     file: &FileChange,
-    staged: bool,
+    action: HunkAction,
     expected: &str,
     index: usize,
 ) -> Result<String> {
-    let current = hunk_patch(path, file, staged)?;
+    let current = hunk_patch(path, file, action == HunkAction::Unstage)?;
     if current.patch != expected {
         bail!("差分が変更されました。更新してHunkを選び直してください");
     }
-    let patch = current.selected(index)?;
-    let mut args = vec!["apply", "--cached", "--whitespace=nowarn"];
-    if staged {
+    if action == HunkAction::Discard && !current.can_discard() {
+        bail!("この差分はHunk単位で取り消せません");
+    }
+    let patch = current.selected(index, action != HunkAction::Discard)?;
+    let mut args = vec!["apply", "--whitespace=nowarn"];
+    if action == HunkAction::Discard {
+        args.push("--no-ignore-whitespace");
+    } else {
+        args.push("--cached");
+    }
+    if action != HunkAction::Stage {
         args.push("--reverse");
     }
     args.push("-");
@@ -1264,10 +1307,10 @@ fn apply_hunk(
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
     write_result?;
-    Ok(if staged {
-        "Hunkのステージを解除しました"
-    } else {
-        "Hunkをステージしました"
+    Ok(match action {
+        HunkAction::Stage => "Hunkをステージしました",
+        HunkAction::Unstage => "Hunkのステージを解除しました",
+        HunkAction::Discard => "Hunkの変更を取り消しました",
     }
     .into())
 }
@@ -1374,6 +1417,11 @@ pub enum Operation {
         expected: String,
         index: usize,
     },
+    DiscardHunk {
+        file: FileChange,
+        expected: String,
+        index: usize,
+    },
     Commit(String),
     AmendMessage {
         expected_head: String,
@@ -1467,7 +1515,22 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
             staged,
             expected,
             index,
-        } => apply_hunk(path, file, *staged, expected, *index),
+        } => apply_hunk(
+            path,
+            file,
+            if *staged {
+                HunkAction::Unstage
+            } else {
+                HunkAction::Stage
+            },
+            expected,
+            *index,
+        ),
+        Operation::DiscardHunk {
+            file,
+            expected,
+            index,
+        } => apply_hunk(path, file, HunkAction::Discard, expected, *index),
         Operation::Commit(message) => {
             if message.trim().is_empty() {
                 bail!("コミットメッセージを入力してください");

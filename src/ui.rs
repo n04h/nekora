@@ -132,6 +132,7 @@ struct GitActionMenu {
     delete_branches: Vec<(String, bool)>,
     confirmation: Option<Operation>,
     worktree: Option<git::Worktree>,
+    diff_hunk: Option<diff_view::DiffHunkTarget>,
 }
 
 struct Notice {
@@ -880,6 +881,13 @@ impl Nekora {
             let id = tab.id;
             tab.history_scroll
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
+            if self
+                .git_action_menu
+                .as_ref()
+                .is_some_and(|menu| menu.diff_hunk.is_some())
+            {
+                self.git_action_menu = None;
+            }
             self.reload(id, cx);
         }
     }

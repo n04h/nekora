@@ -357,7 +357,7 @@ impl Nekora {
                         }
                     }
                     let staging = op.is_staging();
-                    if staging && tab.show_diff {
+                    if (staging || matches!(op, Operation::DiscardHunk { .. })) && tab.show_diff {
                         tab.restore_file = tab
                             .detail
                             .as_ref()
@@ -373,7 +373,8 @@ impl Nekora {
                                 Operation::Redo(_) => "コミットを復元しました。",
                                 Operation::UpdateLocalFromRemote(_)
                                 | Operation::DeleteBranch { .. }
-                                | Operation::Worktree { .. } => &output,
+                                | Operation::Worktree { .. }
+                                | Operation::DiscardHunk { .. } => &output,
                                 _ => "完了しました",
                             }
                             .into(),

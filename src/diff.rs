@@ -45,6 +45,16 @@ pub struct Preview {
 }
 
 impl Preview {
+    pub fn hunk_at(&self, line: usize) -> Option<usize> {
+        let patch = self.staging.as_ref()?;
+        let section = self
+            .sections
+            .partition_point(|section| section.start <= line);
+        let header = self.sections.get(section.checked_sub(1)?)?.start;
+        let hunk = self.hunk_actions.get(header).copied().flatten()?;
+        (line - header < patch.hunks.get(hunk)?.line_count).then_some(hunk)
+    }
+
     pub fn load(
         path: &Path,
         selection: &Selection,
