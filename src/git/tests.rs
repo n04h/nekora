@@ -13,6 +13,124 @@ fn fixture() -> tempfile::TempDir {
 }
 
 #[test]
+fn working_changes_keep_staged_and_unstaged_line_counts_separate() {
+    let d = fixture();
+    let p = d.path();
+    let name = "file\tline\nname.txt";
+    commit(p, name, "one\ntwo\nthree\n", "base");
+    std::fs::write(p.join(name), "one\nthree\nstaged\nmore\n").unwrap();
+    run(p, &["add", "--", name]).unwrap();
+    std::fs::write(p.join(name), "one\nunstaged\nstaged\nmore\n").unwrap();
+
+    let repo = load(p).unwrap();
+    let file = &repo.changes[0];
+    assert_eq!(file.path, name);
+    assert_eq!(
+        file.staged_stats,
+        Some(DiffStats {
+            added: 2,
+            deleted: 1
+        })
+    );
+    assert_eq!(
+        file.unstaged_stats,
+        Some(DiffStats {
+            added: 1,
+            deleted: 1
+        })
+    );
+}
+
+#[test]
+fn working_rename_counts_use_the_old_and_new_paths_from_git() {
+    let d = fixture();
+    let p = d.path();
+    let old = "old\tname.txt";
+    let new = "new\nname.txt";
+    commit(p, old, "one\ntwo\nthree\n", "base");
+    run(p, &["config", "status.renames", "true"]).unwrap();
+    run(p, &["config", "diff.renames", "false"]).unwrap();
+    run(p, &["mv", "--", old, new]).unwrap();
+    std::fs::write(p.join(new), "one\ntwo\nthree\nfour\n").unwrap();
+
+    let detail = detail(p, &Selection::Working).unwrap();
+    let file = &detail.files[0];
+    assert_eq!(file.path, new);
+    assert_eq!(file.old_path.as_deref(), Some(old));
+    assert_eq!(
+        file.staged_stats,
+        Some(DiffStats {
+            added: 0,
+            deleted: 0
+        })
+    );
+    assert_eq!(
+        file.unstaged_stats,
+        Some(DiffStats {
+            added: 1,
+            deleted: 0
+        })
+    );
+}
+
+#[test]
+fn working_counts_include_new_text_and_skip_binary_and_oversized_files() {
+    let d = fixture();
+    let p = d.path();
+    commit(
+        p,
+        ".gitattributes",
+        "forced diff\nopaque -diff\ncustom diff=custom\n",
+        "attributes",
+    );
+    run(p, &["config", "diff.custom.binary", "true"]).unwrap();
+    std::fs::write(p.join("new text"), b"one\r\ntwo").unwrap();
+    std::fs::write(p.join("binary"), b"\0a\n").unwrap();
+    std::fs::write(p.join("forced"), b"\0a\n").unwrap();
+    std::fs::write(p.join("opaque"), b"text\n").unwrap();
+    std::fs::write(p.join("custom"), b"text\n").unwrap();
+    std::fs::File::create(p.join("large"))
+        .unwrap()
+        .set_len(MAX_DIFF_FILE_BYTES + 1)
+        .unwrap();
+    std::os::unix::fs::symlink("missing target", p.join("link")).unwrap();
+
+    let detail = detail(p, &Selection::Working).unwrap();
+    let counts = |name| {
+        detail
+            .files
+            .iter()
+            .find(|file| file.path == name)
+            .unwrap()
+            .unstaged_stats
+    };
+    assert_eq!(
+        counts("new text"),
+        Some(DiffStats {
+            added: 2,
+            deleted: 0
+        })
+    );
+    assert_eq!(
+        counts("forced"),
+        Some(DiffStats {
+            added: 1,
+            deleted: 0
+        })
+    );
+    assert_eq!(
+        counts("link"),
+        Some(DiffStats {
+            added: 1,
+            deleted: 0
+        })
+    );
+    for name in ["binary", "opaque", "custom", "large"] {
+        assert_eq!(counts(name), None, "{name}");
+    }
+}
+
+#[test]
 fn image_preview_uses_the_selected_snapshot_and_recovers_deleted_content() {
     let d = fixture();
     let p = d.path();
@@ -2104,7 +2222,13 @@ fn empty_repository_and_initial_commit() {
     let sel = Selection::Commit(repo.commits[0].oid.clone());
     let detail = detail(p, &sel).unwrap();
     assert_eq!(detail.files.len(), 1);
-    assert_eq!(detail.files[0].added, "1");
+    assert_eq!(
+        detail.files[0].commit_stats,
+        Some(DiffStats {
+            added: 1,
+            deleted: 0
+        })
+    );
     assert!(
         patch(p, &sel, &detail.files[0], false)
             .unwrap()

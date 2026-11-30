@@ -2,7 +2,7 @@
 mod partial;
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Read, Seek, Write},
     ops::Range,
     path::{Path, PathBuf},
@@ -67,8 +67,9 @@ pub struct FileChange {
     pub path: String,
     pub old_path: Option<String>,
     pub status: String,
-    pub added: String,
-    pub deleted: String,
+    pub commit_stats: Option<DiffStats>,
+    pub staged_stats: Option<DiffStats>,
+    pub unstaged_stats: Option<DiffStats>,
     pub staged: bool,
     pub unstaged: bool,
     pub stash_untracked: bool,
@@ -78,9 +79,19 @@ impl FileChange {
         self.status.contains('U') || matches!(self.status.as_str(), "AA" | "DD")
     }
 
-    pub fn has_diff_stats(&self) -> bool {
-        self.added.parse::<usize>().is_ok() && self.deleted.parse::<usize>().is_ok()
+    pub fn diff_stats(&self, staged: Option<bool>) -> Option<DiffStats> {
+        match staged {
+            None => self.commit_stats,
+            Some(true) => self.staged_stats,
+            Some(false) => self.unstaged_stats,
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffStats {
+    pub added: usize,
+    pub deleted: usize,
 }
 #[derive(Clone, Debug)]
 pub struct Hunk {
@@ -773,7 +784,7 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
             }
         }
     }
-    let changes = status(&path)?;
+    let changes = working_changes(&path)?;
     // A dirty checkout may be older than the latest 500 commits on other refs.
     // Keep its actual HEAD available so the WIP node can connect to it.
     let history = if !changes.is_empty()
@@ -845,6 +856,150 @@ pub fn status(path: &Path) -> Result<Vec<FileChange>> {
     status_paths(path, &[])
 }
 
+fn working_changes(path: &Path) -> Result<Vec<FileChange>> {
+    let mut files = status(path)?;
+    for staged in [true, false] {
+        let side = usize::from(!staged);
+        let relevant = |file: &FileChange| {
+            !file.conflicted() && file.status != "??" && file.status.as_bytes()[side] != b' '
+        };
+        if !files.iter().any(relevant) {
+            continue;
+        }
+        let has_status = |status| {
+            files
+                .iter()
+                .filter(|file| relevant(file))
+                .any(|file| file.status.as_bytes()[side] == status)
+        };
+        let rename_option = if has_status(b'C') {
+            "--find-copies"
+        } else if has_status(b'R') {
+            "--find-renames"
+        } else {
+            "--no-renames"
+        };
+        let mut options = vec![rename_option];
+        if staged {
+            options.push("--cached");
+        }
+        // Status remains available if Git cannot compute optional line counts.
+        let Ok(stats) = numstat(path, &options) else {
+            continue;
+        };
+        let stats: HashMap<_, _> = stats
+            .into_iter()
+            .map(|record| (record.path, (record.old_path, record.stats)))
+            .collect();
+        for file in files.iter_mut().filter(|file| relevant(file)) {
+            let old_path = matches!(file.status.as_bytes()[side], b'R' | b'C')
+                .then_some(file.old_path.as_deref())
+                .flatten();
+            let counts = stats
+                .get(&file.path)
+                .filter(|(old, _)| old.as_deref() == old_path)
+                .and_then(|(_, counts)| *counts);
+            if staged {
+                file.staged_stats = counts;
+            } else {
+                file.unstaged_stats = counts;
+            }
+        }
+    }
+    if files.iter().any(|file| file.status == "??") {
+        let overrides = untracked_binary_overrides(path, &files).unwrap_or_default();
+        for file in files.iter_mut().filter(|file| file.status == "??") {
+            file.unstaged_stats =
+                untracked_stats(&path.join(&file.path), overrides.get(&file.path).copied());
+        }
+    }
+    Ok(files)
+}
+
+fn untracked_binary_overrides(path: &Path, files: &[FileChange]) -> Result<HashMap<String, bool>> {
+    let mut input = tempfile::tempfile()?;
+    for file in files.iter().filter(|file| file.status == "??") {
+        input.write_all(file.path.as_bytes())?;
+        input.write_all(b"\0")?;
+    }
+    input.rewind()?;
+    let output = command(path, &["check-attr", "-z", "--stdin", "diff"])
+        .stdin(input)
+        .output()?;
+    let raw = checked_stdout(output)?;
+    let mut fields = raw.split(|&b| b == 0);
+    let mut overrides = HashMap::new();
+    let mut drivers = HashMap::new();
+    while let (Some(file), Some(_), Some(value)) = (fields.next(), fields.next(), fields.next()) {
+        let binary = match value {
+            b"unset" => Some(true),
+            b"set" => Some(false),
+            b"unspecified" => None,
+            driver => *drivers.entry(driver).or_insert_with(|| {
+                let key = format!("diff.{}.binary", String::from_utf8_lossy(driver));
+                text(path, &["config", "--bool", "--get", &key])
+                    .ok()?
+                    .parse::<bool>()
+                    .ok()
+            }),
+        };
+        if let Some(binary) = binary {
+            overrides.insert(String::from_utf8_lossy(file).into_owned(), binary);
+        }
+    }
+    Ok(overrides)
+}
+
+fn untracked_stats(path: &Path, binary: Option<bool>) -> Option<DiffStats> {
+    use std::os::unix::ffi::OsStrExt;
+
+    if binary == Some(true) {
+        return None;
+    }
+    let metadata = path.symlink_metadata().ok()?;
+    if metadata.file_type().is_symlink() {
+        let target = std::fs::read_link(path).ok()?;
+        let added = target
+            .as_os_str()
+            .as_bytes()
+            .split_inclusive(|&b| b == b'\n')
+            .count();
+        return Some(DiffStats { added, deleted: 0 });
+    }
+    if !metadata.is_file() || metadata.len() > MAX_DIFF_FILE_BYTES {
+        return None;
+    }
+    let mut reader = std::fs::File::open(path)
+        .ok()?
+        .take(MAX_DIFF_FILE_BYTES + 1);
+    let mut buffer = [0; 16 * 1024];
+    let mut size = 0;
+    let mut lines = 0;
+    let mut last = None;
+    loop {
+        let count = reader.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        let bytes = &buffer[..count];
+        // Git checks the first 8000 bytes for NUL unless attributes override it.
+        let sniff = 8000_u64.saturating_sub(size).min(count as u64) as usize;
+        if binary.is_none() && bytes[..sniff].contains(&0) {
+            return None;
+        }
+        size += count as u64;
+        if size > MAX_DIFF_FILE_BYTES {
+            return None;
+        }
+        lines += bytes.iter().filter(|&&b| b == b'\n').count();
+        last = bytes.last().copied();
+    }
+    Some(DiffStats {
+        added: lines + usize::from(last.is_some_and(|byte| byte != b'\n')),
+        deleted: 0,
+    })
+}
+
 fn status_paths(path: &Path, paths: &[&str]) -> Result<Vec<FileChange>> {
     let mut args = vec![
         "status",
@@ -890,45 +1045,71 @@ fn changed_files(
     tip: &str,
     stash_untracked: bool,
 ) -> Result<Vec<FileChange>> {
+    Ok(numstat(path, &["--no-renames", base, tip])?
+        .into_iter()
+        .map(|record| FileChange {
+            path: record.path,
+            commit_stats: record.stats,
+            status: if stash_untracked { "A" } else { "M" }.into(),
+            stash_untracked,
+            ..Default::default()
+        })
+        .collect())
+}
+
+struct Numstat {
+    path: String,
+    old_path: Option<String>,
+    stats: Option<DiffStats>,
+}
+
+fn numstat(path: &Path, options: &[&str]) -> Result<Vec<Numstat>> {
     let threshold = format!("core.bigFileThreshold={MAX_DIFF_FILE_BYTES}");
-    let raw = run(
-        path,
-        &[
-            "-c",
-            &threshold,
-            "diff",
-            "--numstat",
-            "-z",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            base,
-            tip,
-            "--",
-        ],
-    )?;
-    let mut files = Vec::new();
-    for record in raw.split(|&b| b == 0) {
+    let mut args = vec![
+        "-c",
+        &threshold,
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
+    args.extend_from_slice(options);
+    args.push("--");
+    let raw = run(path, &args)?;
+    let mut records = raw.split(|&b| b == 0);
+    let mut stats = Vec::new();
+    let parse_count = |bytes| std::str::from_utf8(bytes).ok()?.parse::<usize>().ok();
+    while let Some(record) = records.next() {
         let mut fields = record.splitn(3, |&b| b == b'\t');
-        if let (Some(added), Some(deleted), Some(name)) =
+        let (Some(added), Some(deleted), Some(name)) =
             (fields.next(), fields.next(), fields.next())
-        {
-            files.push(FileChange {
-                path: String::from_utf8_lossy(name).into(),
-                added: String::from_utf8_lossy(added).into(),
-                deleted: String::from_utf8_lossy(deleted).into(),
-                status: if stash_untracked { "A" } else { "M" }.into(),
-                stash_untracked,
-                ..Default::default()
-            });
-        }
+        else {
+            continue;
+        };
+        // Renames and copies put NUL before the old path and between the two paths.
+        let (old_path, name) = if name.is_empty() {
+            let (Some(old), Some(new)) = (records.next(), records.next()) else {
+                break;
+            };
+            (Some(String::from_utf8_lossy(old).into_owned()), new)
+        } else {
+            (None, name)
+        };
+        stats.push(Numstat {
+            path: String::from_utf8_lossy(name).into_owned(),
+            old_path,
+            stats: parse_count(added)
+                .zip(parse_count(deleted))
+                .map(|(added, deleted)| DiffStats { added, deleted }),
+        });
     }
-    Ok(files)
+    Ok(stats)
 }
 
 pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
     if *selection == Selection::Working {
-        return Ok(Detail::working(status(path)?.into()));
+        return Ok(Detail::working(working_changes(path)?.into()));
     }
     let oid = match selection {
         Selection::Commit(s) | Selection::Stash(s) => s,

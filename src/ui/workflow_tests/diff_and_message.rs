@@ -1,6 +1,38 @@
 use super::*;
 
 #[gpui::test]
+fn working_file_rows_show_counts_beside_both_stage_controls(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let file = path.join("note.txt");
+    fs::write(&file, "staged\n").unwrap();
+    git(path, &["add", "note.txt"]);
+    fs::write(&file, "staged\nunstaged\n").unwrap();
+    let mut ui = Workspace::open(cx, &[path]);
+    for view in ["リスト", "ツリー"] {
+        ui.click(view);
+        for (stats, action) in [
+            ("inspector-file-stats-1-unstaged-0", "stage-file-unstaged-0"),
+            ("inspector-file-stats-1-staged-0", "stage-file-staged-0"),
+        ] {
+            let stats = ui.cx.debug_bounds(stats).unwrap();
+            let action = ui.cx.debug_bounds(action).unwrap();
+            assert!(stats.right() <= action.left());
+        }
+    }
+    ui.click("stage-file-unstaged-0");
+    assert!(ui.read(|app| {
+        let file = &app.current().unwrap().detail.as_ref().unwrap().files[0];
+        file.staged_stats
+            == Some(git::DiffStats {
+                added: 2,
+                deleted: 1,
+            })
+            && file.unstaged_stats.is_none()
+    }));
+}
+
+#[gpui::test]
 fn horizontal_scroll_moves_only_the_hovered_hunk(cx: &mut TestAppContext) {
     use gpui::{ScrollDelta, ScrollWheelEvent, point};
 

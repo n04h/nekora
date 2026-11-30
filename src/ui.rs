@@ -204,6 +204,24 @@ fn muted(text: impl Into<SharedString>) -> Div {
         .text_color(rgb(MUTED))
         .child(text.into())
 }
+
+fn diff_stats_badges(stats: git::DiffStats, font_size: f32) -> Div {
+    row()
+        .flex_none()
+        .gap(rems(4. / 16.))
+        .text_size(rems(font_size / 16.))
+        .whitespace_nowrap()
+        .child(
+            div()
+                .text_color(rgb(0xa8dcb7))
+                .child(format!("+{}", stats.added)),
+        )
+        .child(
+            div()
+                .text_color(rgb(0xee9a98))
+                .child(format!("−{}", stats.deleted)),
+        )
+}
 // GPUI's test window resolves these selectors after layout.
 fn identified(element: Div, id: impl Into<ElementId>) -> Stateful<Div> {
     let id = id.into();
@@ -1882,6 +1900,8 @@ impl Nekora {
             };
             let file = &detail.files[index];
             let path = file.path.clone();
+            let stats = file.diff_stats(group.staged());
+            let has_stage_control_and_stats = group.staged().is_some() && stats.is_some();
             identified(
                 base,
                 SharedString::from(format!("inspector-file-{id}-{}-{index}", group.key())),
@@ -1892,6 +1912,7 @@ impl Nekora {
             .focus(|s| s.border_color(rgb(MINT)))
             .cursor_pointer()
             .when(selected && tab.file == index, |s| s.bg(rgb(SELECT)))
+            .when(has_stage_control_and_stats, |s| s.flex_wrap())
             .hover(|s| s.bg(rgb(CONTROL)))
             .tooltip(move |_, cx| cx.new(|_| ToolbarHint(hint.clone())).into())
             .when(tree, |s| s.child(div().w(px(10.)).flex_none()))
@@ -1900,10 +1921,16 @@ impl Nekora {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .when(has_stage_control_and_stats, |s| s.min_w(rems(36. / 16.)))
                     .truncate()
                     .text_size(rems(12. / 16.))
                     .child(entry.name),
             )
+            .when_some(stats, |s, stats| {
+                s.child(diff_stats_badges(stats, 10.).debug_selector(|| {
+                    format!("inspector-file-stats-{id}-{}-{index}", group.key())
+                }))
+            })
             .when_some(group.staged(), |s, staged| {
                 s.child(
                     button(
@@ -1912,6 +1939,7 @@ impl Nekora {
                         if staged { "x" } else { "plus" },
                     )
                     .flex_none()
+                    .when(has_stage_control_and_stats, |s| s.ml_auto())
                     .text_size(rems(10. / 16.))
                     .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1928,20 +1956,6 @@ impl Nekora {
                             );
                         }
                     })),
-                )
-            })
-            .when(group == FileGroup::Commit && file.has_diff_stats(), |s| {
-                s.child(
-                    div()
-                        .text_size(rems(10. / 16.))
-                        .text_color(rgb(0xa8dcb7))
-                        .child(format!("+{}", file.added)),
-                )
-                .child(
-                    div()
-                        .text_size(rems(10. / 16.))
-                        .text_color(rgb(0xee9a98))
-                        .child(format!("−{}", file.deleted)),
                 )
             })
             .on_click(cx.listener(move |this, _, _, cx| {

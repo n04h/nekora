@@ -540,21 +540,9 @@ impl Nekora {
                             .child(file.map(|f| f.path.clone()).unwrap_or_default()),
                     )
                     .when_some(
-                        file.filter(|f| mode != DiffMode::Image && f.has_diff_stats()),
-                        |s, f| {
-                            s.child(
-                                div()
-                                    .text_size(rems(11. / 16.))
-                                    .text_color(rgb(0xa8dcb7))
-                                    .child(format!("+{}", f.added)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(rems(11. / 16.))
-                                    .text_color(rgb(0xee9a98))
-                                    .child(format!("−{}", f.deleted)),
-                            )
-                        },
+                        file.filter(|_| mode != DiffMode::Image)
+                            .and_then(|file| file.diff_stats(None)),
+                        |s, stats| s.child(super::diff_stats_badges(stats, 11.)),
                     )
                     .when(tab.selection == Some(Selection::Working), |s| {
                         s.child(
