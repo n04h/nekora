@@ -45,14 +45,23 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub fn hunk_at(&self, line: usize) -> Option<usize> {
+    pub fn hunk_position(&self, line: usize) -> Option<(usize, usize)> {
         let patch = self.staging.as_ref()?;
         let section = self
             .sections
             .partition_point(|section| section.start <= line);
         let header = self.sections.get(section.checked_sub(1)?)?.start;
         let hunk = self.hunk_actions.get(header).copied().flatten()?;
-        (line - header < patch.hunks.get(hunk)?.line_count).then_some(hunk)
+        let offset = line - header;
+        (offset < patch.hunks.get(hunk)?.line_count).then_some((hunk, offset))
+    }
+
+    pub fn can_stage_line(&self, line: usize) -> bool {
+        matches!(self.lines[line].kind, '+' | '-')
+            && self
+                .staging
+                .as_ref()
+                .is_some_and(|patch| patch.can_stage_line())
     }
 
     pub fn load(

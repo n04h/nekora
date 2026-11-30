@@ -113,6 +113,127 @@ fn apply_test_hunk(path: &Path, name: &str, staged: bool, index: usize) {
     .unwrap();
 }
 
+fn apply_test_hunk_line(path: &Path, name: &str, staged: bool, kind: char, number: usize) {
+    let file = status(path)
+        .unwrap()
+        .into_iter()
+        .find(|file| file.path == name)
+        .unwrap();
+    let patch = hunk_patch(path, &file, staged).unwrap();
+    let mut index = None;
+    let mut offset = 0;
+    for line in diff_lines(&patch.patch) {
+        if line.kind == '@' {
+            index = Some(index.map_or(0, |index| index + 1));
+            offset = 0;
+        }
+        if line.kind == kind && (if kind == '+' { line.new } else { line.old }) == Some(number) {
+            operate(
+                path,
+                &Operation::ApplyHunkLine {
+                    file,
+                    staged,
+                    expected: patch.patch,
+                    index: index.unwrap(),
+                    offset,
+                },
+            )
+            .unwrap();
+            return;
+        }
+        offset += 1;
+    }
+    panic!("missing {kind} line {number}");
+}
+
+#[test]
+fn stages_and_unstages_one_replacement_without_moving_neighboring_lines() {
+    let d = fixture();
+    let p = d.path();
+    let name = "同じ Hunk.txt";
+    commit(p, name, "start\nA\nB\nC\nend\n", "base");
+    let changed = "start\na\nb\nc\nend\n";
+    std::fs::write(p.join(name), changed).unwrap();
+    apply_test_hunk_line(p, name, false, '+', 3);
+    assert_eq!(
+        run(p, &["show", &format!(":{name}")]).unwrap(),
+        b"start\nA\nb\nC\nend\n"
+    );
+    run(p, &["add", "--", name]).unwrap();
+    apply_test_hunk_line(p, name, true, '-', 3);
+    assert_eq!(
+        run(p, &["show", &format!(":{name}")]).unwrap(),
+        b"start\na\nB\nc\nend\n"
+    );
+    assert_eq!(std::fs::read_to_string(p.join(name)).unwrap(), changed);
+}
+
+#[test]
+fn one_line_operations_preserve_file_presence_and_final_newlines() {
+    let d = fixture();
+    let p = d.path();
+    let name = "space \"name\".txt";
+    let original = "one\ntwo\n最後";
+    let index_contents = || run(p, &["show", &format!(":{name}")]);
+    std::fs::write(p.join(name), original).unwrap();
+    apply_test_hunk_line(p, name, false, '+', 3);
+    assert_eq!(index_contents().unwrap(), "最後".as_bytes());
+    apply_test_hunk_line(p, name, true, '+', 1);
+    assert!(index_contents().is_err());
+    assert_eq!(std::fs::read_to_string(p.join(name)).unwrap(), original);
+
+    commit(p, name, original, "base");
+    std::fs::remove_file(p.join(name)).unwrap();
+    apply_test_hunk_line(p, name, false, '-', 2);
+    assert_eq!(index_contents().unwrap(), "one\n最後".as_bytes());
+    run(p, &["add", "-u"]).unwrap();
+    apply_test_hunk_line(p, name, true, '-', 2);
+    assert_eq!(index_contents().unwrap(), b"two\n");
+    assert!(!p.join(name).exists());
+}
+
+#[test]
+fn stages_one_unpaired_insertion_after_an_unterminated_line() {
+    let d = fixture();
+    let p = d.path();
+    let name = "no-final-newline";
+    commit(p, name, "start\nold", "base");
+    std::fs::write(p.join(name), "start\nchanged\nextra").unwrap();
+    apply_test_hunk_line(p, name, false, '+', 3);
+    assert_eq!(
+        run(p, &["show", ":no-final-newline"]).unwrap(),
+        b"start\nold\nextra"
+    );
+}
+
+#[test]
+fn staging_one_line_does_not_stage_the_executable_bit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = fixture();
+    let p = d.path();
+    let name = "script";
+    commit(p, name, "one\ntwo\n", "base");
+    run(p, &["config", "core.filemode", "true"]).unwrap();
+    std::fs::write(p.join(name), "first\nsecond\n").unwrap();
+    std::fs::set_permissions(p.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    apply_test_hunk_line(p, name, false, '+', 1);
+    assert_eq!(run(p, &["show", ":script"]).unwrap(), b"first\ntwo\n");
+    assert!(
+        text(p, &["ls-files", "--stage", "--", name])
+            .unwrap()
+            .starts_with("100644 ")
+    );
+    assert_ne!(
+        std::fs::metadata(p.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o100,
+        0
+    );
+}
+
 #[test]
 fn diff_view_hunk_buttons_stage_and_unstage_the_displayed_change_in_every_mode() {
     for mode in [

@@ -2459,11 +2459,17 @@ impl Render for Nekora {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_resize(cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.finish_resize(cx);
+                    this.finish_diff_text_selection();
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_resize(cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.finish_resize(cx);
+                    this.finish_diff_text_selection();
+                }),
             )
             .on_action(|_: &FocusNext, w, _| w.focus_next())
             .on_action(|_: &FocusPrevious, w, _| w.focus_prev())
@@ -2483,6 +2489,7 @@ impl Render for Nekora {
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::search))
+            .on_action(cx.listener(Self::copy_diff_text))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::close))
             .child(self.chrome(cx))

@@ -40,6 +40,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", ui::Refresh, None),
         KeyBinding::new("cmd-b", ui::ToggleSidebar, None),
         KeyBinding::new("cmd-f", ui::Search, None),
+        KeyBinding::new("cmd-c", input::Copy, Some("Nekora")),
         KeyBinding::new("cmd-1", ui::GoHome, None),
         KeyBinding::new("cmd-w", ui::CloseTab, None),
         KeyBinding::new("cmd-q", ui::Quit, None),

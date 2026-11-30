@@ -139,6 +139,55 @@ fn right_click_stages_and_unstages_the_hunk_under_the_pointer(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn dragged_text_targets_one_line_for_staging_and_unstaging(cx: &mut TestAppContext) {
+    use gpui::point;
+
+    let dir = repository();
+    let path = dir.path();
+    let note = path.join("note.txt");
+    fs::write(&note, "start\nold alpha\nold bravo\nold charlie\nend\n").unwrap();
+    git(path, &["add", "note.txt"]);
+    git(path, &["commit", "-m", "three adjacent rows"]);
+    let changed = "start\nnew alpha\nnew bravo\nnew charlie\nend\n";
+    fs::write(&note, changed).unwrap();
+
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    let bounds = ui.cx.debug_bounds("diff-code-6").unwrap();
+    let start = point(bounds.center().x, bounds.center().y);
+    let end = point(bounds.right() + px(12.), bounds.center().y);
+    ui.cx
+        .simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    ui.cx
+        .simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    ui.cx
+        .simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    ui.cx.simulate_keystrokes("cmd-c");
+    assert_eq!(
+        ui.cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some("bravo")
+    );
+    ui.context_menu("diff-code-6");
+    ui.click("menu-stage-diff-line");
+    assert_eq!(
+        git::run(path, &["show", ":note.txt"]).unwrap(),
+        b"start\nold alpha\nnew bravo\nold charlie\nend\n"
+    );
+
+    // Populate the staged side with all three replacements to test a single-row unstage.
+    ui.click("apply-diff-hunk-0");
+    ui.click("staged");
+    ui.click("Split");
+    ui.context_menu("diff-split-before-3");
+    ui.click("menu-stage-diff-line");
+    assert_eq!(
+        git::run(path, &["show", ":note.txt"]).unwrap(),
+        b"start\nnew alpha\nold bravo\nnew charlie\nend\n"
+    );
+    assert_eq!(fs::read_to_string(note).unwrap(), changed);
+}
+
+#[gpui::test]
 fn discarding_from_the_button_and_menu_requires_confirmation(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();
