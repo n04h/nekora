@@ -167,6 +167,48 @@ fn horizontal_scroll_moves_only_the_hovered_hunk(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn long_partial_changes_appear_in_all_text_diff_modes(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let note = path.join("note.txt");
+    let context = " 共通の設定 ".repeat(120);
+    fs::write(&note, format!("設定\tmode=manual;{context};quota=10\n")).unwrap();
+    git(path, &["add", "note.txt"]);
+    git(path, &["commit", "-m", "original settings"]);
+    fs::write(&note, format!("設定\tmode=AUTO;{context};quota=90\n")).unwrap();
+
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    for mode in ["Hunk", "Inline", "Split"] {
+        ui.click(mode);
+        let spans = ui.read(|app| {
+            let preview = &app.current().unwrap().patch.preview;
+            [1, 2].map(|index| {
+                preview
+                    .changed_spans(index)
+                    .iter()
+                    .map(|range| preview.lines[index].text[range.clone()].to_owned())
+                    .collect::<Vec<_>>()
+            })
+        });
+        assert_eq!(spans[0], ["manual", "1"]);
+        assert_eq!(spans[1], ["AUTO", "9"]);
+        if mode == "Split" {
+            assert!(
+                ui.cx
+                    .debug_bounds("diff-split-after-2")
+                    .unwrap()
+                    .size
+                    .height
+                    > px(22.)
+            );
+        } else {
+            assert!(ui.cx.debug_bounds("diff-code-2").is_some());
+        }
+    }
+}
+
+#[gpui::test]
 fn inline_and_split_scrollbars_reach_changes_in_unseen_rows(cx: &mut TestAppContext) {
     use gpui::point;
 

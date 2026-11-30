@@ -242,6 +242,71 @@ fn diff_colors(kind: char) -> (u32, u32) {
         _ => (BG, 0xd3dad6),
     }
 }
+
+fn diff_text_highlights(
+    line: &DiffLine,
+    changes: &[Range<usize>],
+    selection: Option<Range<usize>>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut highlights = Vec::new();
+    let selection = selection.filter(|range| !range.is_empty());
+    if !changes.is_empty() {
+        let (background, foreground) = match line.kind {
+            '+' => (0x3d7053, 0xecfff0),
+            '-' => (0x884d51, 0xfff0ef),
+            _ => unreachable!("only added or deleted lines have character changes"),
+        };
+        let style = HighlightStyle {
+            background_color: Some(rgb(background).into()),
+            color: Some(rgb(foreground).into()),
+            ..Default::default()
+        };
+        let mut tabs = line
+            .text
+            .bytes()
+            .enumerate()
+            .filter_map(|(index, byte)| (byte == b'\t').then_some(index))
+            .peekable();
+        let mut tab_offset = 0;
+        let mut display_index = |index| {
+            while tabs.next_if(|&tab| tab < index).is_some() {
+                tab_offset += 3;
+            }
+            index + tab_offset
+        };
+        for change in changes {
+            let start = display_index(change.start);
+            let end = display_index(change.end);
+            if let Some(selected) = &selection {
+                if start < selected.start {
+                    highlights.push((start..end.min(selected.start), style));
+                }
+                if end > selected.end {
+                    highlights.push((start.max(selected.end)..end, style));
+                }
+            } else {
+                highlights.push((start..end, style));
+            }
+        }
+    }
+    if let Some(selected) = selection {
+        // The selection color takes precedence and text runs must be disjoint.
+        let index = highlights.partition_point(|(range, _)| range.end <= selected.start);
+        highlights.insert(
+            index,
+            (
+                selected,
+                HighlightStyle {
+                    background_color: Some(rgb(0x35698d).into()),
+                    color: Some(rgb(super::TEXT).into()),
+                    ..Default::default()
+                },
+            ),
+        );
+    }
+    highlights
+}
+
 fn diff_sign(kind: char) -> &'static str {
     match kind {
         '+' => "+",
@@ -379,26 +444,17 @@ impl Nekora {
         offset: Option<Pixels>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let content: SharedString = tab.patch.preview.lines[cell.line]
-            .text
-            .replace('\t', "    ")
-            .into();
+        let preview = &tab.patch.preview;
+        let line = &preview.lines[cell.line];
+        let content: SharedString = line.text.replace('\t', "    ").into();
         let mut text = StyledText::new(content.clone());
-        if let Some(range) = tab
+        let selection = tab
             .patch
             .text_selection
-            .as_ref()
-            .and_then(|selection| selection.range(cell, content.len()))
-            .filter(|range| !range.is_empty())
-        {
-            text = text.with_highlights([(
-                range,
-                HighlightStyle {
-                    background_color: Some(rgb(0x35698d).into()),
-                    color: Some(rgb(super::TEXT).into()),
-                    ..Default::default()
-                },
-            )]);
+            .and_then(|selection| selection.range(cell, content.len()));
+        let highlights = diff_text_highlights(line, preview.changed_spans(cell.line), selection);
+        if !highlights.is_empty() {
+            text = text.with_highlights(highlights);
         }
         let id = tab.id;
         let generation = tab.patch.generation;
@@ -1379,7 +1435,31 @@ impl Nekora {
 
 #[cfg(test)]
 mod tests {
-    use super::PatchState;
+    use super::{DiffLine, PatchState, diff_text_highlights};
+    use gpui::rgb;
+
+    #[test]
+    fn tab_expansion_and_selection_keep_change_highlights_in_order() {
+        let line = DiffLine {
+            old: None,
+            new: Some(1),
+            kind: '+',
+            text: "a\t猫\tb".into(),
+        };
+        let changes = [1..5, 6..7];
+        let colors: Vec<_> = diff_text_highlights(&line, &changes, Some(3..12))
+            .into_iter()
+            .map(|(range, style)| (range, style.background_color.unwrap()))
+            .collect();
+        assert_eq!(
+            colors,
+            [
+                (1..3, rgb(0x3d7053).into()),
+                (3..12, rgb(0x35698d).into()),
+                (12..13, rgb(0x3d7053).into()),
+            ]
+        );
+    }
 
     #[test]
     fn changing_selection_cancels_loading_and_old_replies_cannot_finish_a_new_request() {

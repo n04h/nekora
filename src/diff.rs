@@ -1,7 +1,11 @@
+mod intraline;
+
 use crate::git::{self, DiffLine, FileChange, HunkPatch, Selection};
-use std::{ops::Range, path::Path, sync::Arc};
+use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
+use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_DISPLAY_LINE_BYTES: usize = 8 * 1024;
+const INTRALINE_WORK_BUDGET: usize = 2_000_000;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -61,9 +65,14 @@ pub struct Preview {
     pub sections: Vec<TextSection>,
     pub max_line_number: usize,
     pub shortened_lines: bool,
+    intraline_changes: HashMap<usize, intraline::Spans>,
 }
 
 impl Preview {
+    pub fn changed_spans(&self, line: usize) -> &[Range<usize>] {
+        self.intraline_changes.get(&line).map_or(&[], Vec::as_slice)
+    }
+
     pub fn list_len(&self) -> usize {
         self.markdown
             .as_ref()
@@ -187,9 +196,11 @@ impl Preview {
                 }
             }
         };
-        // Shorten the display after matching the canonical patch. Git still receives the
-        // exact patch, including any text beyond the display limit.
-        let shortened_lines = shorten_display_lines(&mut lines);
+        let rows = split_rows(&lines);
+        let mut intraline_changes = intraline_changes(&lines, &rows);
+        // Match the original lines before shortening so the ellipsis and any text past
+        // the cutoff on the other side cannot show up as changes.
+        let shortened_lines = shorten_display_lines(&mut lines, &mut intraline_changes);
         let max_line_number = lines
             .iter()
             .flat_map(|line| [line.old, line.new])
@@ -200,20 +211,19 @@ impl Preview {
         let (split_rows, inline_marks, split_marks) = if mode == Mode::Hunk {
             Default::default()
         } else {
-            let split_rows = split_rows(&lines);
             let inline_marks = ChangeMarks::from_rows(
                 lines
                     .iter()
                     .map(|line| (line.kind == '+', line.kind == '-')),
             );
-            let split_marks = ChangeMarks::from_rows(split_rows.iter().map(|row| match *row {
+            let split_marks = ChangeMarks::from_rows(rows.iter().map(|row| match *row {
                 SplitRow::Pair(left, right) => (
                     right.is_some_and(|i| lines[i].kind == '+'),
                     left.is_some_and(|i| lines[i].kind == '-'),
                 ),
                 SplitRow::Meta(_) => (false, false),
             }));
-            (split_rows, Arc::new(inline_marks), Arc::new(split_marks))
+            (rows, Arc::new(inline_marks), Arc::new(split_marks))
         };
         Ok(Self {
             split_rows,
@@ -225,6 +235,7 @@ impl Preview {
             hunk_actions,
             max_line_number,
             shortened_lines,
+            intraline_changes,
             ..Self::default()
         })
     }
@@ -259,17 +270,46 @@ impl ChangeMarks {
     }
 }
 
-fn shorten_display_lines(lines: &mut [DiffLine]) -> bool {
+fn intraline_changes(lines: &[DiffLine], rows: &[SplitRow]) -> HashMap<usize, intraline::Spans> {
+    let mut changes = HashMap::new();
+    let mut budget = INTRALINE_WORK_BUDGET;
+    for row in rows {
+        let SplitRow::Pair(Some(old), Some(new)) = *row else {
+            continue;
+        };
+        if old != new {
+            let (deleted, added) =
+                intraline::changed_spans(&lines[old].text, &lines[new].text, &mut budget);
+            for (line, spans) in [(old, deleted), (new, added)] {
+                if !spans.is_empty() {
+                    changes.insert(line, spans);
+                }
+            }
+        }
+    }
+    changes
+}
+
+fn shorten_display_lines(
+    lines: &mut [DiffLine],
+    changes: &mut HashMap<usize, intraline::Spans>,
+) -> bool {
     let mut shortened = false;
-    for line in lines {
+    for (line_index, line) in lines.iter_mut().enumerate() {
         // A tab uses four bytes once expanded for display.
         if line.text.len() <= MAX_DISPLAY_LINE_BYTES / 4 {
             continue;
         }
         let mut display_bytes = 0;
-        for (index, ch) in line.text.char_indices() {
-            display_bytes += if ch == '\t' { 4 } else { ch.len_utf8() };
+        for (index, grapheme) in line.text.grapheme_indices(true) {
+            display_bytes += if grapheme == "\t" { 4 } else { grapheme.len() };
             if display_bytes > MAX_DISPLAY_LINE_BYTES {
+                if let Some(spans) = changes.get_mut(&line_index) {
+                    spans.retain_mut(|range| {
+                        range.end = range.end.min(index);
+                        range.start < range.end
+                    });
+                }
                 let mut prefix = line.text[..index].to_owned();
                 prefix.push('…');
                 line.text = prefix;
@@ -401,9 +441,7 @@ pub fn split_rows(lines: &[DiffLine]) -> Vec<SplitRow> {
                     }
                     i += 1;
                 }
-                for n in 0..old.len().max(new.len()) {
-                    rows.push(SplitRow::Pair(old.get(n).copied(), new.get(n).copied()));
-                }
+                align_replacements(&mut rows, lines, &old, &new);
                 rows.extend(notes.into_iter().map(SplitRow::Meta));
             }
             ' ' => {
@@ -417,6 +455,66 @@ pub fn split_rows(lines: &[DiffLine]) -> Vec<SplitRow> {
         }
     }
     rows
+}
+
+fn align_replacements(rows: &mut Vec<SplitRow>, lines: &[DiffLine], old: &[usize], new: &[usize]) {
+    let (shorter, longer, reversed) = if old.len() <= new.len() {
+        (old, new, false)
+    } else {
+        (new, old, true)
+    };
+    let pair = |short, long| {
+        if reversed {
+            SplitRow::Pair(Some(long), short)
+        } else {
+            SplitRow::Pair(short, Some(long))
+        }
+    };
+    let mut cursor = 0;
+    for (index, &line) in shorter.iter().enumerate() {
+        // Look past nearby insertions/deletions when there is a stronger match,
+        // without letting large replacement blocks become a second full diff.
+        let extra = (longer.len() - cursor) - (shorter.len() - index);
+        let mut next = cursor;
+        if extra > 0 {
+            let text = &lines[line].text;
+            let mut best = shared_edges(text, &lines[longer[cursor]].text);
+            for (i, &candidate) in longer
+                .iter()
+                .enumerate()
+                .skip(cursor + 1)
+                .take(extra.min(4))
+            {
+                let score = shared_edges(text, &lines[candidate].text);
+                if score >= 8 && score > best {
+                    best = score;
+                    next = i;
+                }
+            }
+        }
+        rows.extend(longer[cursor..next].iter().map(|&line| pair(None, line)));
+        rows.push(pair(Some(line), longer[next]));
+        cursor = next + 1;
+    }
+    rows.extend(longer[cursor..].iter().map(|&line| pair(None, line)));
+}
+
+fn shared_edges(left: &str, right: &str) -> usize {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    let prefix = left
+        .iter()
+        .zip(right)
+        .take(64)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let suffix = left[prefix..]
+        .iter()
+        .rev()
+        .zip(right[prefix..].iter().rev())
+        .take(64)
+        .take_while(|(left, right)| left == right)
+        .count();
+    prefix + suffix
 }
 
 #[cfg(test)]
@@ -514,6 +612,48 @@ mod tests {
                 SplitRow::Pair(None, Some(6)),
             ]
         );
+    }
+
+    #[test]
+    fn nearby_inserted_or_deleted_row_does_not_hide_a_modified_line() {
+        for (patch, old, new, unmatched) in [
+            (
+                "@@ -1 +1,2 @@\n-feature: enabled\n+unrelated new line\n+feature: disabled\n",
+                1,
+                3,
+                2,
+            ),
+            (
+                "@@ -1,2 +1 @@\n-unrelated old line\n-feature: enabled\n+feature: disabled\n",
+                2,
+                3,
+                1,
+            ),
+        ] {
+            let lines = diff_lines(patch);
+            let rows = split_rows(&lines);
+            assert!(rows.contains(&SplitRow::Pair(Some(old), Some(new))));
+            let changes = intraline_changes(&lines, &rows);
+            assert!(!changes.contains_key(&unmatched));
+            assert_eq!(&lines[old].text[changes[&old][0].clone()], "en");
+            assert_eq!(&lines[new].text[changes[&new][0].clone()], "dis");
+        }
+    }
+
+    #[test]
+    fn shortened_lines_keep_actual_visible_spans_and_ignore_the_ellipsis() {
+        let common = "x".repeat(MAX_DISPLAY_LINE_BYTES);
+        let mut lines = diff_lines(&format!(
+            "@@ -1 +1 @@\n-prefix A{common}old tail\n+prefix BB{common}new tail\n"
+        ));
+        let mut changes = intraline_changes(&lines, &split_rows(&lines));
+        assert!(changes.values().all(|spans| spans.len() == 2));
+        assert!(shorten_display_lines(&mut lines, &mut changes));
+        for (index, text) in [(1, "A"), (2, "BB")] {
+            assert!(lines[index].text.ends_with('…'));
+            assert_eq!(changes[&index].len(), 1);
+            assert_eq!(&lines[index].text[changes[&index][0].clone()], text);
+        }
     }
     #[test]
     fn split_keeps_no_newline_and_binary_messages() {
