@@ -219,21 +219,73 @@ fn muted(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-fn diff_stats_badges(stats: git::DiffStats, font_size: f32) -> Div {
+#[derive(Clone, Copy)]
+struct DiffStatColumns {
+    added: Rems,
+    deleted: Rems,
+}
+
+impl DiffStatColumns {
+    const FONT_SIZE: f32 = 10.;
+
+    fn for_working_files(files: &[git::FileChange]) -> Self {
+        let mut max_added = 0;
+        let mut max_deleted = 0;
+        for stats in files
+            .iter()
+            .flat_map(|file| [file.staged_stats, file.unstaged_stats])
+            .flatten()
+        {
+            max_added = max_added.max(stats.added);
+            max_deleted = max_deleted.max(stats.deleted);
+        }
+        let width = |count: usize| {
+            let digits = count.checked_ilog10().unwrap_or(0) + 1;
+            // Reserve a glyph for the sign and use the same Menlo advances in both groups.
+            rems((digits.max(2) + 1) as f32 * 0.62 * Self::FONT_SIZE / 16.)
+        };
+        Self {
+            added: width(max_added),
+            deleted: width(max_deleted),
+        }
+    }
+}
+
+fn diff_stats_badges(
+    stats: git::DiffStats,
+    font_size: f32,
+    columns: Option<DiffStatColumns>,
+) -> Div {
     row()
-        .flex_none()
+        .when_else(
+            columns.is_some(),
+            |s| s.flex_initial().min_w_0().font_family("Menlo"),
+            |s| s.flex_none(),
+        )
         .gap(rems(4. / 16.))
         .text_size(rems(font_size / 16.))
         .whitespace_nowrap()
-        .child(
-            div()
-                .text_color(rgb(0xa8dcb7))
-                .child(format!("+{}", stats.added)),
-        )
-        .child(
-            div()
-                .text_color(rgb(0xee9a98))
-                .child(format!("−{}", stats.deleted)),
+        .children(
+            [
+                (
+                    format!("+{}", stats.added),
+                    0xa8dcb7,
+                    columns.map(|c| c.added),
+                ),
+                (
+                    format!("−{}", stats.deleted),
+                    0xee9a98,
+                    columns.map(|c| c.deleted),
+                ),
+            ]
+            .map(|(label, color, width)| {
+                div()
+                    .text_color(rgb(color))
+                    .when_some(width, |s, width| {
+                        s.w(width).min_w_0().truncate().text_right()
+                    })
+                    .child(label)
+            }),
         )
 }
 // GPUI's test window resolves these selectors after layout.
@@ -1846,6 +1898,7 @@ impl Nekora {
         tab: &Tab,
         detail: &Detail,
         group: FileGroup,
+        stat_columns: Option<DiffStatColumns>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let id = tab.id;
@@ -1860,15 +1913,15 @@ impl Nekora {
         )
         .into_iter()
         .map(|entry| {
-            let hint: SharedString = entry.path.clone().into();
+            let indent = entry.depth.min(6) as f32 * 10.;
             let base = row()
                 .min_h(rems(32. / 16.))
-                .pl(px(7. + entry.depth.min(6) as f32 * 10.))
-                .pr(px(7.))
+                .px(px(7.))
                 .gap(rems(6. / 16.))
                 .rounded(px(5.));
             let Some(index) = entry.file else {
                 let key = (group, entry.path.clone());
+                let hint: SharedString = entry.path.clone().into();
                 let closed = tab.collapsed_files.contains(&key);
                 let contains_selected = selected
                     && detail
@@ -1876,6 +1929,7 @@ impl Nekora {
                         .get(tab.file)
                         .is_some_and(|f| f.path.starts_with(&format!("{}/", entry.path)));
                 return base
+                    .pl(px(7. + indent))
                     .id(SharedString::from(format!(
                         "file-folder-{id}-{}-{}",
                         group.key(),
@@ -1919,7 +1973,12 @@ impl Nekora {
             let file = &detail.files[index];
             let path = file.path.clone();
             let stats = file.diff_stats(group.staged());
-            let has_stage_control_and_stats = group.staged().is_some() && stats.is_some();
+            let hint: SharedString = match (stat_columns, stats) {
+                (Some(_), Some(stats)) => {
+                    format!("{}  +{}  −{}", entry.path, stats.added, stats.deleted).into()
+                }
+                _ => entry.path.into(),
+            };
             identified(
                 base,
                 SharedString::from(format!("inspector-file-{id}-{}-{index}", group.key())),
@@ -1930,35 +1989,49 @@ impl Nekora {
             .focus(|s| s.border_color(rgb(MINT)))
             .cursor_pointer()
             .when(selected && tab.file == index, |s| s.bg(rgb(SELECT)))
-            .when(has_stage_control_and_stats, |s| s.flex_wrap())
             .hover(|s| s.bg(rgb(CONTROL)))
             .tooltip(move |_, cx| cx.new(|_| ToolbarHint(hint.clone())).into())
-            .when(tree, |s| s.child(div().w(px(10.)).flex_none()))
-            .child(icon("file").size(px(13.)))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .when(has_stage_control_and_stats, |s| s.min_w(rems(36. / 16.)))
-                    .truncate()
-                    .text_size(rems(12. / 16.))
-                    .child(entry.name),
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    row()
+                        .ml(px(indent))
+                        .gap(rems(6. / 16.))
+                        .when(tree, |s| s.child(div().w(px(10.)).flex_none()))
+                        .child(icon("file").size(px(13.)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(rems(12. / 16.))
+                                .child(entry.name),
+                        ),
+                ),
             )
             .when_some(stats, |s, stats| {
-                s.child(diff_stats_badges(stats, 10.).debug_selector(|| {
-                    format!("inspector-file-stats-{id}-{}-{index}", group.key())
-                }))
+                s.child(
+                    diff_stats_badges(stats, DiffStatColumns::FONT_SIZE, stat_columns)
+                        .debug_selector(|| {
+                            format!("inspector-file-stats-{id}-{}-{index}", group.key())
+                        }),
+                )
             })
             .when_some(group.staged(), |s, staged| {
+                let label = if staged {
+                    "ステージを解除"
+                } else {
+                    "ステージに追加"
+                };
                 s.child(
                     button(
                         SharedString::from(format!("stage-file-{}-{index}", group.key())),
-                        if staged { "解除" } else { "ステージ" },
-                        if staged { "x" } else { "plus" },
+                        "",
+                        if staged { "minus" } else { "plus" },
                     )
+                    .w(rems(28. / 16.))
+                    .px_0()
                     .flex_none()
-                    .when(has_stage_control_and_stats, |s| s.ml_auto())
-                    .text_size(rems(10. / 16.))
+                    .justify_center()
+                    .tooltip(move |_, cx| cx.new(|_| ToolbarHint(label.into())).into())
                     .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -1994,6 +2067,7 @@ impl Nekora {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = tab.id;
+        let stat_columns = DiffStatColumns::for_working_files(&detail.files);
         let enabled = !tab.busy && !tab.loading;
         let can_commit = enabled
             && detail.files.iter().any(|f| f.staged)
@@ -2123,7 +2197,7 @@ impl Nekora {
                                             } else {
                                                 "すべてステージ"
                                             },
-                                            if staged { "x" } else { "plus" },
+                                            if staged { "minus" } else { "plus" },
                                         )
                                         .flex_none()
                                         .text_size(rems(10. / 16.))
@@ -2159,6 +2233,7 @@ impl Nekora {
                                 } else {
                                     FileGroup::Unstaged
                                 },
+                                Some(stat_columns),
                                 cx,
                             ))
                     })),
@@ -2336,7 +2411,7 @@ impl Nekora {
                             .py(rems(12. / 16.)),
                         )
                     })
-                    .children(self.file_rows(tab, detail, FileGroup::Commit, cx)),
+                    .children(self.file_rows(tab, detail, FileGroup::Commit, None, cx)),
             )
             .into_any_element()
     }

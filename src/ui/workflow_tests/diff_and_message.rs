@@ -1,35 +1,92 @@
 use super::*;
 
 #[gpui::test]
-fn working_file_rows_show_counts_beside_both_stage_controls(cx: &mut TestAppContext) {
+fn working_file_rows_align_counts_and_stage_controls(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();
     let file = path.join("note.txt");
-    fs::write(&file, "staged\n").unwrap();
+    let staged_text = "staged\n".repeat(1234);
+    fs::write(&file, &staged_text).unwrap();
     git(path, &["add", "note.txt"]);
-    fs::write(&file, "staged\nunstaged\n").unwrap();
+    let working_text = staged_text + "unstaged\n";
+    fs::write(&file, &working_text).unwrap();
+    fs::write(path.join("binary.dat"), b"\0binary").unwrap();
+    let nested = path.join("nested/one/two/three/four/five");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        nested.join(format!("{}.txt", "long-name-".repeat(16))),
+        "text\n",
+    )
+    .unwrap();
+
     let mut ui = Workspace::open(cx, &[path]);
+    ui.click("open-settings");
+    let handle = ui.read(|app| app.settings_window.unwrap());
+    let mut settings = VisualTestContext::from_window(handle.into(), &ui.cx.cx);
+    settings.simulate_resize(size(px(700.), px(370.)));
+    click(&mut settings, "font-size-18");
+    settings.simulate_keystrokes("escape");
+    ui.ready();
+    ui.cx.simulate_resize(size(px(1440.), px(1200.)));
+    ui.drag_horizontally("inspector-resize", 120.);
+
     for view in ["リスト", "ツリー"] {
         ui.click(view);
-        for (stats, action) in [
-            ("inspector-file-stats-1-unstaged-0", "stage-file-unstaged-0"),
-            ("inspector-file-stats-1-staged-0", "stage-file-staged-0"),
+        let staged_action = ui.cx.debug_bounds("stage-file-staged-0").unwrap();
+        let staged_stats = ui
+            .cx
+            .debug_bounds("inspector-file-stats-1-staged-0")
+            .unwrap();
+        for (action, stats) in [
+            ("stage-file-unstaged-0", "inspector-file-stats-1-unstaged-0"),
+            ("stage-file-unstaged-2", "inspector-file-stats-1-unstaged-2"),
         ] {
-            let stats = ui.cx.debug_bounds(stats).unwrap();
             let action = ui.cx.debug_bounds(action).unwrap();
+            let stats = ui.cx.debug_bounds(stats).unwrap();
+            assert_eq!(action.left(), staged_action.left());
+            assert_eq!(action.size.width, staged_action.size.width);
+            assert!((action.size.width - action.size.height).abs() <= px(0.5));
+            assert_eq!(stats.left(), staged_stats.left());
+            assert_eq!(stats.right(), staged_stats.right());
+            assert!((stats.center().y - action.center().y).abs() <= px(0.5));
             assert!(stats.right() <= action.left());
         }
+        let binary_action = ui.cx.debug_bounds("stage-file-unstaged-1").unwrap();
+        assert_eq!(binary_action.left(), staged_action.left());
+        assert!(
+            ui.cx
+                .debug_bounds("inspector-file-stats-1-unstaged-1")
+                .is_none()
+        );
     }
+
     ui.click("stage-file-unstaged-0");
-    assert!(ui.read(|app| {
+    assert_eq!(
+        git(path, &["show", ":note.txt"]).lines().last(),
+        Some("unstaged"),
+    );
+    let counts = ui.read(|app| {
         let file = &app.current().unwrap().detail.as_ref().unwrap().files[0];
-        file.staged_stats
-            == Some(git::DiffStats {
-                added: 2,
+        (file.staged_stats, file.unstaged_stats)
+    });
+    assert_eq!(
+        counts,
+        (
+            Some(git::DiffStats {
+                added: 1235,
                 deleted: 1,
-            })
-            && file.unstaged_stats.is_none()
-    }));
+            }),
+            None,
+        ),
+    );
+    ui.click("inspector-file-1-staged-0");
+    ui.cx.simulate_keystrokes("tab");
+    ui.cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    ui.ready();
+    assert!(git(path, &["diff", "--cached", "--", "note.txt"]).is_empty());
+    assert_eq!(fs::read_to_string(file).unwrap(), working_text);
 }
 
 #[gpui::test]

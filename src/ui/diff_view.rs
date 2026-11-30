@@ -651,7 +651,7 @@ impl Nekora {
                     .when_some(
                         file.filter(|_| !mode.is_preview())
                             .and_then(|file| file.diff_stats(None)),
-                        |s, stats| s.child(super::diff_stats_badges(stats, 11.)),
+                        |s, stats| s.child(super::diff_stats_badges(stats, 11., None)),
                     )
                     .when(tab.selection == Some(Selection::Working), |s| {
                         s.child(
