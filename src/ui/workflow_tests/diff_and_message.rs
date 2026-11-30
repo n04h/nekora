@@ -44,6 +44,24 @@ fn horizontal_scroll_moves_only_the_hovered_hunk(cx: &mut TestAppContext) {
     assert_eq!(ui.cx.debug_bounds(second).unwrap().left(), second_x);
     assert_eq!(ui.cx.debug_bounds("apply-diff-hunk-0"), Some(action));
 
+    let second_position = point(
+        second_x + px(20.),
+        ui.cx.debug_bounds(second).unwrap().center().y,
+    );
+    ui.cx.simulate_event(ScrollWheelEvent {
+        position: second_position,
+        delta: ScrollDelta::Lines(point(0., -4.)),
+        modifiers: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert_eq!(
+        ui.cx.debug_bounds(second).unwrap().left(),
+        second_x - px(88.)
+    );
+
     ui.cx.simulate_event(ScrollWheelEvent {
         position,
         delta: ScrollDelta::Pixels(point(px(0.), px(-72.))),
@@ -80,6 +98,94 @@ fn file_diff_modes_and_hunk_staging(cx: &mut TestAppContext) {
         fs::read_to_string(path.join("note.txt")).unwrap(),
         "after\n"
     );
+}
+
+#[gpui::test]
+fn narrow_diff_keeps_controls_visible_and_stages_the_complete_long_line(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let name = format!("{}.svg", "long-name-".repeat(16));
+    let prefix = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\" data-x=\"{}",
+        "a".repeat(8 * 1024 - 100)
+    );
+    let svg = format!("{prefix}{}\"/>\n", "🧪".repeat(128));
+    fs::write(path.join(&name), &svg).unwrap();
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("open-settings");
+    let handle = ui.read(|app| app.settings_window.unwrap());
+    let mut settings = VisualTestContext::from_window(handle.into(), &ui.cx.cx);
+    settings.simulate_resize(size(px(700.), px(370.)));
+    click(&mut settings, "font-size-18");
+    settings.simulate_keystrokes("escape");
+    ui.ready();
+
+    ui.click("inspector-file-1-unstaged-0");
+    ui.drag_horizontally("inspector-resize", -520.);
+    ui.cx.simulate_resize(size(px(1100.), px(700.)));
+    let right = ui.cx.debug_bounds("inspector-resize").unwrap().center().x;
+    assert!(right <= px(321.));
+    for selector in [
+        "back-to-graph",
+        "画像",
+        "Hunk",
+        "Inline",
+        "Split",
+        "unstaged",
+        "staged",
+    ] {
+        let bounds = ui.cx.debug_bounds(selector).unwrap();
+        assert!(
+            bounds.left() >= px(0.) && bounds.right() <= right,
+            "{selector}: {bounds:?}"
+        );
+    }
+    ui.click("Split");
+    assert!(ui.cx.debug_bounds("diff-shortened-lines").is_some());
+    assert!(ui.read(|app| {
+        app.current()
+            .unwrap()
+            .patch
+            .preview
+            .lines
+            .iter()
+            .any(|line| {
+                line.kind == '+'
+                    && line.text.ends_with('…')
+                    && line.text.len() <= 8 * 1024 + "…".len()
+            })
+    }));
+    ui.click("apply-diff-hunk-0");
+    assert_eq!(
+        git::run(path, &["show", &format!(":{name}")]).unwrap(),
+        svg.as_bytes()
+    );
+}
+
+#[gpui::test]
+fn oversized_unstaged_file_has_an_empty_staged_preview(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path.join("note.txt"))
+        .unwrap()
+        .set_len(33 * 1024 * 1024)
+        .unwrap();
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    assert_eq!(
+        ui.read(|app| app.current().unwrap().patch.preview.limit),
+        Some(git::PreviewLimit::FileSize)
+    );
+    ui.click("staged");
+    assert!(ui.read(|app| {
+        let tab = app.current().unwrap();
+        tab.staged
+            && tab.show_diff
+            && tab.patch.preview.limit.is_none()
+            && tab.patch.preview.lines.is_empty()
+    }));
 }
 
 #[gpui::test]

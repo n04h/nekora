@@ -18,11 +18,12 @@ const CODE_RIGHT_PADDING: f32 = 20.;
 struct HunkScroll {
     offset: Pixels,
     width_in_rems: f32,
+    last_measured_line: usize,
 }
 
 impl HunkScroll {
-    fn max_offset(&self, viewport_width: Pixels, rem_size: Pixels) -> Pixels {
-        let gutters = px(2. * LINE_NUMBER_WIDTH + SIGN_WIDTH + CODE_RIGHT_PADDING);
+    fn max_offset(&self, viewport_width: Pixels, rem_size: Pixels, number_width: f32) -> Pixels {
+        let gutters = rem_size * (2. * number_width) + px(SIGN_WIDTH + CODE_RIGHT_PADDING);
         (rem_size * self.width_in_rems + gutters - viewport_width).max(px(0.))
     }
 }
@@ -80,12 +81,17 @@ fn diff_sign(kind: char) -> &'static str {
         _ => "",
     }
 }
-fn line_number(number: Option<usize>) -> Div {
+fn number_width(preview: &diff::Preview) -> f32 {
+    let digits = 1 + preview.max_line_number.checked_ilog10().unwrap_or(0);
+    LINE_NUMBER_WIDTH.max((8 * digits + 10) as f32) / 16.
+}
+
+fn line_number(number: Option<usize>, width: f32) -> Div {
     div()
-        .w(px(LINE_NUMBER_WIDTH))
+        .w(rems(width))
         .flex_none()
         .text_right()
-        .pr(px(10.))
+        .pr(rems(10. / 16.))
         .truncate()
         .text_color(rgb(MUTED))
         .child(number.map(|n| n.to_string()).unwrap_or_default())
@@ -104,13 +110,14 @@ fn diff_meta(line: &DiffLine) -> Div {
         .truncate()
         .child(line.text.clone())
 }
-fn split_cell(line: Option<&DiffLine>, old: bool) -> Div {
+fn split_cell(line: Option<&DiffLine>, old: bool, number_width: f32) -> Div {
     let (bg, fg) = line.map(|l| diff_colors(l.kind)).unwrap_or((PANEL, MUTED));
     row()
         .items_start()
         .w(relative(0.5))
         .min_w_0()
         .min_h(rems(22. / 16.))
+        .overflow_hidden()
         .border_r_1()
         .border_color(rgb(LINE))
         .bg(rgb(bg))
@@ -120,6 +127,7 @@ fn split_cell(line: Option<&DiffLine>, old: bool) -> Div {
         .line_height(rems(22. / 16.))
         .child(line_number(
             line.and_then(|l| if old { l.old } else { l.new }),
+            number_width,
         ))
         .child(
             div()
@@ -140,7 +148,7 @@ fn split_cell(line: Option<&DiffLine>, old: bool) -> Div {
         )
 }
 
-fn unified_code_row(line: &DiffLine, index: usize, offset: Pixels) -> Div {
+fn unified_code_row(line: &DiffLine, index: usize, offset: Pixels, number_width: f32) -> Div {
     let (bg, fg) = diff_colors(line.kind);
     row()
         .h(rems(CODE_ROW_HEIGHT))
@@ -150,8 +158,8 @@ fn unified_code_row(line: &DiffLine, index: usize, offset: Pixels) -> Div {
         .line_height(rems(CODE_ROW_HEIGHT))
         .bg(rgb(bg))
         .text_color(rgb(fg))
-        .child(line_number(line.old))
-        .child(line_number(line.new))
+        .child(line_number(line.old, number_width))
+        .child(line_number(line.new, number_width))
         .child(
             div()
                 .w(px(SIGN_WIDTH))
@@ -177,8 +185,35 @@ fn unified_code_row(line: &DiffLine, index: usize, offset: Pixels) -> Div {
         )
 }
 
+fn code_width_in_rems(line: &DiffLine, window: &Window) -> f32 {
+    let text = line.text.replace('\t', "    ");
+    if text.is_empty() {
+        return 0.;
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: font("Menlo"),
+        color: rgb(SECOND).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let rem_size = window.rem_size();
+    let width = window
+        .text_system()
+        .shape_line(text.into(), rem_size * CODE_FONT_SIZE, &[run], None)
+        .width;
+    width / rem_size
+}
+
 impl Nekora {
-    pub(super) fn diff(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn diff(
+        &self,
+        tab: &Tab,
+        viewport_width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let file = tab.detail.as_ref().and_then(|d| d.files.get(tab.file));
         let id = tab.id;
         let index = tab.file;
@@ -189,6 +224,7 @@ impl Nekora {
             tab.diff_mode
         };
         let split = mode == DiffMode::Split;
+        let compact = viewport_width < window.rem_size() * (460. / 16.);
         let panel = column()
             .flex_1()
             .h_full()
@@ -200,14 +236,25 @@ impl Nekora {
                 row()
                     .h(rems(40. / 16.))
                     .flex_none()
-                    .px(px(12.))
-                    .gap(rems(12. / 16.))
+                    .px(px(if compact { 8. } else { 12. }))
+                    .gap(px(if compact { 4. } else { 12. }))
                     .bg(rgb(BAR))
                     .border_b_1()
                     .border_color(rgb(LINE))
                     .child(
-                        button("back-to-graph", "グラフへ戻る", "git-branch")
-                            .on_click(cx.listener(|this, _, _, cx| this.back_to_graph(cx))),
+                        button(
+                            "back-to-graph",
+                            if compact { "" } else { "グラフへ戻る" },
+                            "git-branch",
+                        )
+                        .flex_none()
+                        .when(compact, |s| {
+                            s.px(px(7.)).tooltip(|_, cx| {
+                                cx.new(|_| super::ToolbarHint("グラフへ戻る (Esc)".into()))
+                                    .into()
+                            })
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.back_to_graph(cx))),
                     )
                     .child(div().flex_1())
                     .child(
@@ -228,8 +275,10 @@ impl Nekora {
                                 .map(|choice| {
                                     super::identified(row(), choice.label())
                                         .tab_index(0)
+                                        .flex_none()
+                                        .whitespace_nowrap()
                                         .h(rems(28. / 16.))
-                                        .px(px(14.))
+                                        .px(px(if compact { 6. } else { 14. }))
                                         .rounded(px(4.))
                                         .border_1()
                                         .border_color(gpui::transparent_black())
@@ -251,8 +300,8 @@ impl Nekora {
                 row()
                     .h(rems(36. / 16.))
                     .flex_none()
-                    .px(px(16.))
-                    .gap(rems(8. / 16.))
+                    .px(px(if compact { 8. } else { 16. }))
+                    .gap(px(if compact { 4. } else { 8. }))
                     .border_b_1()
                     .border_color(rgb(LINE))
                     .child(icon("file-code"))
@@ -263,23 +312,28 @@ impl Nekora {
                             .truncate()
                             .child(file.map(|f| f.path.clone()).unwrap_or_default()),
                     )
-                    .when_some(file.filter(|_| mode != DiffMode::Image), |s, f| {
-                        s.child(
-                            div()
-                                .text_size(rems(11. / 16.))
-                                .text_color(rgb(0xa8dcb7))
-                                .child(format!("+{}", f.added)),
-                        )
-                        .child(
-                            div()
-                                .text_size(rems(11. / 16.))
-                                .text_color(rgb(0xee9a98))
-                                .child(format!("−{}", f.deleted)),
-                        )
-                    })
+                    .when_some(
+                        file.filter(|f| mode != DiffMode::Image && f.has_diff_stats()),
+                        |s, f| {
+                            s.child(
+                                div()
+                                    .text_size(rems(11. / 16.))
+                                    .text_color(rgb(0xa8dcb7))
+                                    .child(format!("+{}", f.added)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(11. / 16.))
+                                    .text_color(rgb(0xee9a98))
+                                    .child(format!("−{}", f.deleted)),
+                            )
+                        },
+                    )
                     .when(tab.selection == Some(Selection::Working), |s| {
                         s.child(
                             button("unstaged", "作業ツリー", "file-code")
+                                .flex_none()
+                                .when(compact, |s| s.px(px(6.)).gap(px(4.)))
                                 .when(!tab.staged, |s| s.bg(rgb(SELECT)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.choose_file(id, index, false, cx)
@@ -287,6 +341,8 @@ impl Nekora {
                         )
                         .child(
                             button("staged", "ステージ済み", "circle-check")
+                                .flex_none()
+                                .when(compact, |s| s.px(px(6.)).gap(px(4.)))
                                 .when(tab.staged, |s| s.bg(rgb(SELECT)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.choose_file(id, index, true, cx)
@@ -372,10 +428,22 @@ impl Nekora {
                             } else {
                                 "ファイル全体 · 削除 / 追加を一列で表示"
                             })
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .pl(px(16.)),
                         )
                     }),
             )
+            .when(tab.patch.preview.shortened_lines, |s| {
+                s.child(
+                    muted("長い行は先頭の 8 KiB まで表示しています")
+                        .debug_selector(|| "diff-shortened-lines".to_owned())
+                        .flex_none()
+                        .px(px(16.))
+                        .py(px(4.)),
+                )
+            })
             .when(tab.patch.preview.lines.is_empty(), |s| {
                 let limit = tab.patch.preview.limit;
                 let message = if let Some(limit) = limit {
@@ -418,6 +486,7 @@ impl Nekora {
                         tab.split_scroll.clone(),
                         cx.processor(|this, index, _, cx| {
                             let tab = this.current().unwrap();
+                            let number_width = number_width(&tab.patch.preview);
                             match tab.patch.preview.split_rows[index] {
                                 SplitRow::Meta(i) => {
                                     this.diff_hunk_header(tab, i, cx).into_any_element()
@@ -428,10 +497,12 @@ impl Nekora {
                                     .child(split_cell(
                                         left.map(|i| &tab.patch.preview.lines[i]),
                                         true,
+                                        number_width,
                                     ))
                                     .child(split_cell(
                                         right.map(|i| &tab.patch.preview.lines[i]),
                                         false,
+                                        number_width,
                                     ))
                                     .into_any_element(),
                             }
@@ -449,6 +520,7 @@ impl Nekora {
                         cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                             let tab = this.current().unwrap();
                             let preview = &tab.patch.preview;
+                            let number_width = number_width(preview);
                             let viewport_width =
                                 tab.diff_scroll.0.borrow().base_handle.bounds().size.width;
                             range
@@ -460,22 +532,25 @@ impl Nekora {
                                     let offset = tab.patch.hunk_scroll.get(&section).map_or(
                                         px(0.),
                                         |scroll| {
-                                            scroll.offset.min(
-                                                scroll
-                                                    .max_offset(viewport_width, window.rem_size()),
-                                            )
+                                            scroll.offset.min(scroll.max_offset(
+                                                viewport_width,
+                                                window.rem_size(),
+                                                number_width,
+                                            ))
                                         },
                                     );
                                     let line = &preview.lines[i];
                                     let element = if line.kind == '@' {
                                         this.diff_hunk_header(tab, i, cx)
                                     } else {
-                                        unified_code_row(line, i, offset)
+                                        unified_code_row(line, i, offset, number_width)
                                     };
                                     element
                                         .on_scroll_wheel(cx.listener(
                                             move |this, event, window, cx| {
-                                                this.scroll_diff_hunk(section, event, window, cx);
+                                                this.scroll_diff_hunk(
+                                                    section, i, event, window, cx,
+                                                );
                                             },
                                         ))
                                         .into_any_element()
@@ -494,6 +569,7 @@ impl Nekora {
     fn scroll_diff_hunk(
         &mut self,
         section: usize,
+        line_index: usize,
         event: &ScrollWheelEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -515,30 +591,31 @@ impl Nekora {
         let Some(line) = preview.sections[section].widest_line else {
             return;
         };
-        let scroll = tab.patch.hunk_scroll.entry(section).or_insert_with(|| {
-            let text = preview.lines[line].text.replace('\t', "    ");
-            let run = TextRun {
-                len: text.len(),
-                font: font("Menlo"),
-                color: rgb(SECOND).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let width = window
-                .text_system()
-                .shape_line(text.into(), rem_size * CODE_FONT_SIZE, &[run], None)
-                .width;
-            HunkScroll {
-                width_in_rems: width / rem_size,
+        let scroll = tab
+            .patch
+            .hunk_scroll
+            .entry(section)
+            .or_insert_with(|| HunkScroll {
+                width_in_rems: code_width_in_rems(&preview.lines[line], window),
                 offset: px(0.),
-            }
-        });
+                last_measured_line: line,
+            });
+        let hovered = &preview.lines[line_index];
+        if hovered.kind != '@' && line_index != scroll.last_measured_line {
+            // Fallback fonts can make a line wider than the estimated widest line.
+            scroll.width_in_rems = scroll
+                .width_in_rems
+                .max(code_width_in_rems(hovered, window));
+            scroll.last_measured_line = line_index;
+        }
         let viewport_width = tab.diff_scroll.0.borrow().base_handle.bounds().size.width;
-        let max_offset = scroll.max_offset(viewport_width, rem_size);
+        let max_offset = scroll.max_offset(viewport_width, rem_size, number_width(preview));
         let offset = scroll.offset.min(max_offset);
-        scroll.offset = (offset - dx).clamp(px(0.), max_offset);
-        cx.notify();
+        let next_offset = (offset - dx).clamp(px(0.), max_offset);
+        if next_offset != scroll.offset {
+            scroll.offset = next_offset;
+            cx.notify();
+        }
         cx.stop_propagation();
     }
 

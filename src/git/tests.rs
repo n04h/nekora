@@ -2104,6 +2104,38 @@ fn binary_untracked_and_diff_line_numbers() {
     assert_eq!((lines[2].old, lines[2].new), (Some(5), None));
     assert_eq!((lines[3].old, lines[3].new), (None, Some(5)));
 }
+
+#[test]
+fn multiple_file_patches_reset_line_numbers_and_keep_metadata_out_of_hunks() {
+    let lines = diff_lines(concat!(
+        "diff --git a/old b/old\n--- a/old\n+++ /dev/null\n@@ -20 +0,0 @@\n-deleted\n",
+        "diff --git a/new b/new\nindex 000..123\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+added\n",
+    ));
+    assert_eq!(lines.len(), 4);
+    assert_eq!((lines[1].old, lines[1].new), (Some(20), None));
+    assert_eq!((lines[3].old, lines[3].new), (None, Some(1)));
+}
+
+#[test]
+fn untracked_symlinks_and_invalid_utf8_use_git_preview_semantics() {
+    use crate::diff::{Mode, Preview};
+
+    let d = fixture();
+    let p = d.path();
+    std::os::unix::fs::symlink("missing-target", p.join("link")).unwrap();
+    std::fs::write(p.join("non-utf8"), b"before\n\xff\n").unwrap();
+    for file in status(p).unwrap() {
+        let preview = Preview::load(p, &Selection::Working, &file, false, Mode::Split).unwrap();
+        let added = preview.lines.iter().find(|line| line.kind == '+').unwrap();
+        if file.path == "link" {
+            assert_eq!(added.text, "missing-target");
+        } else {
+            assert!(preview.lines.iter().any(|line| line.text == "�"));
+            assert!(preview.staging.is_none());
+        }
+    }
+}
+
 #[test]
 fn local_remote_fetch_pull_push() {
     let d = fixture();

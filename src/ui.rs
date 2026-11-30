@@ -763,6 +763,14 @@ impl Nekora {
                 tab.split_scroll.reset(0);
                 tab.diff_scroll = UniformListScrollHandle::new();
             }
+            let has_changes = if staged { file.staged } else { file.unstaged };
+            if selection == Selection::Working && !has_changes {
+                tab.patch.complete(generation);
+                tab.split_scroll.reset(0);
+                tab.restore_split_scroll = None;
+                cx.notify();
+                return;
+            }
             let mode = if crate::image_preview::supported(&file.path) {
                 tab.image_diff_mode
             } else {
@@ -1914,7 +1922,7 @@ impl Nekora {
                     })),
                 )
             })
-            .when(group == FileGroup::Commit, |s| {
+            .when(group == FileGroup::Commit && file.has_diff_stats(), |s| {
                 s.child(
                     div()
                         .text_size(rems(10. / 16.))
@@ -2312,7 +2320,12 @@ impl Nekora {
                 s.child(self.sidebar(tab, repo, widths.sidebar, cx))
             })
             .child(if tab.show_diff {
-                self.diff(tab, cx)
+                self.diff(
+                    tab,
+                    window.viewport_size().width - px(widths.inspector),
+                    window,
+                    cx,
+                )
             } else {
                 self.history(tab, cx)
             })

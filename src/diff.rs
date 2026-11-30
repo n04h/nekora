@@ -1,6 +1,8 @@
 use crate::git::{self, DiffLine, FileChange, HunkPatch, Selection};
 use std::{path::Path, sync::Arc};
 
+const MAX_DISPLAY_LINE_BYTES: usize = 8 * 1024;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
     Image,
@@ -38,6 +40,8 @@ pub struct Preview {
     pub staging: Option<Arc<HunkPatch>>,
     pub split_rows: Vec<SplitRow>,
     pub sections: Vec<TextSection>,
+    pub max_line_number: usize,
+    pub shortened_lines: bool,
 }
 
 impl Preview {
@@ -85,7 +89,7 @@ impl Preview {
         } else {
             None
         };
-        let (lines, hunk_actions) = match (mode, &staging) {
+        let (mut lines, hunk_actions) = match (mode, &staging) {
             (_, Some(patch)) if mode == Mode::Hunk || file.status == "??" && !staged => {
                 // The canonical patch itself is both the preview and the action target.
                 let lines = git::diff_lines(&patch.patch);
@@ -110,6 +114,15 @@ impl Preview {
                 }
             }
         };
+        // Shorten the display after matching the canonical patch. Git still receives the
+        // exact patch, including any text beyond the display limit.
+        let shortened_lines = shorten_display_lines(&mut lines);
+        let max_line_number = lines
+            .iter()
+            .flat_map(|line| [line.old, line.new])
+            .flatten()
+            .max()
+            .unwrap_or_default();
         Ok(Self {
             // Inline and Split share a full-context preview and can switch without reloading.
             split_rows: if mode == Mode::Hunk {
@@ -121,9 +134,33 @@ impl Preview {
             staging: staging.map(Arc::new),
             lines,
             hunk_actions,
+            max_line_number,
+            shortened_lines,
             ..Self::default()
         })
     }
+}
+
+fn shorten_display_lines(lines: &mut [DiffLine]) -> bool {
+    let mut shortened = false;
+    for line in lines {
+        // A tab uses four bytes once expanded for display.
+        if line.text.len() <= MAX_DISPLAY_LINE_BYTES / 4 {
+            continue;
+        }
+        let mut display_bytes = 0;
+        for (index, ch) in line.text.char_indices() {
+            display_bytes += if ch == '\t' { 4 } else { ch.len_utf8() };
+            if display_bytes > MAX_DISPLAY_LINE_BYTES {
+                let mut prefix = line.text[..index].to_owned();
+                prefix.push('…');
+                line.text = prefix;
+                shortened = true;
+                break;
+            }
+        }
+    }
+    shortened
 }
 
 #[derive(Debug, PartialEq, Eq)]

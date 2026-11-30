@@ -76,6 +76,10 @@ impl FileChange {
     pub fn conflicted(&self) -> bool {
         self.status.contains('U') || matches!(self.status.as_str(), "AA" | "DD")
     }
+
+    pub fn has_diff_stats(&self) -> bool {
+        self.added.parse::<usize>().is_ok() && self.deleted.parse::<usize>().is_ok()
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Hunk {
@@ -857,9 +861,22 @@ fn changed_files(
     tip: &str,
     stash_untracked: bool,
 ) -> Result<Vec<FileChange>> {
+    let threshold = format!("core.bigFileThreshold={MAX_DIFF_FILE_BYTES}");
     let raw = run(
         path,
-        &["diff", "--numstat", "-z", "--no-renames", base, tip, "--"],
+        &[
+            "-c",
+            &threshold,
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            tip,
+            "--",
+        ],
     )?;
     let mut files = Vec::new();
     for record in raw.split(|&b| b == 0) {
@@ -1114,6 +1131,11 @@ fn check_working_diff_size(path: &Path, file: &FileChange, staged: bool) -> Resu
             }
         }
         check_blob_diff_size(path, ":0", name)?;
+        if file.conflicted() {
+            for stage in [":1", ":2", ":3"] {
+                check_blob_diff_size(path, stage, name)?;
+            }
+        }
     }
     Ok(())
 }
@@ -1847,9 +1869,12 @@ pub fn diff_lines(patch: &str) -> Vec<DiffLine> {
     patch
         .lines()
         .filter_map(|line| {
+            if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
+                in_hunk = false;
+                return None;
+            }
             if !in_hunk
-                && (line.starts_with("diff --git ")
-                    || line.starts_with("index ")
+                && (line.starts_with("index ")
                     || line.starts_with("--- ")
                     || line.starts_with("+++ "))
             {
@@ -1857,15 +1882,14 @@ pub fn diff_lines(patch: &str) -> Vec<DiffLine> {
             }
             if line.starts_with("@@ ") {
                 in_hunk = true;
-                let v: Vec<_> = line.split_whitespace().collect();
-                old = v
-                    .get(1)
-                    .and_then(|s| s[1..].split(',').next()?.parse().ok())
-                    .unwrap_or(0);
-                new = v
-                    .get(2)
-                    .and_then(|s| s[1..].split(',').next()?.parse().ok())
-                    .unwrap_or(0);
+                let mut fields = line.split_whitespace().skip(1);
+                let start_line = |range: Option<&str>, prefix| {
+                    range
+                        .and_then(|s| s.strip_prefix(prefix)?.split(',').next()?.parse().ok())
+                        .unwrap_or(0)
+                };
+                old = start_line(fields.next(), '-');
+                new = start_line(fields.next(), '+');
                 return Some(DiffLine {
                     old: None,
                     new: None,
