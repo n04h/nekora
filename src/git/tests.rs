@@ -263,6 +263,104 @@ fn large_file_hunks_remain_independently_stageable_in_every_diff_mode() {
 }
 
 #[test]
+fn oversized_preview_output_is_reported_for_tracked_and_untracked_changes() {
+    use crate::diff::{Mode, Preview};
+
+    let d = fixture();
+    let p = d.path();
+    commit(p, "tracked.txt", "base\n", "base");
+    let work = Selection::Working;
+    for (name, limit, contents) in [
+        (
+            "new.txt",
+            PreviewLimit::PatchRows,
+            "\n".repeat(MAX_PREVIEW_ROWS),
+        ),
+        (
+            "tracked.txt",
+            PreviewLimit::PatchBytes,
+            "x".repeat(MAX_PREVIEW_BYTES),
+        ),
+    ] {
+        std::fs::write(p.join(name), contents).unwrap();
+        let find_file = || {
+            status(p)
+                .unwrap()
+                .into_iter()
+                .find(|f| f.path == name)
+                .unwrap()
+        };
+        for staged in [false, true] {
+            let file = find_file();
+            let first = Preview::load(p, &work, &file, staged, Mode::Hunk).unwrap();
+            let full = Preview::load(p, &work, &file, staged, Mode::Split).unwrap();
+            for preview in [first, full] {
+                assert_eq!(preview.limit, Some(limit), "{name}, staged={staged}");
+                assert!(preview.lines.is_empty() && preview.staging.is_none());
+            }
+            if !staged {
+                run(p, &["add", "--", name]).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn full_context_row_limit_keeps_small_hunks_available_for_staging() {
+    use crate::diff::{Mode, Preview};
+
+    let d = fixture();
+    let p = d.path();
+    let name = "many-lines.txt";
+    let before = "a\n".repeat(MAX_PREVIEW_ROWS);
+    commit(p, name, &before, "base");
+    std::fs::write(p.join(name), &before[..before.len() - 2]).unwrap();
+    let file = status(p).unwrap().remove(0);
+    let full = Preview::load(p, &Selection::Working, &file, false, Mode::Inline).unwrap();
+    assert_eq!(full.limit, Some(PreviewLimit::PatchRows));
+    apply_test_hunk(p, name, false, 0);
+    assert_eq!(
+        run(p, &["show", ":many-lines.txt"]).unwrap().len(),
+        before.len() - 2
+    );
+}
+
+#[test]
+fn oversized_sources_are_skipped_before_diffing_worktree_index_and_history() {
+    use crate::diff::{Mode, Preview};
+
+    let d = fixture();
+    let p = d.path();
+    let name = "large.txt";
+    // Force a text diff in Git so its own binary heuristic cannot hide the case.
+    commit(p, ".gitattributes", "large.txt diff\n", "attributes");
+    std::fs::File::create(p.join(name))
+        .unwrap()
+        .set_len(MAX_DIFF_FILE_BYTES + 1)
+        .unwrap();
+    let work = Selection::Working;
+    let assert_limit = |selection: &Selection, file: &FileChange, staged| {
+        let preview = Preview::load(p, selection, file, staged, Mode::Hunk).unwrap();
+        assert_eq!(preview.limit, Some(PreviewLimit::FileSize));
+    };
+    let first = status(p).unwrap().remove(0);
+    assert_limit(&work, &first, false);
+    run(p, &["add", "--", name]).unwrap();
+    assert_limit(&work, &status(p).unwrap().remove(0), true);
+    run(p, &["commit", "-m", "large file"]).unwrap();
+    std::fs::remove_file(p.join(name)).unwrap();
+    assert_limit(&work, &status(p).unwrap().remove(0), false);
+    run(p, &["add", "-u"]).unwrap();
+    assert_limit(&work, &status(p).unwrap().remove(0), true);
+    run(p, &["commit", "-m", "delete large file"]).unwrap();
+    for revision in ["HEAD", "HEAD^1"] {
+        let selection = Selection::Commit(revision.into());
+        let file = detail(p, &selection).unwrap().files[0].clone();
+        assert_limit(&selection, &file, false);
+    }
+}
+
+#[test]
 fn staging_and_unstaging_individual_hunks_preserves_other_changes_and_worktree() {
     let d = fixture();
     let p = d.path();

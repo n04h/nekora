@@ -377,18 +377,39 @@ impl Nekora {
                     }),
             )
             .when(tab.patch.preview.lines.is_empty(), |s| {
+                let limit = tab.patch.preview.limit;
+                let message = if let Some(limit) = limit {
+                    limit.to_string()
+                } else if tab.patch.loading {
+                    "差分を読み込み中…".into()
+                } else {
+                    "この表示対象に差分はありません".into()
+                };
                 s.child(
                     column()
                         .flex_1()
                         .justify_center()
                         .items_center()
+                        .px(px(16.))
+                        .text_center()
                         .gap(rems(12. / 16.))
                         .child(icon("file-code").size(px(28.)))
-                        .child(muted(if tab.patch.loading {
-                            "差分を読み込み中…"
-                        } else {
-                            "この表示対象に差分はありません"
-                        })),
+                        .child(muted(message))
+                        .when(
+                            mode != DiffMode::Hunk
+                                && matches!(
+                                    limit,
+                                    Some(
+                                        crate::git::PreviewLimit::PatchBytes
+                                            | crate::git::PreviewLimit::PatchRows
+                                    ),
+                                ),
+                            |s| {
+                                s.child(muted(
+                                    "Hunk表示に切り替えると変更箇所を確認できる場合があります",
+                                ))
+                            },
+                        ),
                 )
             })
             .when(!tab.patch.preview.lines.is_empty() && split, |s| {

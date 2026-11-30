@@ -32,6 +32,7 @@ impl Mode {
 #[derive(Default)]
 pub struct Preview {
     pub image: Option<Result<crate::image_preview::ImagePreview, String>>,
+    pub limit: Option<git::PreviewLimit>,
     pub lines: Vec<DiffLine>,
     pub hunk_actions: Vec<Option<usize>>,
     pub staging: Option<Arc<HunkPatch>>,
@@ -63,13 +64,29 @@ impl Preview {
                 ..Self::default()
             });
         }
+        match Self::load_text(path, selection, file, staged, mode) {
+            Err(error) if error.is::<git::PreviewLimit>() => Ok(Self {
+                limit: Some(error.downcast::<git::PreviewLimit>()?),
+                ..Self::default()
+            }),
+            result => result,
+        }
+    }
+
+    fn load_text(
+        path: &Path,
+        selection: &Selection,
+        file: &FileChange,
+        staged: bool,
+        mode: Mode,
+    ) -> anyhow::Result<Self> {
         let staging = if *selection == Selection::Working {
             Some(git::hunk_patch(path, file, staged)?).filter(|p| !p.hunks.is_empty())
         } else {
             None
         };
         let (lines, hunk_actions) = match (mode, &staging) {
-            (Mode::Hunk, Some(patch)) => {
+            (_, Some(patch)) if mode == Mode::Hunk || file.status == "??" && !staged => {
                 // The canonical patch itself is both the preview and the action target.
                 let lines = git::diff_lines(&patch.patch);
                 let mut indices = 0..patch.hunks.len();
@@ -94,7 +111,6 @@ impl Preview {
             }
         };
         Ok(Self {
-            image: None,
             // Inline and Split share a full-context preview and can switch without reloading.
             split_rows: if mode == Mode::Hunk {
                 Vec::new()
@@ -105,6 +121,7 @@ impl Preview {
             staging: staging.map(Arc::new),
             lines,
             hunk_actions,
+            ..Self::default()
         })
     }
 }

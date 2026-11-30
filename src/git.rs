@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail};
 use std::{
     collections::HashSet,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     ops::Range,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -926,7 +926,28 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
 }
 pub const HUNK_CONTEXT: usize = 5;
 const MAX_PREVIEW_BYTES: usize = 2_000_000;
+const MAX_PREVIEW_ROWS: usize = 50_000;
+const MAX_DIFF_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewLimit {
+    FileSize,
+    PatchBytes,
+    PatchRows,
+}
+
+impl std::fmt::Display for PreviewLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::FileSize => "32 MiB を超えるファイルの差分はプレビューできません",
+            Self::PatchBytes => "差分が 2 MB を超えたため、プレビューを省略しました",
+            Self::PatchRows => "差分が 50,000 行を超えたため、プレビューを省略しました",
+        })
+    }
+}
+
+impl std::error::Error for PreviewLimit {}
 
 /// Read the selected version, or the previous version for a deletion.
 pub fn image_bytes(
@@ -935,7 +956,6 @@ pub fn image_bytes(
     file: &FileChange,
     staged: bool,
 ) -> Result<Option<(Vec<u8>, bool)>> {
-    use std::io::Read;
     let name = &file.path;
     let resolve = |spec: &str| text(repo, &["rev-parse", "--verify", "--quiet", spec]);
     let (oid, deleted) = match selection {
@@ -998,28 +1018,23 @@ pub fn patch_with_context(
     let unified = format!("--unified={context}");
     if *selection == Selection::Working {
         if file.status == "??" && !staged {
-            let metadata = std::fs::symlink_metadata(path.join(&file.path))?;
-            if metadata.file_type().is_symlink() {
-                return Ok("シンボリックリンク（未追跡）".into());
-            }
-            if metadata.len() > MAX_PREVIEW_BYTES as u64 {
-                return Ok("大きなファイルのためプレビューを省略しました（2 MB以上）。".into());
-            }
-            let data = std::fs::read(path.join(&file.path))?;
-            if data.contains(&0) {
-                return Ok("バイナリファイル（未追跡）".into());
-            }
-            let content = String::from_utf8_lossy(&data);
-            return Ok(format!(
-                "@@ -0,0 +1,{} @@\n{}",
-                content.lines().count(),
-                content
-                    .lines()
-                    .map(|l| format!("+{l}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ));
+            check_working_diff_size(path, file, false)?;
+            return limited_patch(
+                path,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    &unified,
+                    "--no-index",
+                    "--",
+                    "/dev/null",
+                    &file.path,
+                ],
+                true,
+            );
         }
+        check_working_diff_size(path, file, staged)?;
         let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", &unified];
         if staged {
             args.push("--cached");
@@ -1028,7 +1043,7 @@ pub fn patch_with_context(
         if let Some(p) = &file.old_path {
             args.push(p);
         }
-        return limited_patch(path, &args);
+        return limited_patch(path, &args, false);
     }
     let oid = match selection {
         Selection::Commit(s) | Selection::Stash(s) => s,
@@ -1036,6 +1051,8 @@ pub fn patch_with_context(
     };
     if file.stash_untracked {
         let empty = empty_tree(path)?;
+        let snapshot = format!("{oid}^3");
+        check_blob_diff_size(path, &snapshot, &file.path)?;
         return limited_patch(
             path,
             &[
@@ -1044,13 +1061,16 @@ pub fn patch_with_context(
                 "--no-textconv",
                 &unified,
                 &empty,
-                &format!("{oid}^3"),
+                &snapshot,
                 "--",
                 &file.path,
             ],
+            false,
         );
     }
     let parent = text(path, &["rev-parse", &format!("{oid}^1")]).or_else(|_| empty_tree(path))?;
+    check_blob_diff_size(path, &parent, &file.path)?;
+    check_blob_diff_size(path, oid, &file.path)?;
     limited_patch(
         path,
         &[
@@ -1064,14 +1084,88 @@ pub fn patch_with_context(
             "--",
             &file.path,
         ],
+        false,
     )
 }
-fn limited_patch(path: &Path, args: &[&str]) -> Result<String> {
-    let bytes = run(path, args)?;
-    if bytes.len() > MAX_PREVIEW_BYTES {
-        return Ok("大きな差分のためプレビューを省略しました（2 MB以上）。".into());
+
+fn check_blob_diff_size(path: &Path, revision: &str, name: &str) -> Result<()> {
+    // A new or deleted path can be absent on one side of the diff.
+    if let Ok(size) = text(path, &["cat-file", "-s", &format!("{revision}:{name}")])
+        && size.parse::<u64>()? > MAX_DIFF_FILE_BYTES
+    {
+        return Err(PreviewLimit::FileSize.into());
+    }
+    Ok(())
+}
+
+fn check_working_diff_size(path: &Path, file: &FileChange, staged: bool) -> Result<()> {
+    for name in std::iter::once(file.path.as_str()).chain(file.old_path.as_deref()) {
+        if staged {
+            check_blob_diff_size(path, "HEAD", name)?;
+        } else {
+            match std::fs::symlink_metadata(path.join(name)) {
+                Ok(metadata) if metadata.is_file() && metadata.len() > MAX_DIFF_FILE_BYTES => {
+                    return Err(PreviewLimit::FileSize.into());
+                }
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
+        check_blob_diff_size(path, ":0", name)?;
+    }
+    Ok(())
+}
+
+fn limited_patch(path: &Path, args: &[&str], no_index: bool) -> Result<String> {
+    let bytes = patch_bytes(path, args, no_index)?;
+    if no_index
+        && bytes
+            .split(|&b| b == b'\n')
+            .any(|line| line.starts_with(b"Binary files "))
+    {
+        return Ok("バイナリファイル（未追跡）".into());
     }
     Ok(String::from_utf8_lossy(&bytes).into())
+}
+
+fn patch_bytes(path: &Path, args: &[&str], no_index: bool) -> Result<Vec<u8>> {
+    // Keep stderr off the pipe so Git can finish even if it writes an error during the read.
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = command(path, args)
+        .stdout(Stdio::piped())
+        .stderr(stderr.try_clone()?)
+        .spawn()
+        .context("Gitを起動できませんでした")?;
+    let mut data = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(MAX_PREVIEW_BYTES as u64 + 1)
+        .read_to_end(&mut data);
+    let too_large = data.len() > MAX_PREVIEW_BYTES;
+    if read.is_err() || too_large {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    read?;
+    if too_large {
+        return Err(PreviewLimit::PatchBytes.into());
+    }
+    let no_index_changes =
+        no_index && status.code() == Some(1) && (!data.is_empty() || stderr.metadata()?.len() == 0);
+    if !(status.success() || no_index_changes) {
+        stderr.rewind()?;
+        let mut error = Vec::new();
+        stderr.take(16 * 1024).read_to_end(&mut error)?;
+        bail!("{}", String::from_utf8_lossy(&error).trim());
+    }
+    if data.split_inclusive(|&b| b == b'\n').count() > MAX_PREVIEW_ROWS {
+        return Err(PreviewLimit::PatchRows.into());
+    }
+    Ok(data)
 }
 
 /// Canonical, independently selectable hunks, unaffected by the preview mode.
@@ -1084,6 +1178,10 @@ pub fn hunk_patch(path: &Path, file: &FileChange, staged: bool) -> Result<HunkPa
     if current.conflicted() {
         return Ok(HunkPatch::default());
     }
+    if staged && current.status == "??" {
+        return Ok(HunkPatch::default());
+    }
+    check_working_diff_size(path, &current, staged)?;
     let unified = format!("--unified={HUNK_CONTEXT}");
     let mut args = vec![
         "diff",
@@ -1096,9 +1194,6 @@ pub fn hunk_patch(path: &Path, file: &FileChange, staged: bool) -> Result<HunkPa
         &unified,
     ];
     if current.status == "??" {
-        if staged {
-            return Ok(HunkPatch::default());
-        }
         args.extend(["--no-index", "--", "/dev/null", &file.path]);
     } else {
         if staged {
@@ -1106,15 +1201,9 @@ pub fn hunk_patch(path: &Path, file: &FileChange, staged: bool) -> Result<HunkPa
         }
         args.extend(["--", &file.path]);
     }
-    let output = command(path, &args).output()?;
-    if !output.status.success() && !(current.status == "??" && output.status.code() == Some(1)) {
-        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
-    }
-    if output.stdout.len() > MAX_PREVIEW_BYTES {
-        return Ok(HunkPatch::default());
-    }
+    let bytes = patch_bytes(path, &args, current.status == "??")?;
     // Invalid UTF-8 cannot be round-tripped safely as an apply patch.
-    let Ok(patch) = String::from_utf8(output.stdout) else {
+    let Ok(patch) = String::from_utf8(bytes) else {
         return Ok(HunkPatch::default());
     };
     Ok(HunkPatch::parse(patch))
