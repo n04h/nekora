@@ -1,4 +1,5 @@
 mod context_menu;
+mod diff_scrollbar;
 mod diff_view;
 mod history;
 mod markdown_view;
@@ -195,6 +196,7 @@ pub struct Nekora {
     graph_resize: Option<(usize, f32, f32)>,
     panel_resize: Option<(PanelSide, f32, f32)>,
     history_scroll_drag: Option<(usize, f32)>,
+    diff_scroll_drag: Option<diff_scrollbar::Drag>,
     hovered_graph_ref: Option<(usize, usize)>,
 }
 fn icon(name: &str) -> Svg {
@@ -446,6 +448,7 @@ impl Nekora {
             graph_resize: None,
             panel_resize: None,
             history_scroll_drag: None,
+            diff_scroll_drag: None,
             hovered_graph_ref: None,
         };
         window.focus(&app.focus);
@@ -628,6 +631,7 @@ impl Nekora {
             || self.panel_resize.is_some()
             || self.graph_resize.is_some()
             || self.history_scroll_drag.is_some()
+            || self.diff_scroll_drag.is_some()
         {
             return;
         }
@@ -1618,6 +1622,7 @@ impl Nekora {
     fn finish_resize(&mut self, cx: &mut Context<Self>) {
         self.graph_resize = None;
         self.history_scroll_drag = None;
+        self.finish_diff_scroll(cx);
         if self.panel_resize.take().is_some() {
             self.save(cx);
             cx.notify();
@@ -2480,8 +2485,10 @@ impl Render for Nekora {
                 this.resize_panel(event, window, cx);
                 if event.pressed_button == Some(MouseButton::Left) {
                     this.drag_history_scroll(event.position, cx);
+                    this.drag_diff_scroll(event.position, window, cx);
                 } else {
                     this.history_scroll_drag = None;
+                    this.finish_diff_scroll(cx);
                 }
             }))
             .on_mouse_up(

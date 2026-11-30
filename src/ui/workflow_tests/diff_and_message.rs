@@ -110,6 +110,94 @@ fn horizontal_scroll_moves_only_the_hovered_hunk(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn inline_and_split_scrollbars_reach_changes_in_unseen_rows(cx: &mut TestAppContext) {
+    use gpui::point;
+
+    let dir = repository();
+    let path = dir.path();
+    let note = path.join("note.txt");
+    let mut lines: Vec<_> = (0..240).map(|i| format!("line {i}")).collect();
+    fs::write(&note, lines.join("\n") + "\n").unwrap();
+    git(path, &["add", "note.txt"]);
+    git(path, &["commit", "-m", "many rows"]);
+    lines[5] = "first replacement".into();
+    lines[95] = "middle replacement".into();
+    lines[229] = "long wrapped replacement ".repeat(70);
+    fs::write(&note, lines.join("\n") + "\n").unwrap();
+
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    ui.click("Inline");
+    assert!(ui.read(|app| {
+        let preview = &app.current().unwrap().patch.preview;
+        preview.inline_marks.added.len() == 3
+            && preview.inline_marks.deleted.len() == 3
+            && preview.inline_marks.added != preview.inline_marks.deleted
+            && preview.split_marks.added.len() == 3
+            && preview.split_marks.added == preview.split_marks.deleted
+    }));
+    let rail = ui.cx.debug_bounds("diff-vertical-scrollbar").unwrap();
+    let (middle, count) = ui.read(|app| {
+        let preview = &app.current().unwrap().patch.preview;
+        (preview.inline_marks.added[1].start, preview.lines.len())
+    });
+    let marker = (middle as f32 + 0.5) / count as f32;
+    ui.cx.simulate_click(
+        point(
+            rail.right() - px(3.),
+            rail.top() + rail.size.height * marker,
+        ),
+        Modifiers::default(),
+    );
+    assert!(ui.read(|app| {
+        let state = app.current().unwrap().diff_scroll.0.borrow();
+        let handle = &state.base_handle;
+        let page = handle.bounds().size.height;
+        let top = -handle.offset().y;
+        let change = (handle.max_offset().height + page) * marker;
+        change >= top && change <= top + page
+    }));
+    ui.cx.simulate_click(
+        point(rail.right() - px(3.), rail.bottom() - px(2.)),
+        Modifiers::default(),
+    );
+    let (offset, maximum, viewport) = ui.read(|app| {
+        let scroll = app.current().unwrap().diff_scroll.0.borrow();
+        (
+            scroll.base_handle.offset().y,
+            scroll.base_handle.max_offset().height,
+            scroll.base_handle.bounds(),
+        )
+    });
+    assert!(
+        offset < -maximum * 0.9,
+        "offset={offset:?}, max={maximum:?}, viewport={viewport:?}, rail={rail:?}"
+    );
+
+    ui.click("Split");
+    let rail = ui.cx.debug_bounds("diff-vertical-scrollbar").unwrap();
+    let thumb = point(rail.left() + px(3.), rail.top() + px(8.));
+    let end = point(thumb.x, rail.bottom() - px(2.));
+    ui.cx
+        .simulate_mouse_down(thumb, MouseButton::Left, Modifiers::default());
+    ui.cx
+        .simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    ui.cx
+        .simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    assert!(ui.read(|app| {
+        let tab = app.current().unwrap();
+        let count = tab.patch.preview.split_rows.len();
+        tab.split_scroll.logical_scroll_top().item_ix > 190
+            && tab
+                .split_scroll
+                .bounds_for_item(count - 1)
+                .is_some_and(|last| {
+                    last.bottom() <= tab.split_scroll.viewport_bounds().bottom() + px(1.)
+                })
+    }));
+}
+
+#[gpui::test]
 fn file_diff_modes_and_hunk_staging(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();

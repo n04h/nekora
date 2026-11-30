@@ -1,5 +1,5 @@
 use crate::git::{self, DiffLine, FileChange, HunkPatch, Selection};
-use std::{path::Path, sync::Arc};
+use std::{ops::Range, path::Path, sync::Arc};
 
 const MAX_DISPLAY_LINE_BYTES: usize = 8 * 1024;
 
@@ -56,6 +56,8 @@ pub struct Preview {
     pub hunk_actions: Vec<Option<usize>>,
     pub staging: Option<Arc<HunkPatch>>,
     pub split_rows: Vec<SplitRow>,
+    pub inline_marks: Arc<ChangeMarks>,
+    pub split_marks: Arc<ChangeMarks>,
     pub sections: Vec<TextSection>,
     pub max_line_number: usize,
     pub shortened_lines: bool,
@@ -194,13 +196,29 @@ impl Preview {
             .flatten()
             .max()
             .unwrap_or_default();
+        // Inline and Split share a full-context preview and can switch without reloading.
+        let (split_rows, inline_marks, split_marks) = if mode == Mode::Hunk {
+            Default::default()
+        } else {
+            let split_rows = split_rows(&lines);
+            let inline_marks = ChangeMarks::from_rows(
+                lines
+                    .iter()
+                    .map(|line| (line.kind == '+', line.kind == '-')),
+            );
+            let split_marks = ChangeMarks::from_rows(split_rows.iter().map(|row| match *row {
+                SplitRow::Pair(left, right) => (
+                    right.is_some_and(|i| lines[i].kind == '+'),
+                    left.is_some_and(|i| lines[i].kind == '-'),
+                ),
+                SplitRow::Meta(_) => (false, false),
+            }));
+            (split_rows, Arc::new(inline_marks), Arc::new(split_marks))
+        };
         Ok(Self {
-            // Inline and Split share a full-context preview and can switch without reloading.
-            split_rows: if mode == Mode::Hunk {
-                Vec::new()
-            } else {
-                split_rows(&lines)
-            },
+            split_rows,
+            inline_marks,
+            split_marks,
             sections: text_sections(&lines),
             staging: staging.map(Arc::new),
             lines,
@@ -209,6 +227,35 @@ impl Preview {
             shortened_lines,
             ..Self::default()
         })
+    }
+}
+
+#[derive(Default)]
+pub struct ChangeMarks {
+    pub added: Vec<Range<usize>>,
+    pub deleted: Vec<Range<usize>>,
+}
+
+impl ChangeMarks {
+    fn from_rows(rows: impl Iterator<Item = (bool, bool)>) -> Self {
+        let mut marks = Self::default();
+        for (index, (added, deleted)) in rows.enumerate() {
+            if added {
+                Self::add(&mut marks.added, index);
+            }
+            if deleted {
+                Self::add(&mut marks.deleted, index);
+            }
+        }
+        marks
+    }
+
+    fn add(ranges: &mut Vec<Range<usize>>, index: usize) {
+        if let Some(last) = ranges.last_mut().filter(|range| range.end == index) {
+            last.end += 1;
+        } else {
+            ranges.push(index..index + 1);
+        }
     }
 }
 

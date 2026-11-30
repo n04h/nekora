@@ -192,7 +192,7 @@ impl HunkScroll {
 
 #[derive(Default)]
 pub(super) struct PatchState {
-    generation: u64,
+    pub(super) generation: u64,
     hunk_scroll: HashMap<usize, HunkScroll>,
     text_selection: Option<DiffTextSelection>,
     pub(super) loading: bool,
@@ -810,107 +810,126 @@ impl Nekora {
                 )
             })
             .when(!tab.patch.preview.lines.is_empty() && split, |s| {
+                let content = list(
+                    tab.split_scroll.clone(),
+                    cx.processor(|this, index, _, cx| {
+                        let tab = this.current().unwrap();
+                        let number_width = number_width(&tab.patch.preview);
+                        let (element, line_index) = match tab.patch.preview.split_rows[index] {
+                            SplitRow::Meta(i) => (this.diff_hunk_header(tab, i, cx), Some(i)),
+                            SplitRow::Pair(left, right) => (
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .debug_selector(|| format!("split-diff-row-{index}"))
+                                    .child(this.diff_hunk_row(
+                                        tab,
+                                        this.split_cell(tab, left, true, number_width, cx),
+                                        left.map(|line| DiffTextCell {
+                                            line,
+                                            side: Some(true),
+                                        }),
+                                        cx,
+                                    ))
+                                    .child(this.diff_hunk_row(
+                                        tab,
+                                        this.split_cell(tab, right, false, number_width, cx),
+                                        right.map(|line| DiffTextCell {
+                                            line,
+                                            side: Some(false),
+                                        }),
+                                        cx,
+                                    )),
+                                None,
+                            ),
+                        };
+                        this.diff_hunk_row(
+                            tab,
+                            element,
+                            line_index.map(|line| DiffTextCell { line, side: None }),
+                            cx,
+                        )
+                        .into_any_element()
+                    }),
+                )
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full();
                 s.child(
-                    list(
-                        tab.split_scroll.clone(),
-                        cx.processor(|this, index, _, cx| {
-                            let tab = this.current().unwrap();
-                            let number_width = number_width(&tab.patch.preview);
-                            let (element, line_index) = match tab.patch.preview.split_rows[index] {
-                                SplitRow::Meta(i) => (this.diff_hunk_header(tab, i, cx), Some(i)),
-                                SplitRow::Pair(left, right) => (
-                                    div()
-                                        .flex()
-                                        .w_full()
-                                        .debug_selector(|| format!("split-diff-row-{index}"))
-                                        .child(this.diff_hunk_row(
-                                            tab,
-                                            this.split_cell(tab, left, true, number_width, cx),
-                                            left.map(|line| DiffTextCell {
-                                                line,
-                                                side: Some(true),
-                                            }),
-                                            cx,
-                                        ))
-                                        .child(this.diff_hunk_row(
-                                            tab,
-                                            this.split_cell(tab, right, false, number_width, cx),
-                                            right.map(|line| DiffTextCell {
-                                                line,
-                                                side: Some(false),
-                                            }),
-                                            cx,
-                                        )),
-                                    None,
-                                ),
-                            };
-                            this.diff_hunk_row(
-                                tab,
-                                element,
-                                line_index.map(|line| DiffTextCell { line, side: None }),
-                                cx,
-                            )
-                            .into_any_element()
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0(),
+                    row()
+                        .items_start()
+                        .flex_1()
+                        .min_h_0()
+                        .child(content)
+                        .child(self.diff_scrollbar(tab, mode, cx)),
                 )
             })
             .when(!tab.patch.preview.lines.is_empty() && !split, |s| {
-                s.child(
-                    uniform_list(
-                        "diff-lines",
-                        tab.patch.preview.lines.len(),
-                        cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                            let tab = this.current().unwrap();
-                            let preview = &tab.patch.preview;
-                            let number_width = number_width(preview);
-                            let viewport_width =
-                                tab.diff_scroll.0.borrow().base_handle.bounds().size.width;
-                            range
-                                .map(|i| {
-                                    let section = preview
-                                        .sections
-                                        .partition_point(|section| section.start <= i)
-                                        - 1;
-                                    let offset = tab.patch.hunk_scroll.get(&section).map_or(
-                                        px(0.),
-                                        |scroll| {
+                let content = uniform_list(
+                    "diff-lines",
+                    tab.patch.preview.lines.len(),
+                    cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                        let tab = this.current().unwrap();
+                        let preview = &tab.patch.preview;
+                        let number_width = number_width(preview);
+                        let viewport_width =
+                            tab.diff_scroll.0.borrow().base_handle.bounds().size.width;
+                        range
+                            .map(|i| {
+                                let section = preview
+                                    .sections
+                                    .partition_point(|section| section.start <= i)
+                                    - 1;
+                                let offset =
+                                    tab.patch
+                                        .hunk_scroll
+                                        .get(&section)
+                                        .map_or(px(0.), |scroll| {
                                             scroll.offset.min(scroll.max_offset(
                                                 viewport_width,
                                                 window.rem_size(),
                                                 number_width,
                                             ))
-                                        },
-                                    );
-                                    let line = &preview.lines[i];
-                                    let element = if line.kind == '@' {
-                                        this.diff_hunk_header(tab, i, cx)
-                                    } else {
-                                        this.unified_code_row(tab, i, offset, number_width, cx)
-                                    };
-                                    this.diff_hunk_row(
-                                        tab,
-                                        element,
-                                        Some(DiffTextCell {
-                                            line: i,
-                                            side: None,
-                                        }),
-                                        cx,
-                                    )
-                                    .on_scroll_wheel(cx.listener(move |this, event, window, cx| {
-                                        this.scroll_diff_hunk(section, i, event, window, cx);
-                                    }))
-                                    .into_any_element()
-                                })
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0()
-                    .track_scroll(tab.diff_scroll.clone()),
+                                        });
+                                let line = &preview.lines[i];
+                                let element = if line.kind == '@' {
+                                    this.diff_hunk_header(tab, i, cx)
+                                } else {
+                                    this.unified_code_row(tab, i, offset, number_width, cx)
+                                };
+                                this.diff_hunk_row(
+                                    tab,
+                                    element,
+                                    Some(DiffTextCell {
+                                        line: i,
+                                        side: None,
+                                    }),
+                                    cx,
+                                )
+                                .on_scroll_wheel(cx.listener(move |this, event, window, cx| {
+                                    this.scroll_diff_hunk(section, i, event, window, cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect::<Vec<_>>()
+                    }),
                 )
+                .flex_1()
+                .min_h_0()
+                .track_scroll(tab.diff_scroll.clone());
+                if mode == DiffMode::Inline {
+                    s.child(
+                        row()
+                            .items_start()
+                            .flex_1()
+                            .min_h_0()
+                            .child(content.min_w_0().h_full())
+                            .child(self.diff_scrollbar(tab, mode, cx)),
+                    )
+                } else {
+                    s.child(content)
+                }
             })
             .into_any_element()
     }
