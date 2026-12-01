@@ -6,6 +6,7 @@ mod markdown_view;
 mod repository_events;
 mod settings;
 
+use crate::i18n::{tr, tr_format};
 use crate::{
     branch_tree,
     diff::{self, Mode as DiffMode},
@@ -187,7 +188,7 @@ pub struct Nekora {
     query: String,
     history_search: Option<history::HistorySearch>,
     sidebar: bool,
-    collapsed: HashSet<String>,
+    collapsed: HashSet<&'static str>,
     notice: Option<Notice>,
     branch_menu: bool,
     git_action_menu: Option<GitActionMenu>,
@@ -217,6 +218,14 @@ fn muted(text: impl Into<SharedString>) -> Div {
         .text_size(rems(12. / 16.))
         .text_color(rgb(MUTED))
         .child(text.into())
+}
+
+fn branch_label(branch: &str) -> &str {
+    if branch == "detached HEAD" {
+        tr!("detached HEAD", "HEAD（ブランチなし）")
+    } else {
+        branch
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -351,12 +360,18 @@ impl Render for SignatureHint {
         let signature = &self.0;
         let mut fields = vec![];
         for (label, value) in [
-            ("方式", &signature.format),
-            ("署名者", &signature.signer),
-            ("鍵", &signature.key),
-            ("フィンガープリント", &signature.fingerprint),
-            ("主鍵のフィンガープリント", &signature.primary_fingerprint),
-            ("Gitの信頼度", &signature.trust),
+            (tr!("Format", "方式"), &signature.format),
+            (tr!("Signer", "署名者"), &signature.signer),
+            (tr!("Key", "鍵"), &signature.key),
+            (
+                tr!("Fingerprint", "フィンガープリント"),
+                &signature.fingerprint,
+            ),
+            (
+                tr!("Primary Key Fingerprint", "主鍵のフィンガープリント"),
+                &signature.primary_fingerprint,
+            ),
+            (tr!("Git Trust Level", "Gitの信頼度"), &signature.trust),
         ] {
             if !value.is_empty() {
                 fields.push(format!("{label}: {value}"));
@@ -432,10 +447,10 @@ fn initials(name: &str) -> String {
 fn relative_time(timestamp: i64) -> String {
     let seconds = (chrono::Utc::now().timestamp() - timestamp).max(0);
     match seconds {
-        0..=59 => "たった今".into(),
-        60..=3599 => format!("{}分前", seconds / 60),
-        3600..=86399 => format!("{}時間前", seconds / 3600),
-        _ => format!("{}日前", seconds / 86400),
+        0..=59 => tr!("Just now", "たった今").into(),
+        60..=3599 => tr_format!("{} min ago", "{}分前", seconds / 60),
+        3600..=86399 => tr_format!("{} hr ago", "{}時間前", seconds / 3600),
+        _ => tr_format!("{} d ago", "{}日前", seconds / 86400),
     }
 }
 fn shorten_path(path: &std::path::Path) -> String {
@@ -456,7 +471,7 @@ impl Nekora {
         cx: &mut Context<Self>,
     ) -> Self {
         let (tx, rx) = async_channel::unbounded();
-        let search = cx.new(|cx| TextInput::new("コミットを検索…", cx));
+        let search = cx.new(|cx| TextInput::new(tr!("Search commits…", "コミットを検索…"), cx));
         cx.observe(&search, |this, search, cx| {
             let query = search.read(cx).content.to_string();
             if this.query == query {
@@ -567,7 +582,10 @@ impl Nekora {
             .collect();
         if let Err(e) = self.session.save() {
             self.notice = Some(Notice::new(
-                format!("セッションを保存できません: {e}"),
+                tr_format!(
+                    "Could not save the session: {e}",
+                    "セッションを保存できません: {e}"
+                ),
                 true,
                 cx,
             ));
@@ -584,7 +602,9 @@ impl Nekora {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let commit_input = cx.new(|cx| TextInput::new("変更内容を入力…", cx).multiline());
+        let commit_input = cx.new(|cx| {
+            TextInput::new(tr!("Describe your changes…", "変更内容を入力…"), cx).multiline()
+        });
         if let Some(draft) = self.session.commit_drafts.get(&path) {
             commit_input.update(cx, |input, _| input.set_content(draft));
         }
@@ -662,7 +682,7 @@ impl Nekora {
             files: false,
             directories: true,
             multiple: true,
-            prompt: Some("Gitリポジトリを開く".into()),
+            prompt: Some(tr!("Open Git Repository", "Gitリポジトリを開く").into()),
         });
         cx.spawn(async move |weak, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
@@ -920,7 +940,7 @@ impl Nekora {
             if target_open.is_some_and(|tab| tab.busy || tab.loading)
                 || (matches!(action, git::WorktreeAction::Remove) && target_open.is_some())
             {
-                self.notice = Some(Notice::new("対象のWorktreeを開いているタブの操作を終え、削除する場合はそのタブを閉じてください".into(), true, cx));
+                self.notice = Some(Notice::new(tr!("Finish the operation in the worktree’s tab. To remove the worktree, close that tab first.", "対象のワークツリーを開いているタブの操作を終え、削除する場合はそのタブを閉じてください").into(), true, cx));
                 cx.notify();
                 return;
             }
@@ -933,7 +953,11 @@ impl Nekora {
                 && tab.repo.as_ref().is_some_and(|r| r.remotes.is_empty())
             {
                 self.notice = Some(Notice::new(
-                    "リモートが未設定です。Gitでoriginなどのリモートを設定してください。".into(),
+                    tr!(
+                        "Set up a Git remote such as origin first.",
+                        "リモートが未設定です。Gitでoriginなどのリモートを設定してください。"
+                    )
+                    .into(),
                     true,
                     cx,
                 ));
@@ -947,9 +971,12 @@ impl Nekora {
                 self.notice = Some(Notice::new(
                     match &op {
                         Operation::UpdateLocalFromRemote(name) => {
-                            format!("{name} からFetchしてローカルブランチを更新中…")
+                            tr_format!(
+                                "Fetching {name} and updating the local branch…",
+                                "{name} からフェッチしてローカルブランチを更新中…"
+                            )
                         }
-                        _ => "Gitを実行中…".into(),
+                        _ => tr!("Running Git…", "Gitを実行中…").into(),
                     },
                     false,
                     cx,
@@ -1020,7 +1047,10 @@ impl Nekora {
                 Err(err) => {
                     workspace.settings_window = None;
                     workspace.notice = Some(Notice::new(
-                        format!("設定ウインドウを開けません: {err}"),
+                        tr_format!(
+                            "Could not open Settings: {err}",
+                            "設定ウインドウを開けません: {err}"
+                        ),
                         true,
                         cx,
                     ));
@@ -1057,7 +1087,11 @@ impl Nekora {
         self.git_action_menu = None;
         if self.tabs.iter().any(|t| t.id == id && t.busy) {
             self.notice = Some(Notice::new(
-                "Git操作が終わってからタブを閉じてください".into(),
+                tr!(
+                    "Wait for the Git operation to finish before closing the tab",
+                    "Git操作が終わってからタブを閉じてください"
+                )
+                .into(),
                 false,
                 cx,
             ));
@@ -1169,7 +1203,7 @@ impl Nekora {
             .border_b_1()
             .border_color(rgb(LINE))
             .when(self.active.is_some(), |s| {
-                let hint = if self.sidebar { "サイドバーを隠す (⌘B)" } else { "サイドバーを表示 (⌘B)" };
+                let hint = if self.sidebar { tr!("Hide Sidebar (⌘B)", "サイドバーを隠す (⌘B)") } else { tr!("Show Sidebar (⌘B)", "サイドバーを表示 (⌘B)") };
                 s.child(button("sidebar", "", "panel-left")
                     .w(px(32.))
                     .px_0()
@@ -1180,7 +1214,7 @@ impl Nekora {
             })
             .when_some(self.current().and_then(|t| t.repo.as_ref()), |s, repo| {
                 s.child(
-                    button("branch-picker", &repo.branch, "git-branch")
+                    button("branch-picker", branch_label(&repo.branch), "git-branch")
                         .max_w(px(180.))
                         .min_w(px(70.))
                         .flex_shrink()
@@ -1194,7 +1228,7 @@ impl Nekora {
                 )
             })
             .when(self.active.is_none(), |s| {
-                s.child(row().gap(rems(8. / 16.)).child(icon("home")).child("ホーム"))
+                s.child(row().gap(rems(8. / 16.)).child(icon("home")).child(tr!("Home", "ホーム")))
             })
             .child(div().flex_1())
             .when_some(self.current(), |s, tab| {
@@ -1207,28 +1241,28 @@ impl Nekora {
                         [
                             (
                                 "undo",
-                                "Undo",
+                                tr!("Undo", "元に戻す"),
                                 "undo",
                                 tab.undo.clone().map(Operation::Undo),
                             ),
                             (
                                 "redo",
-                                "Redo",
+                                tr!("Redo", "やり直す"),
                                 "redo",
                                 tab.redo.clone().map(Operation::Redo),
                             ),
-                            ("fetch", "Fetch", "refresh-cw", Some(Operation::Fetch)),
-                            ("pull", "Pull", "arrow-down", Some(Operation::Pull)),
-                            ("push", "Push", "arrow-up", Some(Operation::Push)),
+                            ("fetch", tr!("Fetch", "フェッチ"), "refresh-cw", Some(Operation::Fetch)),
+                            ("pull", tr!("Pull", "プル"), "arrow-down", Some(Operation::Pull)),
+                            ("push", tr!("Push", "プッシュ"), "arrow-up", Some(Operation::Push)),
                             (
                                 "stash",
-                                "Stash",
+                                tr!("Stash", "スタッシュ"),
                                 "archive",
                                 has_changes.then_some(Operation::Stash),
                             ),
                             (
                                 "pop",
-                                "Pop",
+                                tr!("Pop", "スタッシュを戻す"),
                                 "archive-up",
                                 has_stash.then_some(Operation::PopStash),
                             ),
@@ -1237,13 +1271,13 @@ impl Nekora {
                         .map(|(key, label, name, op)| {
                             let enabled = ready && op.is_some();
                             let hint = match key {
-                                "undo" => "このタブで直前に作成したコミットを取り消す（変更はステージに保持）",
-                                "redo" => "Undoで取り消したコミットを復元",
-                                "stash" => "未追跡ファイルを含む変更を一時保存",
-                                "pop" => "最新のStashを復元し、成功時に削除",
-                                "fetch" => "リモートの更新を取得",
-                                "pull" => "リモートの更新を取り込む（fast-forwardのみ）",
-                                _ => "ローカルのコミットをリモートへ送信",
+                                "undo" => tr!("Undo the last commit made in this tab and keep its changes staged", "このタブで直前に作成したコミットを取り消す（変更はステージに保持）"),
+                                "redo" => tr!("Restore the commit you just undid", "取り消したコミットを復元"),
+                                "stash" => tr!("Stash changes, including untracked files", "未追跡ファイルを含む変更を一時保存"),
+                                "pop" => tr!("Apply the latest stash and drop it on success", "最新のスタッシュを復元し、成功時に削除"),
+                                "fetch" => tr!("Fetch remote updates", "リモートの更新を取得"),
+                                "pull" => tr!("Pull remote updates (fast-forward only)", "リモートの更新を取り込む（fast-forwardのみ）"),
+                                _ => tr!("Push local commits to the remote", "ローカルのコミットをリモートへ送信"),
                             };
                             button(key, label, name)
                                 .px(px(7.))
@@ -1278,10 +1312,10 @@ impl Nekora {
             .when_some(self.current().filter(|t| t.repo.as_ref().is_some_and(|r| r.cherry_pick_in_progress)), |s, tab| {
                 let id = tab.id;
                 let oid = tab.repo.as_ref().unwrap().head.clone();
-                s.child(button("cherry-pick-progress", "Cherry-pick中", "git-branch")
+                s.child(button("cherry-pick-progress", tr!("Cherry-pick in Progress", "チェリーピック中"), "git-branch")
                     .text_color(rgb(MINT))
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        this.open_git_actions(id, "進行中のCherry-pick".into(), oid.clone(), None, event.position(), cx);
+                        this.open_git_actions(id, tr!("Cherry-pick in progress", "進行中のチェリーピック").into(), oid.clone(), None, event.position(), cx);
                     })))
             })
     }
@@ -1295,43 +1329,43 @@ impl Nekora {
             .cloned()
             .collect();
         column().id("home-scroll").flex_1().min_h_0().overflow_y_scroll().px(px(64.)).py(rems(36. / 16.)).gap(rems(32. / 16.))
-            .child(row().justify_between().child(column().gap(rems(8. / 16.)).child(div().text_size(rems(30. / 16.)).font_weight(FontWeight::SEMIBOLD).child("ホーム"))
-                .child(div().text_color(rgb(SECOND)).child("いつものリポジトリから、続きを始めましょう。")))
-                .child(primary("open-repository","リポジトリを開く").on_click(cx.listener(|this,_,w,cx|this.pick(&OpenRepository,w,cx)))))
+            .child(row().justify_between().child(column().gap(rems(8. / 16.)).child(div().text_size(rems(30. / 16.)).font_weight(FontWeight::SEMIBOLD).child(tr!("Home", "ホーム")))
+                .child(div().text_color(rgb(SECOND)).child(tr!("Pick up where you left off.", "いつものリポジトリから、続きを始めましょう。"))))
+                .child(primary("open-repository",tr!("Open Repository", "リポジトリを開く")).on_click(cx.listener(|this,_,w,cx|this.pick(&OpenRepository,w,cx)))))
             .child(row().items_start().gap(rems(48. / 16.)).child(column().flex_1().min_w_0().gap(rems(1.))
-                .child(row().justify_between().child(div().text_size(rems(1.)).font_weight(FontWeight::MEDIUM).child("最近のリポジトリ")).child(muted(format!("{}件",recent.len()))))
+                .child(row().justify_between().child(div().text_size(rems(1.)).font_weight(FontWeight::MEDIUM).child(tr!("Recent Repositories", "最近のリポジトリ"))).child(muted(tr_format!("{}", "{}件",recent.len()))))
                 .when(recent.is_empty(),|s|s.child(column().py(rems(56. / 16.)).gap(rems(1.)).child(icon("folder").size(px(32.)))
-                    .child(div().text_size(rems(19. / 16.)).child(if self.query.is_empty(){"最初のリポジトリを開きましょう"}else{"一致するリポジトリがありません"}))
-                    .child(muted(if self.query.is_empty(){"ローカルにあるGitリポジトリを選択してください。⌘Oでも開けます。"}else{"検索条件を変えてください。"}))))
+                    .child(div().text_size(rems(19. / 16.)).child(if self.query.is_empty(){tr!("Open your first repository", "最初のリポジトリを開きましょう")}else{tr!("No matching repositories", "一致するリポジトリがありません")}))
+                    .child(muted(if self.query.is_empty(){tr!("Choose a local Git repository or press ⌘O.", "ローカルにあるGitリポジトリを選択してください。⌘Oでも開けます。")}else{tr!("Try a different search.", "検索条件を変えてください。")}))))
                 .children(recent.into_iter().enumerate().map(|(i,r)|{
                     let p=r.path.clone();let name=p.file_name().unwrap_or_default().to_string_lossy().to_string();
                     row().id(("recent",i)).h(rems(84. / 16.)).border_b_1().border_color(rgb(LINE)).gap(rems(1.)).px(px(12.)).rounded(px(6.))
                         .cursor_pointer().hover(|s|s.bg(rgb(BAR))).on_click(cx.listener(move|this,_,_,cx|this.open(p.clone(),cx)))
                         .child(icon("folder").size(px(24.))).child(column().flex_1().min_w_0().gap(rems(6. / 16.))
                             .child(div().text_size(rems(17. / 16.)).font_weight(FontWeight::MEDIUM).child(name)).child(muted(shorten_path(&r.path)))
-                            .child(row().gap(rems(6. / 16.)).child(icon("git-branch").size(px(12.))).child(muted(r.branch))))
+                            .child(row().gap(rems(6. / 16.)).child(icon("git-branch").size(px(12.))).child(muted(branch_label(&r.branch).to_owned()))))
                         .child(muted(relative_time(r.opened)))
                 })))
-                .child(column().w(px(300.)).flex_none().gap(rems(22. / 16.)).child(div().text_size(rems(1.)).font_weight(FontWeight::MEDIUM).child("前回の作業"))
+                .child(column().w(px(300.)).flex_none().gap(rems(22. / 16.)).child(div().text_size(rems(1.)).font_weight(FontWeight::MEDIUM).child(tr!("Last Session", "前回の作業")))
                     .when_some(self.session.recent.first(),|s,r|{
                         let p=r.path.clone();s.child(column().gap(rems(10. / 16.)).child(row().gap(rems(9. / 16.)).child(icon("folder")).child(div().text_size(rems(19. / 16.)).child(r.path.file_name().unwrap_or_default().to_string_lossy().to_string())))
-                            .child(row().gap(rems(8. / 16.)).child(icon("git-branch")).child(r.branch.clone())).child(muted(shorten_path(&r.path))))
-                            .child(column().gap(rems(8. / 16.)).child(muted("最新のコミット")).child(div().line_height(rems(22. / 16.)).child(r.subject.clone())))
-                            .child(primary("resume","作業を再開").on_click(cx.listener(move|this,_,_,cx|this.open(p.clone(),cx))))
-                    }).when(self.session.recent.is_empty(),|s|s.child(muted("開いたリポジトリがここに表示されます。")))
-                    .child(column().gap(rems(12. / 16.)).mt(rems(24. / 16.)).child(muted("ショートカット")).child(shortcut("リポジトリを開く","⌘O")).child(shortcut("ホームへ戻る","⌘1")).child(shortcut("更新","⌘R")))))
+                            .child(row().gap(rems(8. / 16.)).child(icon("git-branch")).child(branch_label(&r.branch).to_owned())).child(muted(shorten_path(&r.path))))
+                            .child(column().gap(rems(8. / 16.)).child(muted(tr!("Latest Commit", "最新のコミット"))).child(div().line_height(rems(22. / 16.)).child(r.subject.clone())))
+                            .child(primary("resume",tr!("Resume Work", "作業を再開")).on_click(cx.listener(move|this,_,_,cx|this.open(p.clone(),cx))))
+                    }).when(self.session.recent.is_empty(),|s|s.child(muted(tr!("Repositories you open will appear here.", "開いたリポジトリがここに表示されます。"))))
+                    .child(column().gap(rems(12. / 16.)).mt(rems(24. / 16.)).child(muted(tr!("Shortcuts", "ショートカット"))).child(shortcut(tr!("Open Repository", "リポジトリを開く"),"⌘O")).child(shortcut(tr!("Go to Home", "ホームへ戻る"),"⌘1")).child(shortcut(tr!("Refresh", "更新"),"⌘R")))))
             .into_any_element()
     }
-    fn section(&self, title: &str, count: usize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let key = title.to_owned();
-        let closed = self.collapsed.contains(title);
-        let label = match title {
-            "ローカル" => "ローカルブランチ",
-            "リモート" => "リモートブランチ",
-            _ => title,
-        };
+    fn section(
+        &self,
+        key: &'static str,
+        label: &'static str,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let closed = self.collapsed.contains(key);
         row()
-            .id(SharedString::from(format!("section-{title}")))
+            .id(SharedString::from(format!("section-{key}")))
             .h(rems(28. / 16.))
             .flex_none()
             .px(px(12.))
@@ -1346,7 +1380,7 @@ impl Nekora {
             .focus(|s| s.bg(rgb(SELECT)))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(0x33373a)))
-            .child(label.to_owned())
+            .child(label)
             .child(
                 muted(count.to_string())
                     .text_size(rems(10. / 16.))
@@ -1363,8 +1397,8 @@ impl Nekora {
                     .child(if closed { "›" } else { "⌄" }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.collapsed.remove(&key) {
-                    this.collapsed.insert(key.clone());
+                if !this.collapsed.remove(key) {
+                    this.collapsed.insert(key);
                 }
                 cx.notify();
             }))
@@ -1391,7 +1425,7 @@ impl Nekora {
                 let update_branch = branch_name.clone();
                 let click_oid = oid.clone();
                 let hint: SharedString = if remote && !folder {
-                    format!("{} · ダブルクリックでローカルを更新してCheckout", entry.path).into()
+                    tr_format!("{} · Double-click to update and check out the local branch", "{} · ダブルクリックでローカルを更新してチェックアウト", entry.path).into()
                 } else {
                     entry.path.clone().into()
                 };
@@ -1493,24 +1527,28 @@ impl Nekora {
             .border_r_1()
             .border_color(rgb(LINE))
             .pb(rems(8. / 16.))
-            .children([(false, "ローカル"), (true, "リモート")].into_iter().map(
-                |(remote, title)| {
+            .children([
+                (false, "local", tr!("Local Branches", "ローカルブランチ")),
+                (true, "remote", tr!("Remote Branches", "リモートブランチ")),
+            ].into_iter().map(
+                |(remote, key, label)| {
                     column()
                         .gap(rems(1. / 16.))
                         .child(self.section(
-                            title,
+                            key,
+                            label,
                             tab.branch_sections[usize::from(remote)].count,
                             cx,
                         ))
-                        .when(!self.collapsed.contains(title), |s| {
+                        .when(!self.collapsed.contains(key), |s| {
                             s.children(self.branch_rows(tab, repo, remote, cx))
                         })
                 },
             ))
             .child(
                 column()
-                    .child(self.section("タグ", repo.tags.len(), cx))
-                    .when(!self.collapsed.contains("タグ"), |s| {
+                    .child(self.section("tags", tr!("Tags", "タグ"), repo.tags.len(), cx))
+                    .when(!self.collapsed.contains("tags"), |s| {
                         s.children(repo.tags.iter().enumerate().map(|(i, (name, oid))| {
                             let oid = oid.clone();
                             let name = name.clone();
@@ -1542,11 +1580,11 @@ impl Nekora {
             .child(
                 column()
                     .gap(rems(3. / 16.))
-                    .child(self.section("Stash", repo.stashes.len(), cx))
-                    .when(!self.collapsed.contains("Stash"), |s| {
+                    .child(self.section("stash", tr!("Stashes", "スタッシュ"), repo.stashes.len(), cx))
+                    .when(!self.collapsed.contains("stash"), |s| {
                         s.when(repo.stashes.is_empty(), |s| {
                             s.child(
-                                muted("保存した作業はありません")
+                                muted(tr!("No stashes", "保存した作業はありません"))
                                     .pl(px(18.))
                                     .pr(px(8.))
                                     .py(rems(4. / 16.)),
@@ -1584,8 +1622,8 @@ impl Nekora {
             .child(
                 column()
                     .gap(rems(3. / 16.))
-                    .child(self.section("Worktree", repo.worktrees.len(), cx))
-                    .when(!self.collapsed.contains("Worktree"), |s| {
+                    .child(self.section("worktree", tr!("Worktrees", "ワークツリー"), repo.worktrees.len(), cx))
+                    .when(!self.collapsed.contains("worktree"), |s| {
                         s.children(repo.worktrees.iter().enumerate().map(|(i, wt)| {
                             let path = wt.path.clone();
                             let target = wt.clone();
@@ -1620,21 +1658,21 @@ impl Nekora {
                                                         div()
                                                             .text_size(rems(10. / 16.))
                                                             .text_color(rgb(MINT))
-                                                            .child("現在"),
+                                                            .child(tr!("Current", "現在")),
                                                     )
                                                 }),
                                         )
                                         .when(wt.locked || wt.prunable, |s| {
                                             s.child(
                                                 muted(if wt.locked {
-                                                    "ロック中"
+                                                    tr!("Locked", "ロック中")
                                                 } else {
-                                                    "フォルダなし"
+                                                    tr!("Folder Missing", "フォルダなし")
                                                 })
                                                 .text_size(rems(10. / 16.)),
                                             )
                                         })
-                                        .child(muted(wt.branch.clone()).truncate())
+                                        .child(muted(branch_label(&wt.branch).to_owned()).truncate())
                                         .child(
                                             muted(shorten_path(&path))
                                                 .text_size(rems(10. / 16.))
@@ -1644,7 +1682,7 @@ impl Nekora {
                                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                                     if !matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Left && e.up.click_count == 2) { return; }
                                     if path.is_dir() { this.open(path.clone(), cx); }
-                                    else { this.notice = Some(Notice::new("Worktreeのフォルダがありません。右クリックから登録を削除できます".into(), true, cx)); cx.notify(); }
+                                    else { this.notice = Some(Notice::new(tr!("The worktree folder is missing. Right-click to remove its entry.", "ワークツリーのフォルダがありません。右クリックから登録を削除できます").into(), true, cx)); cx.notify(); }
                                 }))
                                 .on_mouse_down(
                                     MouseButton::Right,
@@ -1731,8 +1769,16 @@ impl Nekora {
             .cursor(CursorStyle::ResizeLeftRight)
             .hover(|s| s.bg(rgba(0xa5e9cd55)))
             .tooltip(|_, cx| {
-                cx.new(|_| ToolbarHint("ドラッグで幅を調整 · ダブルクリックで元の幅に戻す".into()))
-                    .into()
+                cx.new(|_| {
+                    ToolbarHint(
+                        tr!(
+                            "Drag to resize · Double-click to reset",
+                            "ドラッグで幅を調整 · ダブルクリックで元の幅に戻す"
+                        )
+                        .into(),
+                    )
+                })
+                .into()
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -1782,7 +1828,8 @@ impl Nekora {
             return;
         }
         let input = cx.new(|cx| {
-            let mut input = TextInput::new("件名と本文を入力…", cx).multiline();
+            let mut input =
+                TextInput::new(tr!("Enter subject and body…", "件名と本文を入力…"), cx).multiline();
             input.set_content(&detail.message);
             input
         });
@@ -1821,16 +1868,16 @@ impl Nekora {
                 message: text.clone(),
             };
             return column().gap(rems(10. / 16.))
-                .child(muted("コミットメッセージを編集"))
+                .child(muted(tr!("Edit Commit Message", "コミットメッセージを編集")))
                 .child(div().p(px(8.)).bg(rgb(BG)).border_1().border_color(rgb(MINT)).rounded(px(6.))
                     .child(if tab.busy { div().whitespace_normal().child(text).into_any_element() } else { editor.input.clone().into_any_element() }))
-                .child(muted("保存するとコミットIDが変わります。ステージ済みの変更は含めません。署名はGit設定に従います。"))
+                .child(muted(tr!("Saving changes the commit ID and keeps staged changes in the index. Signing follows your Git settings.", "保存するとコミットIDが変わります。ステージ済みの変更は含めません。署名はGit設定に従います。")))
                 .child(row().gap(rems(6. / 16.))
-                    .child(primary("save-message", "メッセージを更新").opacity(if ready { 1. } else { 0.4 })
+                    .child(primary("save-message", tr!("Update Message", "メッセージを更新")).opacity(if ready { 1. } else { 0.4 })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if ready { window.focus(&this.focus); this.operate(id, op.clone(), cx); }
                         })))
-                    .child(button("cancel-message", "キャンセル", "x").opacity(if tab.busy { 0.4 } else { 1. })
+                    .child(button("cancel-message", tr!("Cancel", "キャンセル"), "x").opacity(if tab.busy { 0.4 } else { 1. })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id && !tab.busy) { tab.message_editor = None; window.focus(&this.focus); cx.notify(); }
                         }))))
@@ -1865,31 +1912,34 @@ impl Nekora {
             .rounded(px(5.))
             .bg(rgb(BG))
             .children(
-                [(FileView::List, "リスト"), (FileView::Tree, "ツリー")]
-                    .into_iter()
-                    .map(|(view, label)| {
-                        identified(row(), label)
-                            .tab_index(0)
-                            .h(rems(24. / 16.))
-                            .px(px(7.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(gpui::transparent_black())
-                            .focus(|s| s.border_color(rgb(MINT)))
-                            .text_size(rems(11. / 16.))
-                            .text_color(rgb(SECOND))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(CONTROL)))
-                            .when(self.session.file_view == view, |s| {
-                                s.bg(rgb(SELECT)).text_color(rgb(MINT))
-                            })
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.session.file_view = view;
-                                this.save(cx);
-                                cx.notify();
-                            }))
-                    }),
+                [
+                    (FileView::List, "file-view-list", tr!("List", "リスト")),
+                    (FileView::Tree, "file-view-tree", tr!("Tree", "ツリー")),
+                ]
+                .into_iter()
+                .map(|(view, id, label)| {
+                    identified(row(), id)
+                        .tab_index(0)
+                        .h(rems(24. / 16.))
+                        .px(px(7.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .focus(|s| s.border_color(rgb(MINT)))
+                        .text_size(rems(11. / 16.))
+                        .text_color(rgb(SECOND))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(CONTROL)))
+                        .when(self.session.file_view == view, |s| {
+                            s.bg(rgb(SELECT)).text_color(rgb(MINT))
+                        })
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.session.file_view = view;
+                            this.save(cx);
+                            cx.notify();
+                        }))
+                }),
             )
     }
 
@@ -2017,9 +2067,9 @@ impl Nekora {
             })
             .when_some(group.staged(), |s, staged| {
                 let label = if staged {
-                    "ステージを解除"
+                    tr!("Unstage", "ステージを解除")
                 } else {
-                    "ステージに追加"
+                    tr!("Stage", "ステージに追加")
                 };
                 s.child(
                     button(
@@ -2093,7 +2143,7 @@ impl Nekora {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("作業中の変更"),
+                                    .child(tr!("Working Changes", "作業中の変更")),
                             )
                             .child(muted(format!("{} files", detail.files.len()))),
                     )
@@ -2101,7 +2151,7 @@ impl Nekora {
                         div()
                             .text_size(rems(11. / 16.))
                             .text_color(rgb(SECOND))
-                            .child("コミットメッセージ"),
+                            .child(tr!("Commit Message", "コミットメッセージ")),
                     )
                     .child(
                         identified(div(), "commit-draft-scroll")
@@ -2118,9 +2168,9 @@ impl Nekora {
                         primary(
                             "commit-staged",
                             if tab.busy {
-                                "Gitを実行中…"
+                                tr!("Running Git…", "Gitを実行中…")
                             } else {
-                                "ステージした変更をコミット"
+                                tr!("Commit Staged Changes", "ステージした変更をコミット")
                             },
                         )
                         .opacity(if can_commit { 1. } else { 0.4 })
@@ -2178,11 +2228,13 @@ impl Nekora {
                                             } else {
                                                 "file-code"
                                             }))
-                                            .child(
-                                                div().font_weight(FontWeight::SEMIBOLD).child(
-                                                    if staged { "Staged" } else { "Unstaged" },
-                                                ),
-                                            )
+                                            .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                                if staged {
+                                                    tr!("Staged", "ステージ済み")
+                                                } else {
+                                                    tr!("Unstaged", "未ステージ")
+                                                },
+                                            ))
                                             .child(muted(count.to_string())),
                                     )
                                     .child(
@@ -2193,9 +2245,9 @@ impl Nekora {
                                                 "stage-all-files"
                                             },
                                             if staged {
-                                                "すべて解除"
+                                                tr!("Unstage All", "すべて解除")
                                             } else {
-                                                "すべてステージ"
+                                                tr!("Stage All", "すべてステージ")
                                             },
                                             if staged { "minus" } else { "plus" },
                                         )
@@ -2223,7 +2275,11 @@ impl Nekora {
                                     ),
                             )
                             .when(count == 0, |s| {
-                                s.child(muted("変更はありません").px(px(8.)).py(rems(6. / 16.)))
+                                s.child(
+                                    muted(tr!("No changes", "変更はありません"))
+                                        .px(px(8.))
+                                        .py(rems(6. / 16.)),
+                                )
                             })
                             .children(self.file_rows(
                                 tab,
@@ -2251,7 +2307,7 @@ impl Nekora {
                 .w(px(width))
                 .px(px(16.))
                 .py(rems(12. / 16.))
-                .child(muted("読み込み中…"))
+                .child(muted(tr!("Loading…", "読み込み中…")))
                 .into_any_element();
         };
         if working {
@@ -2288,26 +2344,32 @@ impl Nekora {
                             .text_size(rems(14. / 16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if working {
-                                "変更ファイル"
+                                tr!("Changed Files", "変更ファイル")
                             } else if stash {
-                                "Stash"
+                                tr!("Stash", "スタッシュ")
                             } else {
-                                "コミット"
+                                tr!("Commit", "コミット")
                             }),
                     )
                     .child(div().flex_1())
                     .when(!working && !stash, |s| {
                         s.child(
-                            button("edit-commit-message", "編集", "")
+                            button("edit-commit-message", tr!("Edit", "編集"), "")
                                 .text_size(rems(11. / 16.))
                                 .opacity(if can_edit { 1. } else { 0.4 })
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| {
                                         ToolbarHint(
                                             if can_edit {
-                                                "最新コミットのメッセージを編集"
+                                                tr!(
+                                                    "Edit the latest commit message",
+                                                    "最新コミットのメッセージを編集"
+                                                )
                                             } else {
-                                                "現在の最新コミット（HEAD）のみ編集できます"
+                                                tr!(
+                                                    "Only the current HEAD commit can be edited",
+                                                    "現在の最新コミット（HEAD）のみ編集できます"
+                                                )
                                             }
                                             .into(),
                                         )
@@ -2360,14 +2422,15 @@ impl Nekora {
                                 }),
                         )
                         .child(
-                            muted(format!(
+                            muted(tr_format!(
                                 "{}  ·  parent {}",
+                                "{}  ·  親コミット {}",
                                 relative_time(commit.timestamp),
                                 commit
                                     .parents
                                     .first()
                                     .map(|s| s.chars().take(7).collect::<String>())
-                                    .unwrap_or_else(|| "なし".into())
+                                    .unwrap_or_else(|| tr!("None", "なし").into())
                             ))
                             .text_size(rems(11. / 16.)),
                         ),
@@ -2377,11 +2440,13 @@ impl Nekora {
             .when(stash, |s| {
                 let oid = commit.oid.clone();
                 s.child(
-                    primary("apply-stash", "このStashを適用").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.operate(id, Operation::ApplyStash(oid.clone()), cx)
-                        },
-                    )),
+                    primary(
+                        "apply-stash",
+                        tr!("Apply This Stash", "このスタッシュを適用"),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.operate(id, Operation::ApplyStash(oid.clone()), cx)
+                    })),
                 )
             })
             .child(
@@ -2395,7 +2460,7 @@ impl Nekora {
                                 div()
                                     .text_size(rems(12. / 16.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("変更ファイル"),
+                                    .child(tr!("Changed Files", "変更ファイル")),
                             )
                             .child(muted(detail.files.len().to_string()).text_size(rems(10. / 16.)))
                             .child(div().flex_1())
@@ -2404,9 +2469,9 @@ impl Nekora {
                     .when(detail.files.is_empty(), |s| {
                         s.child(
                             muted(if working {
-                                "作業ツリーはクリーンです"
+                                tr!("Working tree is clean", "作業ツリーはクリーンです")
                             } else {
-                                "変更ファイルはありません"
+                                tr!("No changed files", "変更ファイルはありません")
                             })
                             .py(rems(12. / 16.)),
                         )
@@ -2422,7 +2487,7 @@ impl Nekora {
                 .flex_1()
                 .justify_center()
                 .items_center()
-                .child(muted("リポジトリを読み込み中…"))
+                .child(muted(tr!("Loading repository…", "リポジトリを読み込み中…")))
                 .into_any_element();
         };
         let widths = self.panel_widths(window);
@@ -2477,7 +2542,13 @@ impl Nekora {
             .border_color(rgb(LINE))
             .rounded(px(8.))
             .shadow_lg()
-            .child(muted("チェックアウトするブランチ").p(px(8.)))
+            .child(
+                muted(tr!(
+                    "Choose a branch to check out",
+                    "チェックアウトするブランチ"
+                ))
+                .p(px(8.)),
+            )
             .children(
                 repo.branches
                     .iter()
@@ -2494,10 +2565,12 @@ impl Nekora {
                     }),
             )
             .child(
-                button("close-branches", "閉じる", "x").on_click(cx.listener(|this, _, _, cx| {
-                    this.branch_menu = false;
-                    cx.notify();
-                })),
+                button("close-branches", tr!("Close", "閉じる"), "x").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.branch_menu = false;
+                        cx.notify();
+                    },
+                )),
             )
             .into_any_element()
     }
@@ -2524,9 +2597,9 @@ impl Render for Nekora {
             self.restore_focus = false;
         }
         let placeholder = if self.active.is_none() {
-            "リポジトリを検索…"
+            tr!("Search repositories…", "リポジトリを検索…")
         } else {
-            "コミットを検索…"
+            tr!("Search commits…", "コミットを検索…")
         };
         if self.search.read(cx).placeholder.as_ref() != placeholder {
             self.search.update(cx, |input, cx| {
@@ -2539,12 +2612,12 @@ impl Render for Nekora {
             .and_then(|t| t.repo.as_ref())
             .map(|r| {
                 if r.changes.is_empty() {
-                    "作業ツリーはクリーンです".into()
+                    tr!("Working tree is clean", "作業ツリーはクリーンです").into()
                 } else {
-                    format!("{}ファイルの変更", r.changes.len())
+                    tr_format!("Changed files: {}", "{}ファイルの変更", r.changes.len())
                 }
             })
-            .unwrap_or_else(|| "リポジトリを選択してください".into());
+            .unwrap_or_else(|| tr!("Choose a repository", "リポジトリを選択してください").into());
         column()
             .relative()
             .size_full()
@@ -2630,18 +2703,20 @@ impl Render for Nekora {
                     .child(div().flex_1())
                     .when_some(self.current(), |s, t| {
                         s.child(muted(if t.busy {
-                            "Gitを実行中…"
+                            tr!("Running Git…", "Gitを実行中…")
                         } else if t.loading {
-                            "更新中…"
+                            tr!("Refreshing…", "更新中…")
                         } else {
                             ""
                         }))
                     })
-                    .child(muted("⌘R 更新"))
+                    .child(muted(tr!("⌘R Refresh", "⌘R 更新")))
                     .child(
-                        button("open-settings", "設定", "settings").on_click(cx.listener(
-                            |this, _, window, cx| this.open_settings(&OpenSettings, window, cx),
-                        )),
+                        button("open-settings", tr!("Settings", "設定"), "settings").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.open_settings(&OpenSettings, window, cx)
+                            }),
+                        ),
                     ),
             )
             .when(self.branch_menu, |s| s.child(self.branch_popup(cx)))

@@ -1,4 +1,5 @@
 use super::{DetailRequest, HistoryPageLoad, Message, Nekora, Notice};
+use crate::i18n::{tr, tr_format};
 use crate::{
     diff,
     git::{self, Detail, Operation, Repository, Selection},
@@ -52,7 +53,7 @@ impl Nekora {
                         .iter()
                         .find(|c| c.oid == repo.head)
                         .map(|c| c.subject.as_str())
-                        .unwrap_or("まだコミットがありません"),
+                        .unwrap_or(tr!("No commits yet", "まだコミットがありません")),
                 );
                 let tab = &mut self.tabs[index];
                 let background = std::mem::take(&mut tab.background_reload);
@@ -116,7 +117,10 @@ impl Nekora {
                 tab.loading = false;
                 tab.background_reload = false;
                 self.notice = Some(Notice::new(
-                    format!("リポジトリを開けませんでした: {e}"),
+                    tr_format!(
+                        "Could not open the repository: {e}",
+                        "リポジトリを開けませんでした: {e}"
+                    ),
                     true,
                     cx,
                 ));
@@ -227,7 +231,7 @@ impl Nekora {
                         tab.reveal_commit(&oid);
                     }
                     self.notice = Some(Notice::new(
-                        "選択したコミット周辺の履歴を表示しています。⌘Rで最新へ戻ります。".into(),
+                        tr!("Showing history around the selected commit. Press ⌘R to return to the latest commits.", "選択したコミット周辺の履歴を表示しています。⌘Rで最新へ戻ります。").into(),
                         false,
                         cx,
                     ));
@@ -291,7 +295,10 @@ impl Nekora {
             Err(e) => {
                 tab.older_history_load = HistoryPageLoad::Failed;
                 self.notice = Some(Notice::new(
-                    format!("古い履歴を読み込めませんでした。⌘Rで再読み込みできます。{e}"),
+                    tr_format!(
+                        "Could not load older commits. Press ⌘R to retry. {e}",
+                        "古い履歴を読み込めませんでした。⌘Rで再読み込みできます。{e}"
+                    ),
                     true,
                     cx,
                 ));
@@ -368,14 +375,14 @@ impl Nekora {
                         self.notice = Some(Notice::new(
                             match op {
                                 Operation::Undo(_) => {
-                                    "コミットを取り消しました。変更内容はステージに残っています。"
+                                    tr!("Undid the commit. The changes are still staged.", "コミットを取り消しました。変更内容はステージに残っています。")
                                 }
-                                Operation::Redo(_) => "コミットを復元しました。",
+                                Operation::Redo(_) => tr!("Restored the commit.", "コミットを復元しました。"),
                                 Operation::UpdateLocalFromRemote(_)
                                 | Operation::DeleteBranch { .. }
                                 | Operation::Worktree { .. }
                                 | Operation::DiscardHunk { .. } => &output,
-                                _ => "完了しました",
+                                _ => tr!("Done", "完了しました"),
                             }
                             .into(),
                             false,

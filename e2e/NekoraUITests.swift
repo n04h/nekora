@@ -8,11 +8,11 @@ final class NekoraUITests: XCTestCase {
         continueAfterFailure = false
     }
 
-    private func launch(_ repositories: [URL] = []) throws -> XCUIApplication {
+    private func launch(_ repositories: [URL] = [], language: String = "en-US") throws -> XCUIApplication {
         let path = try XCTUnwrap(ProcessInfo.processInfo.environment["NEKORA_APP_PATH"],
                                  "Launch the UI tests with sh e2e/run.sh")
         let app = XCUIApplication(url: URL(fileURLWithPath: path))
-        app.launchArguments = ["--no-session"] + repositories.map(\.path)
+        app.launchArguments = ["--no-session", "-AppleLanguages", "(\(language))"] + repositories.map(\.path)
         app.launchEnvironment["GIT_CONFIG_NOSYSTEM"] = "1"
         app.launchEnvironment["GIT_CONFIG_GLOBAL"] = "/dev/null"
         app.launch()
@@ -30,7 +30,7 @@ final class NekoraUITests: XCTestCase {
     }
 
     func testOpenAndCancelRepositoryPicker() throws {
-        let app = try launch()
+        let app = try launch(language: "ja-JP")
         let window = app.windows["Nekora"]
         app.typeKey("o", modifierFlags: .command)
         let panel = app.windows["open-panel"]
@@ -41,6 +41,19 @@ final class NekoraUITests: XCTestCase {
                                                   object: panel)
         XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 10), .completed)
         XCTAssertTrue(window.exists)
+    }
+
+    func testUnsupportedLanguageUsesEnglish() throws {
+        let app = try launch(language: "fr-FR")
+        app.typeKey("o", modifierFlags: .command)
+        let panel = app.windows["open-panel"]
+        XCTAssertTrue(panel.buttons["Open Git Repository"].waitForExistence(timeout: 10))
+        panel.typeKey(.escape, modifierFlags: [])
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                                  object: panel)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 10), .completed)
+        app.typeKey(",", modifierFlags: .command)
+        XCTAssertTrue(app.windows["Nekora Settings"].waitForExistence(timeout: 10))
     }
 
     @discardableResult
@@ -261,7 +274,7 @@ final class NekoraUITests: XCTestCase {
         let repo = try repository()
         let file = repo.appendingPathComponent("work-note.txt")
         try Data("Committed content".utf8).write(to: file)
-        let app = try launch([repo])
+        let app = try launch([repo], language: "ja-JP")
         let window = app.windows["Nekora"]
         let japanese = ["ja-JP", "en-US"]
         try expectText(window, showing: "work-note.txt")

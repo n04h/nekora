@@ -1,8 +1,9 @@
 use super::{
-    CONTROL, GitActionMenu, LINE, MINT, Nekora, PANEL, ToolbarHint, button, column, icon, muted,
-    row, shorten_path,
+    CONTROL, GitActionMenu, LINE, MINT, Nekora, PANEL, ToolbarHint, branch_label, button, column,
+    icon, muted, row, shorten_path,
 };
 use crate::git::{self, Operation};
+use crate::i18n::{tr, tr_format};
 use gpui::{prelude::*, *};
 
 impl Nekora {
@@ -59,18 +60,18 @@ impl Nekora {
                 .child(column().id("worktree-confirmation").w(px(500.)).max_w_full().max_h_full().overflow_y_scroll()
                     .p(px(24.)).gap(rems(1.)).bg(rgb(PANEL)).border_1().border_color(rgb(LINE)).rounded(px(10.)).shadow_lg().occlude()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(rems(1.)).child(if remove { "Worktreeを削除しますか？" } else { "ブランチを解放しますか？" }))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(rems(1.)).child(if remove { tr!("Remove this worktree?", "ワークツリーを削除しますか？") } else { tr!("Release this branch?", "ブランチを解放しますか？") }))
                     .child(div().child(target.path.display().to_string()))
-                    .child(muted(format!("{} · {}", target.branch, &target.head[..target.head.len().min(7)])))
+                    .child(muted(format!("{} · {}", branch_label(&target.branch), &target.head[..target.head.len().min(7)])))
                     .child(div().child(if remove {
-                        if target.prunable { "フォルダが存在しないWorktreeの登録を削除します。ブランチは残ります。" }
-                        else { "このWorktreeのフォルダを削除します。ブランチは残ります。変更や未追跡ファイルがある場合は削除しません。" }
-                    } else { "このWorktreeをdetached HEADにして、ブランチを解放します。同じコミットに留まり、作業中のファイルやステージは保持します。" }))
+                        if target.prunable { tr!("This removes the entry for the missing worktree. The branch is kept.", "フォルダが存在しないワークツリーの登録を削除します。ブランチは残ります。") }
+                        else { tr!("This removes the worktree folder and keeps the branch. Removal requires a clean working tree.", "このワークツリーのフォルダを削除します。ブランチは残ります。変更や未追跡ファイルがある場合は削除しません。") }
+                    } else { tr!("This detaches HEAD and releases the branch. The current commit, working files, and staged changes are kept.", "このワークツリーをdetached HEADにして、ブランチを解放します。同じコミットに留まり、作業中のファイルやステージは保持します。") }))
                     .child(row().justify_end().gap(rems(8. / 16.))
-                        .child(button("cancel-worktree-action", "キャンセル", "x").on_click(cx.listener(|this, _, window, cx| {
+                        .child(button("cancel-worktree-action", tr!("Cancel", "キャンセル"), "x").on_click(cx.listener(|this, _, window, cx| {
                             this.git_action_menu = None; window.focus(&this.focus); cx.notify();
                         })))
-                        .child(button("confirm-worktree-action", if remove { "削除する" } else { "ブランチを解放" }, if remove { "x" } else { "git-branch" })
+                        .child(button("confirm-worktree-action", if remove { tr!("Delete", "削除する") } else { tr!("Release Branch", "ブランチを解放") }, if remove { "x" } else { "git-branch" })
                             .text_color(rgb(if remove { 0xff9292 } else { MINT }))
                             .when(!can_run, |s| s.opacity(0.4).cursor_default().tab_index(-1))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -84,21 +85,24 @@ impl Nekora {
         let target_copy = target.path.clone();
         let oid = target.head.clone();
         let mut actions = vec![(
-            "ブランチを解放（detached HEAD）",
+            tr!(
+                "Release Branch (detach HEAD)",
+                "ブランチを解放（detached HEAD）"
+            ),
             "git-branch",
             WorktreeAction::Detach,
             ready && exists && !target.branch.is_empty() && target.branch != "detached HEAD",
         )];
         if target.locked {
             actions.push((
-                "ロックを解除",
+                tr!("Unlock Worktree", "ロックを解除"),
                 "lock-open",
                 WorktreeAction::Unlock,
                 ready && !target.main,
             ));
         } else {
             actions.push((
-                "Worktreeをロック",
+                tr!("Lock Worktree", "ワークツリーをロック"),
                 "lock",
                 WorktreeAction::Lock,
                 ready && exists && !target.main,
@@ -106,15 +110,24 @@ impl Nekora {
         }
         actions.push((
             if target.main {
-                "Worktreeを削除（メインは削除不可）"
+                tr!(
+                    "Remove Worktree (main worktree)",
+                    "ワークツリーを削除（メインは削除不可）"
+                )
             } else if opened.is_some() {
-                "Worktreeを削除（先にタブを閉じてください）"
+                tr!(
+                    "Remove Worktree (close the tab first)",
+                    "ワークツリーを削除（先にタブを閉じてください）"
+                )
             } else if target.locked {
-                "Worktreeを削除（ロック中）"
+                tr!("Remove Worktree (locked)", "ワークツリーを削除（ロック中）")
             } else if target.prunable {
-                "存在しないWorktreeの登録を削除"
+                tr!(
+                    "Remove Missing Worktree Entry",
+                    "存在しないワークツリーの登録を削除"
+                )
             } else {
-                "Worktreeを削除"
+                tr!("Remove Worktree", "ワークツリーを削除")
             },
             "x",
             WorktreeAction::Remove,
@@ -166,58 +179,79 @@ impl Nekora {
                             .py(rems(8. / 16.))
                             .gap(rems(4. / 16.))
                             .child(muted(if target.main {
-                                "Worktree · メイン"
+                                tr!("Worktree · Main", "ワークツリー · メイン")
                             } else if target.locked {
-                                "Worktree · ロック中"
+                                tr!("Worktree · Locked", "ワークツリー · ロック中")
                             } else if target.prunable {
-                                "Worktree · フォルダなし"
+                                tr!("Worktree · Folder Missing", "ワークツリー · フォルダなし")
                             } else {
-                                "Worktree"
+                                tr!("Worktree", "ワークツリー")
                             }))
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(target.branch.clone()),
+                                    .child(branch_label(&target.branch).to_owned()),
                             )
                             .child(muted(target.path.display().to_string())),
                     )
                     .child(div().h(px(1.)).bg(rgb(LINE)))
                     .child(
-                        button("open-worktree", "このWorktreeを開く", "folder")
-                            .when(!exists, |s| s.opacity(0.4).cursor_default().tab_index(-1))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        button(
+                            "open-worktree",
+                            tr!("Open This Worktree", "このワークツリーを開く"),
+                            "folder",
+                        )
+                        .when(!exists, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 if exists {
                                     this.open(target_open.path.clone(), cx);
                                     window.focus(&this.focus);
                                 }
-                            })),
+                            },
+                        )),
                     )
                     .child(
-                        button("reveal-worktree-head", "グラフで表示", "git-branch")
-                            .when(oid.is_empty(), |s| {
-                                s.opacity(0.4).cursor_default().tab_index(-1)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        button(
+                            "reveal-worktree-head",
+                            tr!("Show in Graph", "グラフで表示"),
+                            "git-branch",
+                        )
+                        .when(oid.is_empty(), |s| {
+                            s.opacity(0.4).cursor_default().tab_index(-1)
+                        })
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 if !oid.is_empty() {
                                     this.git_action_menu = None;
                                     this.jump_to_commit(id, oid.clone(), cx);
                                     window.focus(&this.focus);
                                 }
-                            })),
+                            },
+                        )),
                     )
                     .child(
-                        button("reveal-worktree", "Finderで表示", "folder")
-                            .when(!exists, |s| s.opacity(0.4).cursor_default().tab_index(-1))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if exists {
-                                    cx.reveal_path(&target_reveal);
-                                    this.git_action_menu = None;
-                                    cx.notify();
-                                }
-                            })),
+                        button(
+                            "reveal-worktree",
+                            tr!("Reveal in Finder", "Finderで表示"),
+                            "folder",
+                        )
+                        .when(!exists, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if exists {
+                                cx.reveal_path(&target_reveal);
+                                this.git_action_menu = None;
+                                cx.notify();
+                            }
+                        })),
                     )
                     .child(
-                        button("copy-worktree-path", "パスをコピー", "copy").on_click(cx.listener(
+                        button(
+                            "copy-worktree-path",
+                            tr!("Copy Path", "パスをコピー"),
+                            "copy",
+                        )
+                        .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     target_copy.display().to_string(),
@@ -261,13 +295,13 @@ impl Nekora {
                         },
                     ))
                     .child(
-                        button("close-worktree-actions", "閉じる", "x").on_click(cx.listener(
-                            |this, _, window, cx| {
+                        button("close-worktree-actions", tr!("Close", "閉じる"), "x").on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.git_action_menu = None;
                                 window.focus(&this.focus);
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             )
             .into_any_element()
@@ -353,20 +387,20 @@ impl Nekora {
             .child(column().id("delete-branch-confirmation").w(px(460.)).max_w_full().max_h_full().overflow_y_scroll()
                 .p(px(24.)).gap(rems(1.)).bg(rgb(PANEL)).border_1().border_color(rgb(LINE)).rounded(px(10.)).shadow_lg().occlude()
                 .on_click(|_, _, cx| cx.stop_propagation())
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_size(rems(1.)).child(if *remote { "リモートブランチを削除しますか？" } else { "ローカルブランチを削除しますか？" }))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_size(rems(1.)).child(if *remote { tr!("Delete this remote branch?", "リモートブランチを削除しますか？") } else { tr!("Delete this local branch?", "ローカルブランチを削除しますか？") }))
                 .child(row().gap(rems(8. / 16.)).child(icon(if *remote { "cloud" } else { "git-branch" }))
                     .child(div().min_w_0().child(name.clone())))
-                .child(muted(format!("コミット {}", &expected_oid[..expected_oid.len().min(7)])))
+                .child(muted(tr_format!("Commit {}", "コミット {}", &expected_oid[..expected_oid.len().min(7)])))
                 .child(div().child(if *remote {
-                    "サーバー上のブランチを削除します。このリモートを利用する他の人にも反映されます。ローカルブランチは残ります。"
+                    tr!("This deletes the branch from the server for everyone using this remote. The local branch is kept.", "サーバー上のブランチを削除します。このリモートを利用する他の人にも反映されます。ローカルブランチは残ります。")
                 } else {
-                    "ローカルブランチを削除します。リモートブランチは残ります。未マージのブランチや、Worktreeで使用中のブランチは削除できません。"
+                    tr!("This deletes the local branch and keeps the remote branch. The branch must be merged and free of any worktree checkout.", "ローカルブランチを削除します。リモートブランチは残ります。未マージのブランチや、ワークツリーで使用中のブランチは削除できません。")
                 }))
                 .child(row().justify_end().gap(rems(8. / 16.))
-                    .child(button("cancel-delete-branch", "キャンセル", "x").on_click(cx.listener(|this, _, window, cx| {
+                    .child(button("cancel-delete-branch", tr!("Cancel", "キャンセル"), "x").on_click(cx.listener(|this, _, window, cx| {
                         this.git_action_menu = None; window.focus(&this.focus); cx.notify();
                     })))
-                    .child(button("confirm-delete-branch", "削除する", "x").text_color(rgb(0xff9292))
+                    .child(button("confirm-delete-branch", tr!("Delete", "削除する"), "x").text_color(rgb(0xff9292))
                         .when(!ready, |s| s.opacity(0.4).cursor_default().tab_index(-1))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -413,17 +447,23 @@ impl Nekora {
         let show_in_graph = !self.query.is_empty();
         let (checkout_label, checkout, current) = match &menu.branch {
             Some((name, true)) => (
-                "Checkout（ローカルブランチに切り替え）",
+                tr!(
+                    "Check Out Local Branch",
+                    "チェックアウト（ローカルブランチに切り替え）"
+                ),
                 Operation::CheckoutRemote(name.clone()),
                 false,
             ),
             Some((name, false)) => (
-                "Checkout",
+                tr!("Check Out", "チェックアウト"),
                 Operation::Checkout(name.clone()),
                 name == &repo.branch,
             ),
             None => (
-                "Checkout（detached HEAD）",
+                tr!(
+                    "Check Out (detached HEAD)",
+                    "チェックアウト（detached HEAD）"
+                ),
                 Operation::CheckoutCommit(menu.oid.clone()),
                 false,
             ),
@@ -437,9 +477,12 @@ impl Nekora {
             ),
             (
                 if merge {
-                    "Cherry-pick（マージコミットは対象外）"
+                    tr!(
+                        "Cherry-pick (unavailable for merge commits)",
+                        "チェリーピック（マージコミットは対象外）"
+                    )
                 } else {
-                    "Cherry-pick → 現在のHEAD"
+                    tr!("Cherry-pick onto HEAD", "チェリーピック → 現在のHEAD")
                 },
                 "copy",
                 Operation::CherryPick(menu.oid.clone()),
@@ -450,7 +493,10 @@ impl Nekora {
             actions.insert(
                 1,
                 (
-                    "ローカルを更新してCheckout",
+                    tr!(
+                        "Update and Check Out Local Branch",
+                        "ローカルを更新してチェックアウト"
+                    ),
                     "arrow-down",
                     Operation::UpdateLocalFromRemote(name.clone()),
                     ready && !progress,
@@ -459,16 +505,21 @@ impl Nekora {
         }
         if progress {
             actions.push((
-                "Cherry-pickを続行",
+                tr!("Continue Cherry-pick", "チェリーピックを続行"),
                 "circle-check",
                 Operation::ContinueCherryPick,
                 ready,
             ));
-            actions.push(("Cherry-pickを中断", "x", Operation::AbortCherryPick, ready));
+            actions.push((
+                tr!("Abort Cherry-pick", "チェリーピックを中断"),
+                "x",
+                Operation::AbortCherryPick,
+                ready,
+            ));
         }
         if stash.is_some() {
             actions = vec![(
-                "Stashを適用",
+                tr!("Apply Stash", "スタッシュを適用"),
                 "archive",
                 Operation::ApplyStash(menu.oid.clone()),
                 ready && !progress,
@@ -492,14 +543,19 @@ impl Nekora {
                 Some(
                     button(
                         SharedString::from(format!("delete-branch-{remote}-{name}")),
-                        &format!(
+                        &tr_format!(
+                            "Delete {}: {name}{}",
                             "{}を削除: {name}{}",
                             if *remote {
-                                "リモート"
+                                tr!("Remote Branch", "リモートブランチ")
                             } else {
-                                "ローカル"
+                                tr!("Local Branch", "ローカルブランチ")
                             },
-                            if used { "（使用中）" } else { "" }
+                            if used {
+                                tr!(" (checked out)", "（使用中）")
+                            } else {
+                                ""
+                            }
                         ),
                         if *remote { "cloud" } else { "git-branch" },
                     )
@@ -527,10 +583,15 @@ impl Nekora {
             .map(|(index, tree)| {
                 let target = tree.clone();
                 let tab_id = menu.tab_id;
-                let hint: SharedString = format!("{}\n{}", tree.branch, tree.path.display()).into();
+                let hint: SharedString =
+                    format!("{}\n{}", branch_label(&tree.branch), tree.path.display()).into();
                 button(
                     ("graph-worktree-action", index),
-                    &format!("Worktreeを操作: {}", shorten_path(&tree.path)),
+                    &tr_format!(
+                        "Worktree Actions: {}",
+                        "ワークツリーを操作: {}",
+                        shorten_path(&tree.path)
+                    ),
                     "folders",
                 )
                 .h_auto()
@@ -608,12 +669,12 @@ impl Nekora {
                             .py(rems(8. / 16.))
                             .gap(rems(4. / 16.))
                             .child(muted(if stash.is_some() {
-                                "Stash"
+                                tr!("Stash", "スタッシュ")
                             } else {
                                 match menu.branch {
-                                    Some((_, true)) => "リモートブランチ",
-                                    Some((_, false)) => "ローカルブランチ",
-                                    None => "コミット / タグ",
+                                    Some((_, true)) => tr!("Remote Branch", "リモートブランチ"),
+                                    Some((_, false)) => tr!("Local Branch", "ローカルブランチ"),
+                                    None => tr!("Commit / Tag", "コミット / タグ"),
                                 }
                             }))
                             .child(
@@ -621,22 +682,28 @@ impl Nekora {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(menu.title.clone()),
                             )
-                            .child(muted(format!(
+                            .child(muted(tr_format!(
+                                "{} · Apply to: {}",
                                 "{} · 適用先: {}",
                                 &menu.oid[..menu.oid.len().min(7)],
-                                repo.branch
+                                branch_label(&repo.branch)
                             ))),
                     )
                     .child(div().h(px(1.)).bg(rgb(LINE)))
                     .when(show_in_graph, |menu| {
                         menu.child(
-                            button("reveal-search-result", "グラフで表示", "git-branch").on_click(
-                                cx.listener(move |this, _, window, cx| {
+                            button(
+                                "reveal-search-result",
+                                tr!("Show in Graph", "グラフで表示"),
+                                "git-branch",
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     this.git_action_menu = None;
                                     this.jump_to_commit(id, reveal_oid.clone(), cx);
                                     window.focus(&this.focus);
-                                }),
-                            ),
+                                },
+                            )),
                         )
                     })
                     .children(actions.into_iter().enumerate().map(
@@ -663,23 +730,26 @@ impl Nekora {
                     })
                     .children(worktree_buttons)
                     .child(
-                        button("copy-action-oid", "コミットSHAをコピー", "copy").on_click(
-                            cx.listener(move |this, _, _, cx| {
+                        button(
+                            "copy-action-oid",
+                            tr!("Copy Commit SHA", "コミットSHAをコピー"),
+                            "copy",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
+                            this.git_action_menu = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button("dismiss-git-actions", tr!("Close", "閉じる"), "x").on_click(
+                            cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
                                 this.git_action_menu = None;
                                 cx.notify();
                             }),
                         ),
-                    )
-                    .child(
-                        button("dismiss-git-actions", "閉じる", "x").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.git_action_menu = None;
-                                cx.notify();
-                            },
-                        )),
                     ),
             )
             .into_any_element()

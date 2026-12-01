@@ -30,7 +30,7 @@ fn working_file_rows_align_counts_and_stage_controls(cx: &mut TestAppContext) {
     ui.cx.simulate_resize(size(px(1440.), px(1200.)));
     ui.drag_horizontally("inspector-resize", 120.);
 
-    for view in ["リスト", "ツリー"] {
+    for view in ["file-view-list", "file-view-tree"] {
         ui.click(view);
         let staged_action = ui.cx.debug_bounds("stage-file-staged-0").unwrap();
         let staged_stats = ui
@@ -652,7 +652,7 @@ fn image_preview_tree_and_source_diff(cx: &mut TestAppContext) {
     )
     .unwrap();
     let mut ui = Workspace::open(cx, &[path]);
-    ui.click("ツリー");
+    ui.click("file-view-tree");
     ui.click("inspector-file-1-unstaged-0");
     assert!(ui.read(|app| {
         app.current()
@@ -684,7 +684,7 @@ fn image_preview_tree_and_source_diff(cx: &mut TestAppContext) {
             .is_some_and(Result::is_ok)
     }));
     ui.click("back-to-graph");
-    ui.click("リスト");
+    ui.click("file-view-list");
     assert!(
         ui.read(|app| app.session.file_view == crate::file_tree::View::List
             && !app.current().unwrap().show_diff)

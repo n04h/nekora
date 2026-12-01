@@ -1,7 +1,8 @@
 use super::{
     BAR, BG, CONTROL, HistoryPageLoad, LINE, MINT, MUTED, Nekora, PANEL, SECOND, TEXT, Tab,
-    ToolbarHint, column, icon, initials, muted, row,
+    ToolbarHint, branch_label, column, icon, initials, muted, row,
 };
+use crate::i18n::{tr, tr_format};
 use crate::{
     git::{self, Operation, Repository, Selection},
     graph,
@@ -31,7 +32,7 @@ fn insert_working_row(repo: &mut Repository) {
                 } else {
                     vec![repo.head.clone()]
                 },
-                subject: "// WIP · 作業中の変更".into(),
+                subject: tr!("// WIP · Working Changes", "// WIP · 作業中の変更").into(),
                 ..Default::default()
             },
         );
@@ -274,24 +275,35 @@ impl Render for WorktreeHint {
             .rounded(px(5.))
             .border_1()
             .border_color(rgb(LINE))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Worktree · {}件", self.0.len())),
-            )
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(tr_format!(
+                "Worktrees · {}",
+                "ワークツリー · {}件",
+                self.0.len()
+            )))
             .children(self.0.iter().take(5).map(|tree| {
                 column()
                     .gap(rems(3. / 16.))
                     .child(div().child(format!(
                         "{}{}{}",
-                        tree.branch,
-                        if tree.main { " · メイン" } else { "" },
-                        if tree.locked { " · ロック中" } else { "" }
+                        branch_label(&tree.branch),
+                        if tree.main {
+                            tr!(" · Main", " · メイン")
+                        } else {
+                            ""
+                        },
+                        if tree.locked {
+                            tr!(" · Locked", " · ロック中")
+                        } else {
+                            ""
+                        }
                     )))
                     .child(muted(tree.path.display().to_string()))
             }))
             .when(self.0.len() > 5, |s| {
-                s.child(muted("ほかのWorktreeはアイコンをクリックして確認"))
+                s.child(muted(tr!(
+                    "Click the icon to see the other worktrees",
+                    "ほかのワークツリーはアイコンをクリックして確認"
+                )))
             })
     }
 }
@@ -661,9 +673,9 @@ impl Nekora {
                         .text_color(rgb(SECOND))
                         .text_size(rems(10. / 16.))
                         .child(if remote {
-                            "リモート"
+                            tr!("Remote", "リモート")
                         } else {
-                            "ローカル"
+                            tr!("Local", "ローカル")
                         }),
                 )
             });
@@ -729,8 +741,9 @@ impl Nekora {
                 return None;
             }
             let tree = worktrees?.first()?;
-            Some(format!(
+            Some(tr_format!(
                 "Worktree: {}",
+                "ワークツリー: {}",
                 tree.path.file_name().unwrap_or_default().to_string_lossy()
             ))
         });
@@ -986,7 +999,7 @@ impl Nekora {
                                                 } else {
                                                     this.open_graph_git_actions(
                                                         id,
-                                                        "Worktree".into(),
+                                                        tr!("Worktrees", "ワークツリー").into(),
                                                         click_oid.clone(),
                                                         None,
                                                         event.position(),
@@ -1011,7 +1024,7 @@ impl Nekora {
                                                     } else {
                                                         this.open_graph_git_actions(
                                                             id,
-                                                            "Worktree".into(),
+                                                            tr!("Worktrees", "ワークツリー").into(),
                                                             right_oid.clone(),
                                                             None,
                                                             event.position,
@@ -1079,8 +1092,9 @@ impl Nekora {
                     .text_size(rems(13. / 16.))
                     .whitespace_nowrap()
                     .child(if working {
-                        format!(
+                        tr_format!(
                             "// WIP    Unstaged {}   ·   Staged {}",
+                            "// WIP    未ステージ {}   ·   ステージ済み {}",
                             repo.changes.iter().filter(|f| f.unstaged).count(),
                             repo.changes.iter().filter(|f| f.staged).count()
                         )
@@ -1105,21 +1119,31 @@ impl Nekora {
         let can_load_older = !searching && tab.older_history_cursor().is_some();
         let history_count = match search.map(|search| search.result.as_ref()) {
             Some(None | Some(Err(_))) => None,
-            None if tab.older_history_load == HistoryPageLoad::Loading => {
-                Some(format!("{count}件 · 古い履歴を読み込み中…"))
-            }
-            _ => Some(format!("{count}件")),
+            None if tab.older_history_load == HistoryPageLoad::Loading => Some(tr_format!(
+                "{count} · Loading older commits…",
+                "{count}件 · 古い履歴を読み込み中…"
+            )),
+            _ => Some(tr_format!("{count}", "{count}件")),
         };
         let (empty_title, empty_detail) = match search.map(|search| search.result.as_ref()) {
-            Some(None) => ("履歴を検索中…", None),
-            Some(Some(Err(error))) => ("履歴を検索できませんでした", Some(error.clone())),
+            Some(None) => (tr!("Searching history…", "履歴を検索中…"), None),
+            Some(Some(Err(error))) => (
+                tr!("Could not search history", "履歴を検索できませんでした"),
+                Some(error.clone()),
+            ),
             Some(Some(Ok(_))) => (
-                "一致するコミットがありません",
-                Some("検索条件を変えてください。".into()),
+                tr!("No matching commits", "一致するコミットがありません"),
+                Some(tr!("Try a different search.", "検索条件を変えてください。").into()),
             ),
             None => (
-                "コミットがありません",
-                Some("変更をステージして、最初のコミットを作成できます。".into()),
+                tr!("No commits", "コミットがありません"),
+                Some(
+                    tr!(
+                        "Stage your changes to create your first commit.",
+                        "変更をステージして、最初のコミットを作成できます。"
+                    )
+                    .into(),
+                ),
             ),
         };
         let message_width = search.map_or(tab.message_width(), |search| {
@@ -1157,10 +1181,10 @@ impl Nekora {
                                     .flex_none()
                                     .px(px(14.))
                                     .gap(rems(6. / 16.))
-                                    .child("ブランチ / グラフ")
+                                    .child(tr!("Branch / Graph", "ブランチ / グラフ"))
                                     .on_scroll_wheel(cx.listener(Self::scroll_graph)),
                             )
-                            .child(div().flex_1().pl(px(17.)).child("コミットメッセージ"))
+                            .child(div().flex_1().pl(px(17.)).child(tr!("Commit Message", "コミットメッセージ")))
                             .when_some(history_count, |header, count| {
                                 header.child(div().pr(px(12.)).child(count))
                             }),
@@ -1260,7 +1284,7 @@ impl Nekora {
                             .tooltip(|_, cx| {
                                 cx.new(|_| {
                                     ToolbarHint(
-                                        "ドラッグで列幅を調整 · ダブルクリックで表示範囲に合わせる"
+                                        tr!("Drag to resize the column · Double-click to fit visible rows", "ドラッグで列幅を調整 · ダブルクリックで表示範囲に合わせる")
                                             .into(),
                                     )
                                 })
