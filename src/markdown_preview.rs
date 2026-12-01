@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use anyhow::{Result, ensure};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag};
 use std::path::Path;
@@ -39,7 +40,10 @@ impl MarkdownPreview {
         let source = std::str::from_utf8(bytes)?;
         ensure!(
             !source.contains('\0'),
-            "Markdown は UTF-8 のテキストファイルにしてください"
+            tr!(
+                "Markdown preview requires a UTF-8 text file",
+                "Markdown は UTF-8 のテキストファイルにしてください"
+            )
         );
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let options =
@@ -59,13 +63,19 @@ impl MarkdownPreview {
                 index < MAX_EVENTS
                     && block_events <= MAX_BLOCK_EVENTS
                     && span.len() <= MAX_BLOCK_BYTES,
-                "Markdown が大きいためプレビューを省略しました"
+                tr!(
+                    "The Markdown file exceeds the preview size limit",
+                    "Markdown が大きいためプレビューを省略しました"
+                )
             );
             let node = match event {
                 Event::Start(tag) => {
                     ensure!(
                         parents.len() < MAX_DEPTH,
-                        "Markdown の入れ子が深いためプレビューを省略しました"
+                        tr!(
+                            "The Markdown file exceeds the preview nesting limit",
+                            "Markdown の入れ子が深いためプレビューを省略しました"
+                        )
                     );
                     parents.push((tag.into_static(), Vec::new()));
                     continue;

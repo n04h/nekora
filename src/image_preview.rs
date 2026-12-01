@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use anyhow::{Context, Result, ensure};
 use gpui::RenderImage;
 use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
@@ -41,7 +42,10 @@ impl ImagePreview {
             ensure!(
                 u64::from(w) * u64::from(h) <= 40_000_000
                     && decoder.total_bytes() <= 192 * 1024 * 1024,
-                "画像の展開サイズが上限を超えています"
+                tr!(
+                    "The decoded image exceeds the size limit",
+                    "画像の展開サイズが上限を超えています"
+                )
             );
             let mut image = DynamicImage::from_decoder(decoder)?;
             if w.max(h) > MAX_EDGE {
@@ -82,7 +86,8 @@ fn render_svg(data: &[u8]) -> Result<(RgbaImage, (u32, u32))> {
     let scale = (MAX_EDGE as f32 / size.width().max(size.height())).min(1.);
     let w = (size.width() * scale).round().max(1.) as u32;
     let h = (size.height() * scale).round().max(1.) as u32;
-    let mut pixmap = tiny_skia::Pixmap::new(w, h).context("SVG のサイズが無効です")?;
+    let mut pixmap = tiny_skia::Pixmap::new(w, h)
+        .context(tr!("Invalid SVG dimensions", "SVG のサイズが無効です"))?;
     resvg::render(
         &tree,
         tiny_skia::Transform::from_scale(scale, scale),

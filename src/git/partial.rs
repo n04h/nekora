@@ -1,4 +1,5 @@
 use super::{Hunk, HunkPatch};
+use crate::i18n::tr;
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::HashSet, fmt::Write as _};
 
@@ -55,12 +56,21 @@ impl HunkPatch {
     }
 
     pub(super) fn selected_lines(&self, selections: &[HunkLines], reverse: bool) -> Result<String> {
-        ensure!(self.can_stage_line(), "この差分は行単位で操作できません");
+        ensure!(
+            self.can_stage_line(),
+            tr!(
+                "Individual lines cannot be changed in this diff",
+                "この差分は行単位で操作できません"
+            )
+        );
         ensure!(
             selections
                 .windows(2)
                 .all(|pair| pair[0].index < pair[1].index),
-            "選択したHunkの順序が無効です"
+            tr!(
+                "The selected hunks are out of order",
+                "選択したハンクの順序が無効です"
+            )
         );
         let metadata = &self.patch[..self.hunks[0].start];
         let (old_path, new_path) = (field(metadata, "--- ")?, field(metadata, "+++ ")?);
@@ -76,22 +86,28 @@ impl HunkPatch {
             let hunk = self
                 .hunks
                 .get(selection.index)
-                .context("Hunkが見つかりません")?;
+                .context(tr!("Hunk not found", "ハンクが見つかりません"))?;
             let edit = self.project_lines(hunk, &selection.offsets, reverse)?;
             if edit.source == edit.target {
                 continue;
             }
             // Git numbers nonempty ranges from one and empty ranges from zero.
             let source_offset = edit.start - usize::from(!edit.source.is_empty());
-            let target_start = source_offset
-                .checked_add_signed(line_delta)
-                .context("Hunkの行番号が無効です")?
-                + usize::from(!edit.target.is_empty());
+            let target_start = source_offset.checked_add_signed(line_delta).context(tr!(
+                "Invalid line number in the hunk",
+                "ハンクの行番号が無効です"
+            ))? + usize::from(!edit.target.is_empty());
             edit.write(&mut body, target_start)?;
             line_delta += edit.target.len() as isize - edit.source.len() as isize;
             deletes_file |= destination_path == "/dev/null" && edit.target.is_empty();
         }
-        ensure!(!body.is_empty(), "選択した行に反映できる変更がありません");
+        ensure!(
+            !body.is_empty(),
+            tr!(
+                "There are no changes to apply on the selected lines",
+                "選択した行に反映できる変更がありません"
+            )
+        );
 
         let path = if source_path == "/dev/null" {
             destination_path
@@ -129,7 +145,9 @@ impl HunkPatch {
 
     fn project_lines(&self, hunk: &Hunk, offsets: &[usize], reverse: bool) -> Result<HunkEdit<'_>> {
         let mut body = self.patch[hunk.start..hunk.end].split_terminator('\n');
-        let header = body.next().context("Hunkが見つかりません")?;
+        let header = body
+            .next()
+            .context(tr!("Hunk not found", "ハンクが見つかりません"))?;
         let (source_sign, target_sign, source_range) = if reverse {
             (b'+', b'-', update_range(header, '+')?)
         } else {
@@ -148,11 +166,17 @@ impl HunkPatch {
                 }),
                 Some(b'\\') => {
                     rows.last_mut()
-                        .context("差分の改行情報が無効です")?
+                        .context(tr!(
+                            "Invalid newline marker in the diff",
+                            "差分の改行情報が無効です"
+                        ))?
                         .line
                         .newline = false;
                 }
-                _ => bail!("差分の行を読み込めませんでした"),
+                _ => bail!(tr!(
+                    "Could not read the diff line",
+                    "差分の行を読み込めませんでした"
+                )),
             }
         }
         let mut selected: HashSet<_> = offsets.iter().copied().collect();
@@ -186,7 +210,13 @@ impl HunkPatch {
                 target.extend(result.map(|row| row.line));
             }
         }
-        ensure!(selected.is_empty(), "選択した変更行が見つかりません");
+        ensure!(
+            selected.is_empty(),
+            tr!(
+                "The selected changed lines could not be found",
+                "選択した変更行が見つかりません"
+            )
+        );
         // An existing unterminated EOF line needs a separator if an insertion follows it.
         if let Some((_, prefix)) = target.split_last_mut() {
             for line in prefix {
@@ -195,7 +225,10 @@ impl HunkPatch {
         }
         ensure!(
             source_range > 0 || source.is_empty(),
-            "Hunkの行番号が無効です"
+            tr!(
+                "Invalid line number in the hunk",
+                "ハンクの行番号が無効です"
+            )
         );
         Ok(HunkEdit {
             start: source_range,
@@ -253,7 +286,10 @@ fn field<'a>(header: &'a str, prefix: &str) -> Result<&'a str> {
     header
         .lines()
         .find_map(|line| line.strip_prefix(prefix))
-        .context("差分のファイル情報が見つかりません")
+        .context(tr!(
+            "File information is missing from the diff",
+            "差分のファイル情報が見つかりません"
+        ))
 }
 
 fn update_range(header: &str, sign: char) -> Result<usize> {
@@ -262,5 +298,8 @@ fn update_range(header: &str, sign: char) -> Result<usize> {
         .take(3)
         .find_map(|field| field.strip_prefix(sign))
         .and_then(|field| field.split(',').next()?.parse().ok())
-        .context("Hunkの行番号が無効です")
+        .context(tr!(
+            "Invalid line number in the hunk",
+            "ハンクの行番号が無効です"
+        ))
 }

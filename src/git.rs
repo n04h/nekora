@@ -1,5 +1,6 @@
 //! Git is invoked with separate arguments, literal pathspecs and no shell.
 mod partial;
+use crate::i18n::{tr, tr_format};
 use anyhow::{Context, Result, bail};
 pub use partial::HunkLines;
 use std::{
@@ -153,7 +154,10 @@ impl HunkPatch {
     }
 
     fn selected(&self, index: usize, keep_mode_changes: bool) -> Result<String> {
-        let hunk = self.hunks.get(index).context("Hunkが見つかりません")?;
+        let hunk = self
+            .hunks
+            .get(index)
+            .context(tr!("Hunk not found", "ハンクが見つかりません"))?;
         let header = &self.patch[..self.hunks[0].start];
         let mut patch = String::with_capacity(header.len() + hunk.end - hunk.start);
         // A content-only discard must preserve executable-bit changes. Keep new/deleted
@@ -244,15 +248,15 @@ pub enum SignatureStatus {
 impl SignatureStatus {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Unsigned => "未署名",
-            Self::Verified => "署名検証済み",
-            Self::Untrusted => "署名あり・信頼未確認",
-            Self::Bad => "署名不正",
-            Self::ExpiredSignature => "署名期限切れ",
-            Self::ExpiredKey => "署名鍵期限切れ",
-            Self::RevokedKey => "署名鍵失効",
-            Self::Unverifiable => "署名あり・検証不可",
-            Self::Unknown => "署名状態不明",
+            Self::Unsigned => tr!("Unsigned", "未署名"),
+            Self::Verified => tr!("Verified signature", "署名検証済み"),
+            Self::Untrusted => tr!("Signed, trust unverified", "署名あり・信頼未確認"),
+            Self::Bad => tr!("Invalid signature", "署名不正"),
+            Self::ExpiredSignature => tr!("Expired signature", "署名期限切れ"),
+            Self::ExpiredKey => tr!("Expired signing key", "署名鍵期限切れ"),
+            Self::RevokedKey => tr!("Revoked signing key", "署名鍵失効"),
+            Self::Unverifiable => tr!("Signed, could not verify", "署名あり・検証不可"),
+            Self::Unknown => tr!("Unknown signature status", "署名状態不明"),
         }
     }
 }
@@ -303,7 +307,7 @@ fn signature(path: &Path, oid: &str) -> Result<CommitSignature> {
     } else if headers.contains("-----BEGIN SIGNED MESSAGE-----") {
         "X.509"
     } else {
-        "不明"
+        tr!("Unknown", "不明")
     };
     let mut result = CommitSignature {
         status: SignatureStatus::Unverifiable,
@@ -385,7 +389,7 @@ fn command(path: &Path, args: &[&str]) -> Command {
 pub fn run(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = command(path, args)
         .output()
-        .context("Gitを起動できませんでした")?;
+        .context(tr!("Could not start Git", "Gitを起動できませんでした"))?;
     checked_stdout(output)
 }
 
@@ -550,11 +554,14 @@ fn history_command(path: &Path, args: &[&str], roots: &str) -> Result<Child> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Gitを起動できませんでした")?;
+        .context(tr!("Could not start Git", "Gitを起動できませんでした"))?;
     if let Err(error) = child.stdin.take().unwrap().write_all(roots.as_bytes()) {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(error).context("履歴の参照をGitに渡せませんでした");
+        return Err(error).context(tr!(
+            "Could not pass history references to Git",
+            "履歴の参照をGitに渡せませんでした"
+        ));
     }
     Ok(child)
 }
@@ -724,12 +731,17 @@ pub fn history_at(path: &Path, oid: &str) -> Result<HistoryPage> {
     // Reap the process even on a read error or an early match.
     let _ = child.kill();
     let _ = child.wait();
-    let index =
-        found?.context("選択したコミットが履歴に見つかりません。⌘Rで再読み込みしてください。")?;
+    let index = found?.context(tr!(
+        "The selected commit was not found in the history. Press ⌘R to reload.",
+        "選択したコミットが履歴に見つかりません。⌘Rで再読み込みしてください。"
+    ))?;
     let start = index.saturating_sub(100);
     let page = history_window(path, &stashes, roots, start..start + HISTORY_PAGE_SIZE)?;
     if !page.commits.iter().any(|c| c.oid == oid) {
-        bail!("履歴が変更されました。⌘Rで再読み込みしてください。");
+        bail!(tr!(
+            "The history changed. Press ⌘R to reload.",
+            "履歴が変更されました。⌘Rで再読み込みしてください。"
+        ));
     }
     Ok(page)
 }
@@ -1119,7 +1131,7 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
     let commit = commits(path, &["log", "-1", FORMAT, oid])?
         .into_iter()
         .next()
-        .context("コミットが見つかりません")?;
+        .context(tr!("Commit not found", "コミットが見つかりません"))?;
     let base = if matches!(selection, Selection::Stash(_)) {
         format!("{oid}^1")
     } else if let Some(p) = commit.parents.first() {
@@ -1167,9 +1179,18 @@ pub enum PreviewLimit {
 impl std::fmt::Display for PreviewLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::FileSize => "32 MiB を超えるファイルの差分はプレビューできません",
-            Self::PatchBytes => "差分が 2 MB を超えたため、プレビューを省略しました",
-            Self::PatchRows => "差分が 50,000 行を超えたため、プレビューを省略しました",
+            Self::FileSize => tr!(
+                "Diff previews are unavailable for files larger than 32 MiB",
+                "32 MiB を超えるファイルの差分はプレビューできません"
+            ),
+            Self::PatchBytes => tr!(
+                "The diff exceeds the 2 MB preview limit",
+                "差分が 2 MB を超えたため、プレビューを省略しました"
+            ),
+            Self::PatchRows => tr!(
+                "The diff exceeds the 50,000-line preview limit",
+                "差分が 50,000 行を超えたため、プレビューを省略しました"
+            ),
         })
     }
 }
@@ -1186,7 +1207,8 @@ pub fn preview_bytes(
 ) -> Result<Option<(Vec<u8>, bool)>> {
     let name = &file.path;
     let size_error = || {
-        format!(
+        tr_format!(
+            "Files larger than {} MiB cannot be previewed",
             "{} MiB を超えるファイルはプレビューできません",
             max_bytes / (1024 * 1024)
         )
@@ -1206,7 +1228,10 @@ pub fn preview_bytes(
                 let path = repo.join(name);
                 anyhow::ensure!(
                     path.symlink_metadata()?.is_file(),
-                    "通常ファイルのみプレビューできます"
+                    tr!(
+                        "Only regular files can be previewed",
+                        "通常ファイルのみプレビューできます"
+                    )
                 );
                 let mut data = Vec::new();
                 let file = std::fs::File::open(&path)?;
@@ -1355,7 +1380,7 @@ fn limited_patch(path: &Path, args: &[&str], no_index: bool) -> Result<String> {
             .split(|&b| b == b'\n')
             .any(|line| line.starts_with(b"Binary files "))
     {
-        return Ok("バイナリファイル（未追跡）".into());
+        return Ok(tr!("Untracked binary file", "バイナリファイル（未追跡）").into());
     }
     Ok(String::from_utf8_lossy(&bytes).into())
 }
@@ -1367,7 +1392,7 @@ fn patch_bytes(path: &Path, args: &[&str], no_index: bool) -> Result<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(stderr.try_clone()?)
         .spawn()
-        .context("Gitを起動できませんでした")?;
+        .context(tr!("Could not start Git", "Gitを起動できませんでした"))?;
     let mut data = Vec::new();
     let read = child
         .stdout
@@ -1404,7 +1429,10 @@ pub fn hunk_patch(path: &Path, file: &FileChange, staged: bool) -> Result<HunkPa
     let current = status_paths(path, &[&file.path])?
         .into_iter()
         .find(|f| f.path == file.path)
-        .context("変更ファイルが見つかりません。更新してください")?;
+        .context(tr!(
+            "Changed file not found. Please refresh.",
+            "変更ファイルが見つかりません。更新してください"
+        ))?;
     if current.conflicted() {
         return Ok(HunkPatch::default());
     }
@@ -1462,10 +1490,16 @@ fn apply_hunk(
 ) -> Result<String> {
     let current = hunk_patch(path, file, action == HunkAction::Unstage)?;
     if current.patch != expected {
-        bail!("差分が変更されました。更新してHunkを選び直してください");
+        bail!(tr!(
+            "The diff changed. Refresh and select the hunk again.",
+            "差分が変更されました。更新してハンクを選び直してください"
+        ));
     }
     if action == HunkAction::Discard && !current.can_discard() {
-        bail!("この差分はHunk単位で取り消せません");
+        bail!(tr!(
+            "Individual hunks cannot be discarded in this diff",
+            "この差分はハンク単位で取り消せません"
+        ));
     }
     let reverse = action == HunkAction::Unstage;
     let patch = match selection {
@@ -1495,7 +1529,10 @@ fn apply_hunk(
     let write_result = child
         .stdin
         .take()
-        .context("Gitへ差分を送信できません")?
+        .context(tr!(
+            "Could not send the diff to Git",
+            "Gitへ差分を送信できません"
+        ))?
         .write_all(patch.as_bytes());
     let output = child.wait_with_output()?;
     if !output.status.success() {
@@ -1503,11 +1540,16 @@ fn apply_hunk(
     }
     write_result?;
     Ok(match (action, partial) {
-        (HunkAction::Stage, true) => "行をステージしました",
-        (HunkAction::Unstage, true) => "行のステージを解除しました",
-        (HunkAction::Stage, false) => "Hunkをステージしました",
-        (HunkAction::Unstage, false) => "Hunkのステージを解除しました",
-        (HunkAction::Discard, _) => "Hunkの変更を取り消しました",
+        (HunkAction::Stage, true) => tr!("Staged the selected lines", "行をステージしました"),
+        (HunkAction::Unstage, true) => {
+            tr!("Unstaged the selected lines", "行のステージを解除しました")
+        }
+        (HunkAction::Stage, false) => tr!("Staged the hunk", "ハンクをステージしました"),
+        (HunkAction::Unstage, false) => tr!("Unstaged the hunk", "ハンクのステージを解除しました"),
+        (HunkAction::Discard, _) => tr!(
+            "Discarded changes in the hunk",
+            "ハンクの変更を取り消しました"
+        ),
     }
     .into())
 }
@@ -1554,9 +1596,18 @@ fn restore_commit(path: &Path, edit: &CommitEdit, redo: bool) -> Result<String> 
         || text(path, &["rev-parse", "HEAD"])? != *expected
         || text(path, &["write-tree"])? != edit.tree
     {
-        bail!("ブランチ、HEAD、またはステージが変更されたためUndo／Redoできません");
+        bail!(tr!(
+            "Cannot undo or redo because the branch, HEAD, or index changed",
+            "ブランチ、HEAD、またはステージが変更されたためUndo／Redoできません"
+        ));
     }
-    ensure_no_git_operation(path, "進行中のGit操作を完了してからUndo／Redoしてください")?;
+    ensure_no_git_operation(
+        path,
+        tr!(
+            "Finish the Git operation in progress before undoing or redoing",
+            "進行中のGit操作を完了してからUndo／Redoしてください"
+        ),
+    )?;
     // Compare-and-swap also rejects an intervening external HEAD update.
     text(
         path,
@@ -1680,21 +1731,28 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
             let oid = resolve_commit(path, oid)?;
             let parents = text(path, &["show", "-s", "--format=%P", &oid])?;
             if parents.split_whitespace().count() > 1 {
-                bail!(
-                    "マージコミットのCherry-pickには親の指定が必要です。通常のコミットを選んでください"
-                );
+                bail!(tr!(
+                    "Cherry-picking a merge commit requires choosing a parent. Select a non-merge commit.",
+                    "マージコミットのチェリーピックには親の指定が必要です。通常のコミットを選んでください"
+                ));
             }
             cherry_pick(path, &["cherry-pick", "--no-edit", &oid])
         }
         Operation::ContinueCherryPick => {
             if !cherry_pick_in_progress(path) {
-                bail!("進行中のCherry-pickがありません");
+                bail!(tr!(
+                    "No cherry-pick in progress",
+                    "進行中のチェリーピックがありません"
+                ));
             }
             cherry_pick(path, &["cherry-pick", "--continue"])
         }
         Operation::AbortCherryPick => {
             if !cherry_pick_in_progress(path) {
-                bail!("進行中のCherry-pickがありません");
+                bail!(tr!(
+                    "No cherry-pick in progress",
+                    "進行中のチェリーピックがありません"
+                ));
             }
             text(path, &["cherry-pick", "--abort"])
         }
@@ -1787,7 +1845,10 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
         ),
         Operation::Commit(message) => {
             if message.trim().is_empty() {
-                bail!("コミットメッセージを入力してください");
+                bail!(tr!(
+                    "Enter a commit message",
+                    "コミットメッセージを入力してください"
+                ));
             }
             text(path, &["commit", "-m", message])
         }
@@ -1803,7 +1864,7 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
                 "push",
                 "--include-untracked",
                 "-m",
-                "Nekoraで作業を一時保存",
+                tr!("Work stashed by Nekora", "Nekoraで作業を一時保存"),
             ],
         ),
         Operation::ApplyStash(oid) => text(path, &["stash", "apply", oid]),
@@ -1817,7 +1878,10 @@ fn stage_file(path: &Path, file: &str, unstage: bool) -> Result<String> {
     let current = status(path)?
         .into_iter()
         .find(|f| f.path == file)
-        .context("変更ファイルが見つかりません。更新してください")?;
+        .context(tr!(
+            "Changed file not found. Please refresh.",
+            "変更ファイルが見つかりません。更新してください"
+        ))?;
     let mut args = if !unstage {
         vec!["add", "--"]
     } else if has_head(path) {
@@ -1851,14 +1915,20 @@ fn remote_branch_parts<'a>(path: &Path, name: &'a str) -> Result<(&'a str, &'a s
         .rev()
         .map(|(separator, _)| (&name[..separator], &name[separator + 1..]))
         .find(|(prefix, _)| remotes.lines().any(|remote| remote == *prefix))
-        .context("対応するリモートが見つかりません")
+        .context(tr!(
+            "The matching remote was not found",
+            "対応するリモートが見つかりません"
+        ))
 }
 
 fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
     if update {
         ensure_no_git_operation(
             path,
-            "進行中のGit操作を完了してからブランチを更新してください",
+            tr!(
+                "Finish the Git operation in progress before updating the branch",
+                "進行中のGit操作を完了してからブランチを更新してください"
+            ),
         )?;
     }
     let (remote, branch) = remote_branch_parts(path, name)?;
@@ -1869,7 +1939,10 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
         .status
         .success()
     {
-        bail!("リモートのHEADではなく、ブランチを選択してください");
+        bail!(tr!(
+            "Select a branch other than the remote HEAD",
+            "リモートのHEADではなく、ブランチを選択してください"
+        ));
     }
     let branches = String::from_utf8(run(
         path,
@@ -1888,9 +1961,10 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
         let mut tracked = branches.filter(|(_, upstream)| *upstream == remote_ref);
         let candidate = tracked.next();
         if tracked.next().is_some() {
-            bail!(
+            bail!(tr!(
+                "Multiple local branches track this remote branch. Check your tracking configuration.",
                 "このリモートを追跡するローカルブランチが複数あります。追跡設定を確認してください"
-            );
+            ));
         }
         candidate
     };
@@ -1899,7 +1973,10 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
         && !upstream.is_empty()
         && upstream != remote_ref
     {
-        bail!("同名のローカルブランチは別のリモートを追跡しています。追跡先を確認してください");
+        bail!(tr!(
+            "A local branch with the same name tracks a different remote. Check its upstream.",
+            "同名のローカルブランチは別のリモートを追跡しています。追跡先を確認してください"
+        ));
     }
     if update {
         // Fetch only the selected branch; a forced remote update never forces the local branch.
@@ -1917,7 +1994,7 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
     let target = resolve_commit(path, &remote_ref)?;
     let local_name = local_ref
         .strip_prefix("refs/heads/")
-        .context("不正なローカルブランチです")?;
+        .context(tr!("Invalid local branch", "不正なローカルブランチです"))?;
     if existing.is_none() {
         text(
             path,
@@ -1935,9 +2012,10 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
                 }
             };
             if !ancestor(&local, &target)? && !ancestor(&target, &local)? {
-                bail!(
+                bail!(tr!(
+                    "The local and remote branches have diverged. Merge or rebase them before updating.",
                     "ローカルとリモートの履歴が分岐しています。上書きせず更新を中止しました。マージまたはrebaseで統合してください"
-                );
+                ));
             }
         }
         text(path, &["switch", "--", local_name])?;
@@ -1958,9 +2036,15 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
         }
     }
     if update {
-        Ok(format!("{local_name} を {name} から更新しました"))
+        Ok(tr_format!(
+            "Updated {local_name} from {name}",
+            "{local_name} を {name} から更新しました"
+        ))
     } else {
-        Ok(format!("{local_name} に切り替えました"))
+        Ok(tr_format!(
+            "Switched to {local_name}",
+            "{local_name} に切り替えました"
+        ))
     }
 }
 
@@ -1968,7 +2052,10 @@ fn delete_branch(path: &Path, name: &str, remote: bool, expected_oid: &str) -> R
     let reference = format!("refs/{}/{name}", if remote { "remotes" } else { "heads" });
     text(path, &["check-ref-format", &reference])?;
     if resolve_commit(path, &reference)? != expected_oid {
-        bail!("ブランチの位置が変わりました。更新してから削除し直してください");
+        bail!(tr!(
+            "The branch moved. Refresh before trying to delete it again.",
+            "ブランチの位置が変わりました。更新してから削除し直してください"
+        ));
     }
     if remote {
         if command(path, &["symbolic-ref", "-q", &reference])
@@ -1976,7 +2063,10 @@ fn delete_branch(path: &Path, name: &str, remote: bool, expected_oid: &str) -> R
             .status
             .success()
         {
-            bail!("リモートのHEADは削除できません");
+            bail!(tr!(
+                "The remote HEAD cannot be deleted",
+                "リモートのHEADは削除できません"
+            ));
         }
         let (remote_name, branch) = remote_branch_parts(path, name)?;
         let remote_ref = format!("refs/heads/{branch}");
@@ -1995,21 +2085,29 @@ fn delete_branch(path: &Path, name: &str, remote: bool, expected_oid: &str) -> R
         )?;
         // Keep an intervening tracking-ref update from another Git process intact.
         let _ = text(path, &["update-ref", "-d", &reference, expected_oid]);
-        Ok(format!("リモートブランチ {name} を削除しました"))
+        Ok(tr_format!(
+            "Deleted remote branch {name}",
+            "リモートブランチ {name} を削除しました"
+        ))
     } else {
         let worktrees = text(path, &["worktree", "list", "--porcelain"])?;
         if worktrees
             .lines()
             .any(|line| line == format!("branch {reference}"))
         {
-            bail!(
-                "使用中のブランチは削除できません。別のブランチへ切り替えてください（他のWorktreeも含みます）"
-            );
+            bail!(tr!(
+                "The branch is checked out in a worktree. Switch that worktree to a different branch before deleting it.",
+                "使用中のブランチは削除できません。別のブランチへ切り替えてください（他のワークツリーも含みます）"
+            ));
         }
-        text(path, &["branch", "-d", "--", name]).context(
-            "ブランチを削除できませんでした。未マージのコミットがある場合は、先に統合してください",
-        )?;
-        Ok(format!("ローカルブランチ {name} を削除しました"))
+        text(path, &["branch", "-d", "--", name]).context(tr!(
+            "Could not delete the branch. Merge any unmerged commits first.",
+            "ブランチを削除できませんでした。未マージのコミットがある場合は、先に統合してください"
+        ))?;
+        Ok(tr_format!(
+            "Deleted local branch {name}",
+            "ローカルブランチ {name} を削除しました"
+        ))
     }
 }
 
@@ -2022,74 +2120,123 @@ fn operate_worktree(path: &Path, target: &Worktree, action: &WorktreeAction) -> 
     let actual = worktrees(path)?
         .into_iter()
         .find(|tree| same_path(&tree.path, &target.path))
-        .context("Worktreeが見つかりません。更新してください")?;
+        .context(tr!(
+            "Worktree not found. Please refresh.",
+            "ワークツリーが見つかりません。更新してください"
+        ))?;
     if actual.head != target.head
         || actual.branch != target.branch
         || actual.locked != target.locked
     {
-        bail!("Worktreeの状態が変わりました。更新してから操作し直してください");
+        bail!(tr!(
+            "The worktree state changed. Refresh and try again.",
+            "ワークツリーの状態が変わりました。更新してから操作し直してください"
+        ));
     }
-    let name = actual
-        .path
-        .to_str()
-        .context("Worktreeのパスを読み取れません")?;
+    let name = actual.path.to_str().context(tr!(
+        "Could not read the worktree path",
+        "ワークツリーのパスを読み取れません"
+    ))?;
     match action {
         WorktreeAction::Detach => {
             if actual.prunable || !actual.path.is_dir() {
-                bail!("Worktreeのフォルダがありません");
+                bail!(tr!(
+                    "The worktree folder is missing",
+                    "ワークツリーのフォルダがありません"
+                ));
             }
             if actual.branch == "detached HEAD" || actual.branch.is_empty() {
-                bail!("ブランチはすでに解放されています");
+                bail!(tr!(
+                    "The branch is already released",
+                    "ブランチはすでに解放されています"
+                ));
             }
             ensure_no_git_operation(
                 &actual.path,
-                "進行中のGit操作を完了してからブランチを解放してください",
+                tr!(
+                    "Finish the Git operation in progress before releasing the branch",
+                    "進行中のGit操作を完了してからブランチを解放してください"
+                ),
             )?;
             // With no revision, Git detaches the current HEAD without changing files.
             text(&actual.path, &["switch", "--detach"])?;
-            Ok(format!(
-                "{} を解放しました。Worktreeは同じコミットのままです",
+            Ok(tr_format!(
+                "Released {}. The worktree is still at the same commit.",
+                "{} を解放しました。ワークツリーは同じコミットのままです",
                 actual.branch
             ))
         }
         WorktreeAction::Lock => {
             if actual.main {
-                bail!("メインのWorktreeはロックできません");
+                bail!(tr!(
+                    "The main worktree cannot be locked",
+                    "メインのワークツリーはロックできません"
+                ));
             }
             if actual.locked {
-                bail!("Worktreeはすでにロックされています");
+                bail!(tr!(
+                    "The worktree is already locked",
+                    "ワークツリーはすでにロックされています"
+                ));
             }
             if actual.prunable || !actual.path.is_dir() {
-                bail!("Worktreeのフォルダがありません");
+                bail!(tr!(
+                    "The worktree folder is missing",
+                    "ワークツリーのフォルダがありません"
+                ));
             }
             text(
                 path,
-                &["worktree", "lock", "--reason", "Nekoraでロック", "--", name],
+                &[
+                    "worktree",
+                    "lock",
+                    "--reason",
+                    tr!("Locked by Nekora", "Nekoraでロック"),
+                    "--",
+                    name,
+                ],
             )?;
-            Ok("Worktreeをロックしました".into())
+            Ok(tr!("Locked the worktree", "ワークツリーをロックしました").into())
         }
         WorktreeAction::Unlock => {
             if !actual.locked {
-                bail!("Worktreeはロックされていません");
+                bail!(tr!(
+                    "The worktree is not locked",
+                    "ワークツリーはロックされていません"
+                ));
             }
             text(path, &["worktree", "unlock", "--", name])?;
-            Ok("Worktreeのロックを解除しました".into())
+            Ok(tr!(
+                "Unlocked the worktree",
+                "ワークツリーのロックを解除しました"
+            )
+            .into())
         }
         WorktreeAction::Remove => {
             if actual.main {
-                bail!("メインのWorktreeは削除できません");
+                bail!(tr!(
+                    "The main worktree cannot be removed",
+                    "メインのワークツリーは削除できません"
+                ));
             }
             if same_path(path, &actual.path) {
-                bail!("現在開いているWorktreeは削除できません。別のWorktreeから操作してください");
+                bail!(tr!(
+                    "To remove this worktree, close its tab and remove it from another worktree",
+                    "現在開いているワークツリーは削除できません。別のワークツリーから操作してください"
+                ));
             }
             if actual.locked {
-                bail!("ロックを解除してから削除してください");
+                bail!(tr!(
+                    "Unlock the worktree before removing it",
+                    "ロックを解除してから削除してください"
+                ));
             }
             // Git refuses modified/untracked files and submodules; never force removal.
             text(path, &["worktree", "remove", "--", name])
-                .map_err(|error| anyhow::anyhow!("Worktreeを削除できませんでした。変更・未追跡ファイルなどを確認してください。\n{error}"))?;
-            Ok(format!(
-                "Worktreeを削除しました（ブランチは残ります）: {name}"
+                .map_err(|error| anyhow::anyhow!(tr_format!("Could not remove the worktree. Check for changes and untracked files.\n{error}", "ワークツリーを削除できませんでした。変更・未追跡ファイルなどを確認してください。\n{error}")))?;
+            Ok(tr_format!(
+                "Removed worktree {name}. The branch was kept.",
+                "ワークツリーを削除しました（ブランチは残ります）: {name}"
             ))
         }
     }
@@ -2108,16 +2255,25 @@ fn amend_message(
             .next()
             .is_none_or(|line| line.trim().is_empty())
     {
-        bail!("コミットメッセージの件名を入力してください");
+        bail!(tr!(
+            "Enter a subject for the commit message",
+            "コミットメッセージの件名を入力してください"
+        ));
     }
     let branch =
         text(path, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_else(|_| "detached HEAD".into());
     if text(path, &["rev-parse", "HEAD"])? != expected_head || branch != expected_branch {
-        bail!("HEADまたはブランチが変わりました。更新してから編集し直してください");
+        bail!(tr!(
+            "HEAD or the branch changed. Refresh and edit the message again.",
+            "HEADまたはブランチが変わりました。更新してから編集し直してください"
+        ));
     }
     ensure_no_git_operation(
         path,
-        "進行中のGit操作を完了してからメッセージを編集してください",
+        tr!(
+            "Finish the Git operation in progress before editing the message",
+            "進行中のGit操作を完了してからメッセージを編集してください"
+        ),
     )?;
     // --only with --amend and no paths reuses HEAD's tree and leaves staged
     // changes out of the commit. Git retains author/parents and applies its
@@ -2141,7 +2297,10 @@ fn amend_message(
     child
         .stdin
         .take()
-        .context("コミットメッセージを渡せませんでした")?
+        .context(tr!(
+            "Could not pass the commit message to Git",
+            "コミットメッセージを渡せませんでした"
+        ))?
         .write_all(message.as_bytes())?;
     let output = child.wait_with_output()?;
     if !output.status.success() {
@@ -2159,7 +2318,10 @@ fn cherry_pick(path: &Path, args: &[&str]) -> Result<String> {
     let output = command(path, args).env("GIT_EDITOR", "true").output()?;
     if !output.status.success() {
         let hint = if cherry_pick_in_progress(path) {
-            "\n競合ファイルを修正してステージ後、操作メニューから「Cherry-pickを続行」を選んでください。「Cherry-pickを中断」で開始前に戻せます。"
+            tr!(
+                "\nResolve and stage the conflicting files, then choose Continue Cherry-pick. Choose Abort Cherry-pick to return to the previous state.",
+                "\n競合ファイルを修正してステージ後、操作メニューから「チェリーピックを続行」を選んでください。「チェリーピックを中断」で開始前に戻せます。"
+            )
         } else {
             ""
         };

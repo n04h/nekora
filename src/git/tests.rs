@@ -821,7 +821,7 @@ fn hunk_staging_rejects_stale_diff_and_invalid_selection_without_changing_index(
         )
         .unwrap_err()
         .to_string()
-        .contains("差分が変更")
+        .contains("The diff changed")
     );
     assert_eq!(text(p, &["write-tree"]).unwrap(), tree);
     assert_eq!(std::fs::read_to_string(p.join("a")).unwrap(), "second\n");
@@ -894,7 +894,7 @@ fn discarding_file_additions_and_deletions_rechecks_the_preview() {
         operate(p, &stale)
             .unwrap_err()
             .to_string()
-            .contains("差分が変更")
+            .contains("The diff changed")
     );
     assert_eq!(std::fs::read_to_string(p.join(name)).unwrap(), "after");
     operate(p, &operation(name)).unwrap();
@@ -1490,7 +1490,12 @@ fn remote_checkout_without_the_same_name_requires_a_unique_tracking_branch() {
         Operation::CheckoutRemote(remote.into()),
         Operation::UpdateLocalFromRemote(remote.into()),
     ] {
-        assert!(operate(p, &op).unwrap_err().to_string().contains("複数"));
+        assert!(
+            operate(p, &op)
+                .unwrap_err()
+                .to_string()
+                .contains("Multiple local branches")
+        );
         assert_eq!(text(p, &["branch", "--show-current"]).unwrap(), "main");
     }
     run(p, &["branch", "-d", "second"]).unwrap();
@@ -1552,7 +1557,12 @@ fn remote_update_rejects_divergence_and_unrelated_upstream_without_switching() {
     let head = load(p).unwrap().head;
     commit(seed.path(), "remote", "new\n", "remote only");
     run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
-    assert!(operate(p, &op).unwrap_err().to_string().contains("分岐"));
+    assert!(
+        operate(p, &op)
+            .unwrap_err()
+            .to_string()
+            .contains("have diverged")
+    );
     assert_eq!(load(p).unwrap().branch, "main");
     assert_eq!(load(p).unwrap().head, head);
     assert_eq!(resolve_commit(p, "feature/ui").unwrap(), local);
@@ -1565,7 +1575,7 @@ fn remote_update_rejects_divergence_and_unrelated_upstream_without_switching() {
         operate(p, &op)
             .unwrap_err()
             .to_string()
-            .contains("別のリモート")
+            .contains("a different remote")
     );
     assert_eq!(resolve_commit(p, "feature/ui").unwrap(), local);
 }
@@ -1597,7 +1607,12 @@ fn remote_update_preserves_dirty_files_and_blocks_in_progress_operations() {
         "working\n"
     );
     std::fs::write(p.join(".git/CHERRY_PICK_HEAD"), &before).unwrap();
-    assert!(operate(p, &op).unwrap_err().to_string().contains("進行中"));
+    assert!(
+        operate(p, &op)
+            .unwrap_err()
+            .to_string()
+            .contains("operation in progress")
+    );
     assert!(operate(p, &Operation::UpdateLocalFromRemote("--help".into())).is_err());
 }
 
@@ -1643,7 +1658,7 @@ fn delete_local_branch_preserves_files_and_rejects_current_unmerged_and_stale_re
         operate(p, &deletion("main", &base))
             .unwrap_err()
             .to_string()
-            .contains("使用中")
+            .contains("checked out in a worktree")
     );
     run(p, &["branch", "merged"]).unwrap();
     std::fs::write(p.join("base"), "staged\n").unwrap();
@@ -1677,13 +1692,13 @@ fn delete_local_branch_preserves_files_and_rejects_current_unmerged_and_stale_re
         operate(p, &deletion("unmerged", &base))
             .unwrap_err()
             .to_string()
-            .contains("位置が変わり")
+            .contains("The branch moved")
     );
     assert!(
         operate(p, &deletion("unmerged", &feature))
             .unwrap_err()
             .to_string()
-            .contains("未マージ")
+            .contains("unmerged commits")
     );
     assert_eq!(resolve_commit(p, "refs/heads/unmerged").unwrap(), feature);
     assert!(operate(p, &deletion("--help", &base)).is_err());
@@ -1712,7 +1727,12 @@ fn delete_local_branch_rejects_other_worktree() {
         remote: false,
         expected_oid: oid.clone(),
     };
-    assert!(operate(p, &op).unwrap_err().to_string().contains("使用中"));
+    assert!(
+        operate(p, &op)
+            .unwrap_err()
+            .to_string()
+            .contains("checked out in a worktree")
+    );
     assert_eq!(load(tree.path()).unwrap().head, oid);
     assert_eq!(resolve_commit(p, "refs/heads/other").unwrap(), oid);
 }
@@ -1766,7 +1786,7 @@ fn delete_remote_branch_lease_rejects_new_server_commit() {
         operate(p, &op)
             .unwrap_err()
             .to_string()
-            .contains("位置が変わり")
+            .contains("The branch moved")
     );
     assert_eq!(
         resolve_commit(server.path(), "refs/heads/feature/ui").unwrap(),
@@ -1965,7 +1985,7 @@ fn worktree_lock_unlock_and_remove_keep_the_branch() {
         )
         .unwrap_err()
         .to_string()
-        .contains("状態が変わり")
+        .contains("The worktree state changed")
     );
     operate(
         p,
@@ -2036,7 +2056,7 @@ fn worktree_operations_reject_dirty_removal_stale_head_and_in_progress_detach() 
         )
         .unwrap_err()
         .to_string()
-        .contains("進行中")
+        .contains("operation in progress")
     );
     std::fs::remove_file(linked.join(marker)).unwrap();
     run(&linked, &["config", "user.name", "Test User"]).unwrap();
@@ -2055,7 +2075,7 @@ fn worktree_operations_reject_dirty_removal_stale_head_and_in_progress_detach() 
             )
             .unwrap_err()
             .to_string()
-            .contains("状態が変わり")
+            .contains("The worktree state changed")
         );
         assert_eq!(load(&linked).unwrap().head, head);
         assert_eq!(load(&linked).unwrap().branch, "feature");
@@ -2582,7 +2602,7 @@ fn binary_untracked_and_diff_line_numbers() {
     assert!(
         patch(d.path(), &Selection::Working, &f, false)
             .unwrap()
-            .contains("バイナリ")
+            .contains("Untracked binary file")
     );
     let lines = diff_lines("@@ -4,2 +4,2 @@\n context\n-old\n+new\n");
     assert_eq!((lines[1].old, lines[1].new), (Some(4), Some(4)));
