@@ -1,4 +1,5 @@
 use super::*;
+use crate::ai;
 use crate::i18n::{tr, tr_format};
 
 fn title() -> &'static str {
@@ -10,6 +11,7 @@ enum Category {
     Appearance,
     Language,
     Updates,
+    Ai,
 }
 
 impl Category {
@@ -18,6 +20,7 @@ impl Category {
             Self::Appearance => tr!("Appearance", "外観"),
             Self::Language => tr!("Language", "言語"),
             Self::Updates => tr!("Updates", "アップデート"),
+            Self::Ai => "AI",
         }
     }
 }
@@ -28,12 +31,16 @@ pub(super) struct SettingsWindow {
     scroll: ScrollHandle,
     category: Category,
     language_save_failed: bool,
+    api_key: Option<bool>,
+    api_key_busy: bool,
+    api_key_error: Option<&'static str>,
 }
 
 impl SettingsWindow {
     pub(super) fn open(
         workspace: WeakEntity<Nekora>,
         workspace_window: &Window,
+        show_ai: bool,
         cx: &mut App,
     ) -> anyhow::Result<WindowHandle<Self>> {
         let display = workspace_window.display(cx).map(|display| display.id());
@@ -54,13 +61,25 @@ impl SettingsWindow {
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     window.focus(&focus);
-                    Self {
+                    let session_enabled = workspace
+                        .upgrade()
+                        .is_some_and(|workspace| workspace.read(cx).session_path.is_some());
+                    let mut view = Self {
                         workspace,
                         focus,
                         scroll: ScrollHandle::new(),
                         category: Category::Appearance,
                         language_save_failed: false,
+                        api_key: None,
+                        api_key_busy: false,
+                        api_key_error: None,
+                    };
+                    if show_ai {
+                        view.show_ai(cx);
+                    } else if session_enabled {
+                        view.read_key(cx);
                     }
+                    view
                 })
             },
         )
@@ -71,6 +90,7 @@ impl SettingsWindow {
             Category::Appearance => ("settings-appearance", "monitor", 16.),
             Category::Language => ("settings-language", "settings", 16.),
             Category::Updates => ("settings-updates", "refresh-cw", 20.),
+            Category::Ai => ("settings-ai", "lock", 16.),
         };
         button_control(id)
             .w_full()
@@ -91,9 +111,132 @@ impl SettingsWindow {
                     Category::Appearance => this.scroll.scroll_to_top_of_item(0),
                     Category::Language => this.scroll.scroll_to_item(1),
                     Category::Updates => this.scroll.scroll_to_item(2),
+                    Category::Ai => this.show_ai(cx),
                 }
                 cx.notify();
             }))
+    }
+
+    pub(super) fn show_ai(&mut self, cx: &mut Context<Self>) {
+        self.category = Category::Ai;
+        self.scroll.scroll_to_item(3);
+        if self
+            .workspace
+            .upgrade()
+            .is_some_and(|workspace| workspace.read(cx).session_path.is_some())
+        {
+            self.read_key(cx);
+        }
+        cx.notify();
+    }
+
+    fn read_key(&mut self, cx: &mut Context<Self>) {
+        if self.api_key_busy {
+            return;
+        }
+        self.api_key_busy = true;
+        let task = cx.background_executor().spawn(async { ai::key_status() });
+        cx.spawn(async move |weak, cx| {
+            let status = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.api_key_busy = false;
+                this.api_key = (status >= 0).then_some(status == 1);
+                this.api_key_error = (status < 0).then_some(ai::keychain_error());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn change_key(&mut self, cx: &mut Context<Self>) {
+        self.api_key_busy = true;
+        self.api_key_error = None;
+        let result = ai::prompt_key(tr!("Save", "保存"), tr!("Cancel", "キャンセル"));
+        cx.spawn(async move |weak, cx| {
+            let status = result.recv().await.unwrap_or(-1);
+            let _ = weak.update(cx, |this, cx| {
+                this.api_key_busy = false;
+                match status {
+                    1 => this.api_key = Some(true),
+                    0 => {}
+                    -2 => {
+                        this.api_key_error = Some(tr!(
+                            "Enter a valid OpenAI API key.",
+                            "有効なOpenAI APIキーを入力してください。"
+                        ))
+                    }
+                    _ => this.api_key_error = Some(ai::keychain_error()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn remove_key(&mut self, cx: &mut Context<Self>) {
+        self.api_key_busy = true;
+        self.api_key_error = None;
+        let task = cx.background_executor().spawn(async { ai::delete_key() });
+        cx.spawn(async move |weak, cx| {
+            let status = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.api_key_busy = false;
+                if status == 0 {
+                    this.api_key = Some(false);
+                } else {
+                    this.api_key_error = Some(ai::keychain_error());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn ai_settings(&self, session_enabled: bool, cx: &Context<Self>) -> impl IntoElement {
+        let status = if !session_enabled {
+            tr!(
+                "Unavailable with --no-session",
+                "--no-session では利用できません"
+            )
+        } else if self.api_key_busy {
+            tr!("Working…", "処理中…")
+        } else {
+            match self.api_key {
+                Some(true) => tr!(
+                    "Key saved in macOS Keychain",
+                    "macOSのキーチェーンに登録済み"
+                ),
+                Some(false) => tr!("No key saved", "APIキーは未登録です"),
+                None => tr!("Key status unavailable", "APIキーの状態を確認できません"),
+            }
+        };
+        column().w_full().flex_none().gap(px(8.)).pt(px(16.))
+            .border_t_1().border_color(rgb(LINE))
+            .child(heading(Category::Ai.label(), 17.))
+            .child(div().font_weight(FontWeight::MEDIUM).child("OpenAI API Key"))
+            .child(muted(tr!(
+                "Nekora sends each diff you approve directly to OpenAI using your key. API usage is billed to your OpenAI account.",
+                "確認した差分は、ご自身のAPIキーを使ってOpenAIに直接送信されます。利用料はOpenAIのアカウントに請求されます。"
+            )))
+            .child(muted(status))
+            .when_some(self.api_key_error, |s, error| s.child(muted(error).text_color(rgb(0xff9292))))
+            .when(session_enabled, |s| s.child(row().gap(px(8.))
+                .child(button_control("ai-change-key").bg(rgb(CONTROL))
+                    .child(if self.api_key == Some(true) {
+                        tr!("Replace Key", "APIキーを変更")
+                    } else {
+                        tr!("Add Key", "APIキーを登録")
+                    })
+                    .when_else(self.api_key_busy,
+                        |s| s.opacity(0.45).cursor_default().tab_stop(false),
+                        |s| s.on_click(cx.listener(|this, _, _, cx| this.change_key(cx)))))
+                .when(self.api_key == Some(true), |s| s.child(button_control("ai-remove-key")
+                    .child(tr!("Remove Key", "APIキーを削除"))
+                    .when_else(self.api_key_busy,
+                        |s| s.opacity(0.45).cursor_default().tab_stop(false),
+                        |s| s.on_click(cx.listener(|this, _, _, cx| this.remove_key(cx))))))))
     }
 
     fn change_font_size(&self, value: u8, cx: &mut Context<Self>) {
@@ -418,7 +561,8 @@ impl Render for SettingsWindow {
                             )
                             .child(self.category_button(Category::Appearance, cx))
                             .child(self.category_button(Category::Language, cx))
-                            .child(self.category_button(Category::Updates, cx)),
+                            .child(self.category_button(Category::Updates, cx))
+                            .child(self.category_button(Category::Ai, cx)),
                     )
                     .child(
                         identified(column(), "settings-sections")
@@ -431,6 +575,7 @@ impl Render for SettingsWindow {
                             .child(self.appearance(font_size, cx))
                             .child(self.language(language, session_enabled, cx))
                             .child(self.updates(cx))
+                            .child(self.ai_settings(session_enabled, cx))
                             .child(
                                 row()
                                     .flex_none()

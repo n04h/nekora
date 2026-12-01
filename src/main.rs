@@ -1,3 +1,4 @@
+mod ai;
 mod branch_tree;
 mod diff;
 mod file_tree;

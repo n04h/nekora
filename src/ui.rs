@@ -1040,7 +1040,7 @@ impl Nekora {
             }) {
                 return;
             }
-            let result = settings::SettingsWindow::open(workspace.downgrade(), window, cx);
+            let result = settings::SettingsWindow::open(workspace.downgrade(), window, false, cx);
             workspace.update(cx, |workspace, cx| match result {
                 Ok(settings) => workspace.settings_window = Some(settings),
                 Err(err) => {

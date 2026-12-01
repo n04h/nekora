@@ -2,11 +2,15 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=packaging/localization.m");
+        println!("cargo:rerun-if-changed=packaging/ai.m");
         cc::Build::new()
             .file("packaging/localization.m")
+            .file("packaging/ai.m")
             .flag("-fobjc-arc")
-            .compile("nekora_localization");
+            .compile("nekora_macos");
+        println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=Security");
     }
     #[cfg(feature = "sparkle")]
     {
