@@ -26,7 +26,16 @@ final class NekoraUITests: XCTestCase {
         }
 
         XCTAssertTrue(app.windows["Nekora"].waitForExistence(timeout: 10))
+        for _ in repositories {
+            trustRepository(in: app, language: language)
+        }
         return app
+    }
+
+    private func trustRepository(in app: XCUIApplication, language: String = "en-US") {
+        let button = app.buttons[language == "ja-JP" ? "信頼して開く" : "Trust and Open"]
+        XCTAssertTrue(button.waitForExistence(timeout: 10))
+        button.click()
     }
 
     func testOpenAndCancelRepositoryPicker() throws {
@@ -208,6 +217,7 @@ final class NekoraUITests: XCTestCase {
         app.typeText(repo.path)
         app.typeKey(.return, modifierFlags: [])
         choose.click()
+        trustRepository(in: app)
         try expectText(window, showing: "Copper Orchard")
         app.typeKey("1", modifierFlags: .command)
         try expectText(window, showing: "Silver Meadow", hiding: "Copper Orchard")

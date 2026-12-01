@@ -19,44 +19,53 @@ concurrency:
   group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+  NEKORA_BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
+
 jobs:
-  sign-and-notarize:
+  resolve:
     if: github.ref == 'refs/heads/main'
-    name: Sign and notarize macOS app
+    name: Verify release commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - name: Checkout workflow commit and tag references
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve tag against the workflow's main commit
+        id: resolve
+        run: |
+          commit=$(python3 -I scripts/release_macos.py resolve --tag "$RELEASE_TAG" --main "$GITHUB_SHA")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build verified release commit
+    needs: resolve
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 75
     env:
       CARGO_TERM_COLOR: always
       MACOSX_DEPLOYMENT_TARGET: '13.0'
-      RELEASE_TAG: ${{ inputs.tag }}
-      NEKORA_BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
     outputs:
-      artifact-id: ${{ steps.distribution.outputs.artifact-id }}
+      binary-id: ${{ steps.binary.outputs.artifact-id }}
     steps:
-      - name: Validate tag syntax before checkout
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import os, re
-          tag = os.environ['RELEASE_TAG']
-          if not re.fullmatch(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?', tag):
-              raise SystemExit('Expected an existing vX.Y.Z or vX.Y.Z-prerelease tag')
-          PY
-
-      - name: Checkout tagged source
+      - name: Checkout verified source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: refs/tags/${{ inputs.tag }}
-          fetch-depth: 0
+          ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
 
       - name: Install Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
-
-      - name: Validate source version and main ancestry
-        run: python3 scripts/release_macos.py validate --tag "$RELEASE_TAG"
 
       - name: Install Rust
         id: toolchain
@@ -95,8 +104,57 @@ jobs:
           SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
         run: sh scripts/bundle.sh release --sparkle
 
-      - name: Prepare signing tool from the workflow commit
-        run: git show "${GITHUB_SHA}:scripts/release_macos.py" > "$RUNNER_TEMP/release_macos.py"
+      - name: Upload app executable
+        id: binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Nekora-executable-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/sparkle/Nekora.app/Contents/MacOS/Nekora
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-and-notarize:
+    name: Sign and notarize macOS app
+    needs: [resolve, build]
+    runs-on: macos-15
+    timeout-minutes: 90
+    outputs:
+      artifact-id: ${{ steps.distribution.outputs.artifact-id }}
+    steps:
+      - name: Checkout signing tools from the workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: tools
+          persist-credentials: false
+
+      - name: Checkout verified source for bundle resources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+
+      - name: Download this build's executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.binary-id }}
+          path: binary
+          merge-multiple: true
+
+      - name: Assemble app with trusted Sparkle framework and signing tools
+        env:
+          SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
+        run: |
+          sh tools/scripts/prepare-sparkle.sh
+          python3 -I tools/scripts/release_macos.py assemble --source-root source --binary binary/Nekora \
+            --app tools/dist/sparkle/Nekora.app --sparkle-sdk tools/dist/sparkle-sdk
 
       - name: Developer ID sign, notarize and package
         env:
@@ -106,18 +164,18 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-        run: python3 "$RUNNER_TEMP/release_macos.py" notarize --source-root "$GITHUB_WORKSPACE" --tag "$RELEASE_TAG" --build-number "$NEKORA_BUILD_NUMBER"
+        run: python3 -I tools/scripts/release_macos.py notarize --source-root source --dist tools/dist --tag "$RELEASE_TAG" --build-number "$NEKORA_BUILD_NUMBER"
 
       - name: Remove temporary signing credentials
         if: ${{ always() }}
-        run: python3 scripts/release_macos.py cleanup
+        run: python3 -I tools/scripts/release_macos.py cleanup
 
       - name: Upload notarization diagnostics
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: notarization-${{ inputs.tag }}
-          path: dist/notarization/*.json
+          path: tools/dist/notarization/*.json
           if-no-files-found: ignore
           retention-days: 14
 
@@ -126,7 +184,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Nekora-${{ inputs.tag }}-macos-arm64
-          path: dist/release/
+          path: tools/dist/release/
           if-no-files-found: error
           retention-days: 30
 
@@ -147,6 +205,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.sign-and-notarize.outputs.artifact-id }}
           path: distribution
+          merge-multiple: true
 
       - name: Verify checksums
         working-directory: distribution

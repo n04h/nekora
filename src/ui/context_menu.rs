@@ -205,7 +205,7 @@ impl Nekora {
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 if exists {
-                                    this.open(target_open.path.clone(), cx);
+                                    this.request_open([target_open.path.clone()], window, cx);
                                     window.focus(&this.focus);
                                 }
                             },

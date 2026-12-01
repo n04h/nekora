@@ -58,6 +58,11 @@ impl<'a> Workspace<'a> {
             cx.add_window_view(|window, cx| Nekora::new(paths, session, session_path, window, cx));
         cx.simulate_resize(size(px(1440.), px(960.)));
         let mut ui = Self { view, cx };
+        ui.cx.run_until_parked();
+        while ui.cx.cx.has_pending_prompt() {
+            ui.cx.cx.simulate_prompt_answer("Trust and Open");
+            ui.cx.run_until_parked();
+        }
         ui.ready();
         ui
     }
@@ -125,6 +130,28 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("missing rendered control {selector}"));
     cx.simulate_click(bounds.center(), Modifiers::default());
+}
+
+#[gpui::test]
+fn restored_tabs_wait_for_trust_before_starting_git(cx: &mut TestAppContext) {
+    let dir = repository();
+    let session = Session {
+        tabs: vec![dir.path().to_owned()],
+        ..Default::default()
+    };
+    let state_dir = tempfile::tempdir().unwrap();
+    let session_path = state_dir.path().join("session.json");
+    session.save_to(&session_path).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        Nekora::new(Vec::new(), session, Some(session_path.clone()), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.cx.has_pending_prompt());
+    assert!(cx.cx.read(|cx| view.read(cx).tabs.is_empty()));
+    cx.cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(cx.cx.read(|cx| view.read(cx).tabs.is_empty()));
+    assert!(Session::load_from(&session_path).tabs.is_empty());
 }
 
 #[gpui::test]

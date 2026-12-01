@@ -1113,6 +1113,93 @@ fn unstage_rename_restores_both_index_paths_and_keeps_renamed_worktree_file() {
 }
 
 #[test]
+fn individual_stage_preserves_unselected_files_across_file_directory_changes() {
+    let d = fixture();
+    let p = d.path();
+    commit(p, "entry", "original\n", "base");
+    std::fs::remove_file(p.join("entry")).unwrap();
+    std::fs::create_dir(p.join("entry")).unwrap();
+    std::fs::write(p.join("entry/notes"), "local notes\n").unwrap();
+    operate(p, &Operation::Stage("entry".into())).unwrap();
+    assert!(run(p, &["ls-files", "-z"]).unwrap().is_empty());
+    operate(p, &Operation::Unstage("entry".into())).unwrap();
+    assert_eq!(run(p, &["show", ":entry"]).unwrap(), b"original\n");
+
+    operate(p, &Operation::Stage("entry".into())).unwrap();
+    operate(p, &Operation::Stage("entry/notes".into())).unwrap();
+    // Restoring the old file would evict the staged child. Keep both sides intact.
+    let index = run(p, &["write-tree"]).unwrap();
+    assert!(operate(p, &Operation::Unstage("entry".into())).is_err());
+    assert_eq!(run(p, &["write-tree"]).unwrap(), index);
+    assert_eq!(
+        std::fs::read(p.join("entry/notes")).unwrap(),
+        b"local notes\n"
+    );
+}
+
+#[test]
+fn individual_stage_of_modified_rename_destination_preserves_recreated_source() {
+    let d = fixture();
+    let p = d.path();
+    commit(p, "old", "version one\n", "base");
+    run(p, &["mv", "--", "old", "new"]).unwrap();
+    std::fs::write(p.join("new"), "version two\n").unwrap();
+    std::fs::write(p.join("old"), "new local file\n").unwrap();
+    operate(p, &Operation::Stage("new".into())).unwrap();
+    assert_eq!(run(p, &["show", ":new"]).unwrap(), b"version two\n");
+    assert!(run(p, &["show", ":old"]).is_err());
+    assert_eq!(std::fs::read(p.join("old")).unwrap(), b"new local file\n");
+}
+
+#[test]
+fn status_preserves_utf8_path_identity_and_rejects_unrepresentable_names() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let valid = "変更多様�.txt";
+    let data = format!(" M {valid}\0");
+    assert_eq!(parse_status(data.as_bytes()).unwrap()[0].path, valid);
+    assert!(parse_status(b" M raw\xff\0").is_err());
+    assert!(parse_status(b"R  new\0old\xff\0").is_err());
+
+    // The Git index can hold byte paths independently of filesystem encoding.
+    let d = fixture();
+    let p = d.path();
+    commit(p, valid, "base\n", "base");
+    std::fs::write(p.join(valid), "working\n").unwrap();
+    let blob = text(p, &["rev-parse", &format!("HEAD:{valid}")]).unwrap();
+    let out = command(
+        p,
+        &["update-index", "--add", "--cacheinfo", "100644", &blob],
+    )
+    .arg(OsStr::from_bytes(b"raw\xff"))
+    .output()
+    .unwrap();
+    checked_stdout(out).unwrap();
+    let index = text(p, &["write-tree"]).unwrap();
+    assert!(status(p).is_err());
+    assert!(changed_files(p, "HEAD", &index, false).is_err());
+    assert!(operate(p, &Operation::Stage(valid.into())).is_err());
+    assert_eq!(text(p, &["write-tree"]).unwrap(), index);
+}
+
+#[test]
+fn repository_root_preserves_trailing_whitespace_for_load_and_bulk_unstage() {
+    let d = fixture();
+    let first = d.path().join("work");
+    let second = d.path().join("work \n");
+    for directory in [&first, &second] {
+        std::fs::create_dir(directory).unwrap();
+        run(directory, &["init", "-b", "main"]).unwrap();
+        std::fs::write(directory.join("note"), "staged\n").unwrap();
+        operate(directory, &Operation::Stage("note".into())).unwrap();
+    }
+    assert_eq!(load(&second).unwrap().path, second.canonicalize().unwrap());
+    operate(&second, &Operation::UnstageAll).unwrap();
+    assert!(run(&second, &["ls-files", "-z"]).unwrap().is_empty());
+    assert_eq!(run(&first, &["show", ":note"]).unwrap(), b"staged\n");
+}
+
+#[test]
 fn amend_message_preserves_committed_tree_index_worktree_and_author() {
     let d = fixture();
     let p = d.path();
@@ -2375,9 +2462,10 @@ fn empty_repository_and_initial_commit() {
     );
     let repo = load(p).unwrap();
     assert_eq!(repo.commits.len(), 1);
-    assert_eq!(repo.commits[0].body, "日本語の本文");
+    assert!(repo.commits[0].body.is_empty());
     let sel = Selection::Commit(repo.commits[0].oid.clone());
     let detail = detail(p, &sel).unwrap();
+    assert_eq!(detail.commit.body, "日本語の本文");
     assert_eq!(detail.files.len(), 1);
     assert_eq!(
         detail.files[0].commit_stats,
@@ -2392,6 +2480,34 @@ fn empty_repository_and_initial_commit() {
             .contains("+こんにちは")
     );
 }
+#[test]
+fn history_lists_large_messages_without_loading_the_body() {
+    let repo = fixture();
+    let message = repo.path().join(".git/test-message");
+    std::fs::write(
+        &message,
+        format!("summary\n\n{}", "a".repeat(MAX_COMMIT_BYTES)),
+    )
+    .unwrap();
+    run(
+        repo.path(),
+        &["commit", "--allow-empty", "-F", message.to_str().unwrap()],
+    )
+    .unwrap();
+    let loaded = load(repo.path()).unwrap();
+    assert_eq!(loaded.commits[0].subject, "summary");
+    assert!(loaded.commits[0].body.is_empty());
+    let detail = detail(repo.path(), &Selection::Commit(loaded.head));
+    assert!(
+        detail
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(&history_size_error().to_string())
+    );
+    assert!(history_bytes(repo.path(), &["rev-parse", "HEAD"], None, 8).is_err());
+}
+
 #[test]
 fn literal_paths_staging_and_rename() {
     let d = fixture();
