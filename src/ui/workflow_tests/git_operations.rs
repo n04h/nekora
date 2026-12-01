@@ -125,6 +125,10 @@ fn worktree_open_lock_detach_and_remove(cx: &mut TestAppContext) {
     let mut ui = Workspace::open(cx, &[path]);
     ui.context_menu("worktree-1");
     ui.click("open-worktree");
+    assert!(ui.cx.cx.has_pending_prompt());
+    assert_eq!(ui.read(|app| app.tabs.len()), 1);
+    ui.cx.cx.simulate_prompt_answer("Trust and Open");
+    ui.ready();
     assert!(
         ui.read(
             |app| app.tabs.len() == 2 && git::same_path(&app.current().unwrap().path, &checkout)

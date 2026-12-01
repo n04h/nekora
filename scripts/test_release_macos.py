@@ -68,6 +68,66 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 release.validate_source(root, "v0.1.0")
 
+    def test_resolve_reads_the_tag_manifest_without_checking_out_or_running_tag_code(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            git = self.git_fixture(root)
+            tag_commit = git("rev-parse", "HEAD")
+            git("tag", "-f", "-a", "v0.1.0", "-m", "annotated release")
+            (root / "Cargo.toml").write_text('[package]\nversion = "0.2.0"\n')
+            git("commit", "-am", "next version")
+            workflow_commit = git("rev-parse", "HEAD")
+            self.assertEqual(release.resolve_release_commit(root, "v0.1.0", workflow_commit), tag_commit)
+            self.assertEqual(git("rev-parse", "HEAD"), workflow_commit)
+            git("tag", "v0.3.0")
+            with self.assertRaises(release.ReleaseError):
+                release.resolve_release_commit(root, "v0.3.0", workflow_commit)
+            git("switch", "-c", "next")
+            git("commit", "--allow-empty", "-m", "after workflow dispatch")
+            git("tag", "-f", "v0.2.0")
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.resolve_release_commit(root, "v0.2.0", workflow_commit)
+
+    def test_assemble_copies_the_binary_and_tagged_resources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            binary = directory / "Nekora"
+            binary.write_bytes(b"test executable bytes")
+            app = directory / "Nekora.app"
+            link = directory / "link"
+            link.symlink_to(binary)
+            with self.assertRaises(release.ReleaseError):
+                release.assemble_bundle(release.ROOT, app, link, None, "4.2", None)
+            self.assertFalse(app.exists())
+            release.assemble_bundle(release.ROOT, app, binary, None, "4.2", None)
+            contents = app / "Contents"
+            self.assertEqual((contents / "MacOS/Nekora").read_bytes(), binary.read_bytes())
+            self.assertEqual((contents / "MacOS/Nekora").stat().st_mode & 0o777, 0o755)
+            self.assertEqual(plistlib.loads((contents / "Info.plist").read_bytes())["CFBundleVersion"], "4.2")
+            for resource in ["Nekora.icns", "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/Rust-dependencies.html"]:
+                self.assertTrue((contents / "Resources" / resource).is_file())
+
+    def test_assemble_rejects_links_at_every_tagged_source_boundary(self):
+        for relative in [".", "Cargo.toml", "packaging", "packaging/Info.plist", "packaging/Nekora.icns",
+                         "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses", "licenses/nested", "licenses/nested/notice"]:
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                root = directory / "source"
+                (root / "packaging").mkdir(parents=True)
+                (root / "licenses/nested").mkdir(parents=True)
+                (root / "Cargo.toml").write_text('[package]\nversion = "0.1.0"\n')
+                (root / "packaging/Info.plist").write_bytes(plistlib.dumps({}))
+                for name in ("packaging/Nekora.icns", "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/nested/notice"):
+                    (root / name).write_text("fixture resource")
+                binary = directory / "Nekora"
+                binary.write_bytes(b"fixture executable")
+                source = root / relative
+                outside = directory / "outside"
+                source.rename(outside)
+                source.symlink_to(outside, target_is_directory=outside.is_dir())
+                with self.assertRaises(release.ReleaseError):
+                    release.assemble_bundle(root, directory / "Nekora.app", binary, None, None, None)
+
     def test_only_one_matching_developer_id_application_identity_is_accepted(self):
         sha = "A" * 40
         valid = f'  1) {sha} "Developer ID Application: Test (ABCDEFGHIJ)"\n  1 valid identities found\n'

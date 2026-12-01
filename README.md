@@ -18,7 +18,7 @@ cargo run --locked
 cargo run --locked -- /path/to/repository /path/to/another
 ```
 
-ホームの「リポジトリを開く」、タブ横の「＋」、または `⌘O` でフォルダを選択します。タブと最近開いたリポジトリは `~/Library/Application Support/Nekora/session.json` に保存します。`--no-session` で設定の読み書きを無効にできます。
+ホームの「リポジトリを開く」、タブ横の「＋」、または `⌘O` でフォルダを選択します。新しいタブを開くときや前回のタブを復元するときは、Git を起動する前に作業コピーの提供元を信頼するか確認します。タブと最近開いたリポジトリは `~/Library/Application Support/Nekora/session.json` に保存します。`--no-session` で設定の読み書きを無効にできます。
 
 ## 実装済み
 

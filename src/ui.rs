@@ -524,9 +524,7 @@ impl Nekora {
         } else {
             paths
         };
-        for p in restore {
-            app.open(p, cx);
-        }
+        app.request_open(restore, window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 for tab in &mut this.tabs {
@@ -570,9 +568,9 @@ impl Nekora {
         self.tabs.iter().find(|t| t.id == id)
     }
     fn save(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(path) = self.session_path.as_deref() else {
+        if self.session_path.is_none() {
             return true;
-        };
+        }
         self.draft_save = None;
         self.session.tabs = self
             .tabs
@@ -580,7 +578,13 @@ impl Nekora {
             .filter(|t| t.repo.is_some())
             .map(|t| t.path.clone())
             .collect();
-        if let Err(e) = self.session.save_to(path) {
+        self.persist_session(cx)
+    }
+
+    fn persist_session(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(path) = self.session_path.as_deref()
+            && let Err(e) = self.session.save_to(path)
+        {
             self.notice = Some(Notice::new(
                 tr_format!(
                     "Could not save the session: {e}",
@@ -593,10 +597,84 @@ impl Nekora {
         }
         true
     }
-    fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn request_open(
+        &mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut pending = Vec::new();
+        for path in paths {
+            let path = match path.canonicalize() {
+                Ok(path) => path,
+                Err(error) => {
+                    self.notice = Some(Notice::new(
+                        tr_format!(
+                            "Could not open {path:?}: {error}",
+                            "{path:?} を開けません: {error}"
+                        ),
+                        true,
+                        cx,
+                    ));
+                    continue;
+                }
+            };
+            if let Some(tab) = self.tabs.iter().find(|tab| tab.path == path) {
+                self.git_action_menu = None;
+                self.active = Some(tab.id);
+                self.restore_focus = true;
+            } else if !pending.contains(&path) {
+                pending.push(path);
+            }
+        }
+        cx.notify();
+        if pending.is_empty() {
+            return;
+        }
+
+        // A tab can start Git on activation or refresh. Create it only after consent.
+        cx.spawn_in(window, async move |weak, cx| {
+            for path in pending {
+                let prompt = weak.update_in(cx, |_, window, cx| {
+                    let detail = tr_format!(
+                        "Git settings in this checkout can run programs as your user. Open it only if you trust its source.\n\n{path:?}",
+                        "この作業コピーの Git 設定によって、利用者の権限でプログラムが実行されることがあります。提供元を信頼できる場合のみ開いてください。\n\n{path:?}"
+                    );
+                    window.prompt(
+                        PromptLevel::Warning,
+                        tr!("Trust this repository?", "このリポジトリを信頼しますか？"),
+                        Some(&detail),
+                        &[
+                            PromptButton::cancel(tr!("Cancel", "キャンセル")),
+                            PromptButton::new(tr!("Trust and Open", "信頼して開く")),
+                        ],
+                        cx,
+                    )
+                });
+                let Ok(prompt) = prompt else { break };
+                let Ok(answer) = prompt.await else { break };
+                let _ = weak.update(cx, |this, cx| {
+                    if answer == 1 {
+                        this.open_trusted(path, cx);
+                    } else if let Some(index) = this
+                        .session
+                        .tabs
+                        .iter()
+                        .position(|p| git::same_path(p, &path))
+                    {
+                        this.session.tabs.remove(index);
+                        this.persist_session(cx);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_trusted(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.git_action_menu = None;
         self.restore_focus = true;
-        let path = path.canonicalize().unwrap_or(path);
         if let Some(t) = self.tabs.iter().find(|t| t.path == path) {
             self.active = Some(t.id);
             cx.notify();
@@ -679,20 +757,16 @@ impl Nekora {
         self.active = Some(id);
         self.reload(id, cx);
     }
-    fn pick(&mut self, _: &OpenRepository, _: &mut Window, cx: &mut Context<Self>) {
+    fn pick(&mut self, _: &OpenRepository, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: true,
             prompt: Some(tr!("Open Git Repository", "Gitリポジトリを開く").into()),
         });
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(window, async move |weak, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
-                let _ = weak.update(cx, |this, cx| {
-                    for p in paths {
-                        this.open(p, cx);
-                    }
-                });
+                let _ = weak.update_in(cx, |this, window, cx| this.request_open(paths, window, cx));
             }
         })
         .detach();
@@ -1374,7 +1448,7 @@ impl Nekora {
                 .children(recent.into_iter().enumerate().map(|(i,r)|{
                     let p=r.path.clone();let name=p.file_name().unwrap_or_default().to_string_lossy().to_string();
                     row().id(("recent",i)).h(rems(84. / 16.)).border_b_1().border_color(rgb(LINE)).gap(rems(1.)).px(px(12.)).rounded(px(6.))
-                        .cursor_pointer().hover(|s|s.bg(rgb(BAR))).on_click(cx.listener(move|this,_,_,cx|this.open(p.clone(),cx)))
+                        .cursor_pointer().hover(|s|s.bg(rgb(BAR))).on_click(cx.listener(move|this,_,window,cx|this.request_open([p.clone()],window,cx)))
                         .child(icon("folder").size(px(24.))).child(column().flex_1().min_w_0().gap(rems(6. / 16.))
                             .child(div().text_size(rems(17. / 16.)).font_weight(FontWeight::MEDIUM).child(name)).child(muted(shorten_path(&r.path)))
                             .child(row().gap(rems(6. / 16.)).child(icon("git-branch").size(px(12.))).child(muted(branch_label(&r.branch).to_owned()))))
@@ -1385,7 +1459,7 @@ impl Nekora {
                         let p=r.path.clone();s.child(column().gap(rems(10. / 16.)).child(row().gap(rems(9. / 16.)).child(icon("folder")).child(div().text_size(rems(19. / 16.)).child(r.path.file_name().unwrap_or_default().to_string_lossy().to_string())))
                             .child(row().gap(rems(8. / 16.)).child(icon("git-branch")).child(branch_label(&r.branch).to_owned())).child(muted(shorten_path(&r.path))))
                             .child(column().gap(rems(8. / 16.)).child(muted(tr!("Latest Commit", "最新のコミット"))).child(div().line_height(rems(22. / 16.)).child(r.subject.clone())))
-                            .child(primary("resume",tr!("Resume Work", "作業を再開")).on_click(cx.listener(move|this,_,_,cx|this.open(p.clone(),cx))))
+                            .child(primary("resume",tr!("Resume Work", "作業を再開")).on_click(cx.listener(move|this,_,window,cx|this.request_open([p.clone()],window,cx))))
                     }).when(self.session.recent.is_empty(),|s|s.child(muted(tr!("Repositories you open will appear here.", "開いたリポジトリがここに表示されます。"))))
                     .child(column().gap(rems(12. / 16.)).mt(rems(24. / 16.)).child(muted(tr!("Shortcuts", "ショートカット"))).child(shortcut(tr!("Open Repository", "リポジトリを開く"),"⌘O")).child(shortcut(tr!("Go to Home", "ホームへ戻る"),"⌘1")).child(shortcut(tr!("Refresh", "更新"),"⌘R")))))
             .into_any_element()
@@ -1713,9 +1787,9 @@ impl Nekora {
                                                 .truncate(),
                                         ),
                                 )
-                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                     if !matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Left && e.up.click_count == 2) { return; }
-                                    if path.is_dir() { this.open(path.clone(), cx); }
+                                    if path.is_dir() { this.request_open([path.clone()], window, cx); }
                                     else { this.notice = Some(Notice::new(tr!("The worktree folder is missing. Right-click to remove its entry.", "ワークツリーのフォルダがありません。右クリックから登録を削除できます").into(), true, cx)); cx.notify(); }
                                 }))
                                 .on_mouse_down(

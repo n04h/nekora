@@ -13,6 +13,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -44,15 +45,28 @@ def run(args, *, capture=False, quiet=False, check=True, cwd=None):
     )
 
 
+def source_directory(path):
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        raise ReleaseError(f"Expected a regular source directory: {path}")
+    return path
+
+
+def source_file(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ReleaseError(f"Expected a regular source file: {path}")
+    return path
+
+
 def package_version(root=ROOT):
-    return tomllib.loads((root / "Cargo.toml").read_text())["package"]["version"]
+    manifest = source_file(source_directory(root) / "Cargo.toml")
+    return tomllib.loads(manifest.read_text())["package"]["version"]
 
 
-def release_version(tag, expected_version):
+def release_version(tag, expected_version=None):
     match = TAG_PATTERN.fullmatch(tag)
     if not match or (match[4] and any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in match[4].split("."))):
         raise ReleaseError("Tag must be vX.Y.Z or vX.Y.Z-prerelease (no leading zeroes).")
-    if tag[1:] != expected_version:
+    if expected_version is not None and tag[1:] != expected_version:
         raise ReleaseError("Release tag must match Cargo.toml package.version.")
     return ".".join(match.group(i) for i in (1, 2, 3))
 
@@ -81,6 +95,42 @@ def configure_updater(app, public_key):
     info.update(SUPublicEDKey=public_key, SUFeedURL=FEED_URL, SURequireSignedFeed=True,
                 SUVerifyUpdateBeforeExtraction=True, SUAllowsAutomaticUpdates=False)
     path.write_bytes(plistlib.dumps(info, sort_keys=False))
+
+
+def copy_license_directory(source, destination):
+    source_directory(source)
+    destination.mkdir(exist_ok=True)
+    for entry in source.iterdir():
+        target = destination / entry.name
+        if stat.S_ISDIR(entry.lstat().st_mode):
+            copy_license_directory(entry, target)
+        else:
+            shutil.copyfile(source_file(entry), target)
+
+
+def assemble_bundle(root, app, binary, sdk, number, public_key):
+    if binary.is_symlink() or not binary.is_file():
+        raise ReleaseError("The app executable must be a regular file.")
+    version = package_version(root)
+    packaging = source_directory(root / "packaging")
+    contents = app / "Contents"
+    resources = contents / "Resources"
+    resources.mkdir(parents=True, exist_ok=True)
+    (contents / "MacOS").mkdir(exist_ok=True)
+    executable = contents / "MacOS/Nekora"
+    shutil.copyfile(binary, executable)
+    executable.chmod(0o755)
+    shutil.copyfile(source_file(packaging / "Info.plist"), contents / "Info.plist")
+    write_metadata(app, version, number)
+    shutil.copyfile(source_file(packaging / "Nekora.icns"), resources / "Nekora.icns")
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        shutil.copyfile(source_file(root / name), resources / name)
+    copy_license_directory(root / "licenses", resources / "licenses")
+    if sdk:
+        (contents / "Frameworks").mkdir(exist_ok=True)
+        run(["ditto", sdk / "Sparkle.framework", contents / "Frameworks/Sparkle.framework"])
+        shutil.copyfile(sdk / "LICENSE", resources / "licenses/Sparkle.txt")
+        configure_updater(app, public_key)
 
 
 def sign_app(app, identity, keychain):
@@ -122,13 +172,22 @@ def create_appcast(sdk, archive, tag, number, private_key):
         return Path(shutil.copyfile(feed, archive.parent / "appcast.xml"))
 
 
-def validate_source(root, tag):
-    release_version(tag, package_version(root))
+def resolve_release_commit(root, tag, main):
+    # Resolve only objects until ancestry has been established in the trusted checkout.
+    release_version(tag)
     target = run(["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"], capture=True, cwd=root).stdout.strip()
+    run(["git", "merge-base", "--is-ancestor", target, main], cwd=root)
+    manifest = run(["git", "show", f"{target}:Cargo.toml"], capture=True, cwd=root).stdout
+    release_version(tag, tomllib.loads(manifest)["package"]["version"])
+    return target
+
+
+def validate_source(root, tag):
+    source_directory(root)
+    target = resolve_release_commit(root, tag, "refs/remotes/origin/main")
     head = run(["git", "rev-parse", "HEAD"], capture=True, cwd=root).stdout.strip()
     if head != target:
         raise ReleaseError("Checkout must match the requested release tag.")
-    run(["git", "merge-base", "--is-ancestor", head, "refs/remotes/origin/main"], cwd=root)
     if run(["git", "status", "--porcelain"], capture=True, cwd=root).stdout:
         raise ReleaseError("Release source must have a clean working tree.")
     return head
@@ -284,21 +343,22 @@ def write_checksums(paths, destination):
     destination.write_text("".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in paths))
 
 
-def release(root, tag, number, env):
+def release(root, tag, number, env, *, dist=None):
     commit = validate_source(root, tag)
     build_number(number)
-    app = root / "dist/sparkle/Nekora.app"
+    dist = dist if dist is not None else root / "dist"
+    app = dist / "sparkle/Nekora.app"
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     version = package_version(root)
     if info["CFBundleShortVersionString"] != release_version(tag, version) or info["CFBundleVersion"] != number:
         raise ReleaseError("Bundle metadata does not match the release. Build with NEKORA_BUILD_NUMBER first.")
     if run(["lipo", "-archs", app / "Contents/MacOS/Nekora"], capture=True).stdout.strip() != "arm64":
         raise ReleaseError("This release workflow requires an Apple Silicon (arm64) binary.")
-    output = root / "dist/release"
+    output = dist / "release"
     if output.exists():
         raise ReleaseError("dist/release already exists; release files are never overwritten.")
     runner_temp = Path(env.get("RUNNER_TEMP", tempfile.gettempdir()))
-    reports = root / "dist/notarization"
+    reports = dist / "notarization"
     if info.get("SUFeedURL") != FEED_URL or not info.get("SURequireSignedFeed") or not info.get("SUPublicEDKey"):
         raise ReleaseError("Build the distribution bundle with --sparkle and configure its update key.")
     with signing_credentials(runner_temp / "nekora-signing", env) as (keychain, identity):
@@ -330,7 +390,7 @@ def release(root, tag, number, env):
             run(["ditto", "-x", "-k", zip_path, unpacked])
             signing_details(unpacked / "Nekora.app", env["APPLE_TEAM_ID"])
             run(["xcrun", "stapler", "validate", unpacked / "Nekora.app"])
-            feed = create_appcast(root / "dist/sparkle-sdk", zip_path, tag, number, env.get("SPARKLE_PRIVATE_ED_KEY"))
+            feed = create_appcast(dist / "sparkle-sdk", zip_path, tag, number, env.get("SPARKLE_PRIVATE_ED_KEY"))
             write_checksums([zip_path, dmg, feed], ready / "SHA256SUMS")
             (ready / "release-metadata.json").write_text(json.dumps({"tag": tag, "commit": commit, "version": version, "build": number, "architecture": "arm64", "minimum_macos": "13.0", "app_notarization_id": app_id, "dmg_notarization_id": dmg_id}, indent=2) + "\n")
             shutil.copytree(ready, output)
@@ -345,10 +405,19 @@ def main(argv=None):
     metadata.add_argument("--build-number", default=os.environ.get("NEKORA_BUILD_NUMBER"))
     configure = sub.add_parser("configure-updater")
     configure.add_argument("--app", type=Path, required=True)
+    assemble = sub.add_parser("assemble")
+    assemble.add_argument("--source-root", type=Path, default=ROOT)
+    assemble.add_argument("--app", type=Path, required=True)
+    assemble.add_argument("--binary", type=Path, required=True)
+    assemble.add_argument("--sparkle-sdk", type=Path)
+    resolve = sub.add_parser("resolve")
+    resolve.add_argument("--tag", required=True)
+    resolve.add_argument("--main", required=True)
     validate = sub.add_parser("validate")
     validate.add_argument("--tag", required=True)
     notarize_parser = sub.add_parser("notarize")
     notarize_parser.add_argument("--source-root", type=Path, default=ROOT)
+    notarize_parser.add_argument("--dist", type=Path)
     notarize_parser.add_argument("--tag", required=True)
     notarize_parser.add_argument("--build-number", required=True)
     sub.add_parser("cleanup")
@@ -358,6 +427,11 @@ def main(argv=None):
             write_metadata(args.app, package_version(), args.build_number)
         elif args.command == "configure-updater":
             configure_updater(args.app, os.environ.get("SPARKLE_PUBLIC_ED_KEY"))
+        elif args.command == "assemble":
+            assemble_bundle(args.source_root, args.app, args.binary, args.sparkle_sdk,
+                            os.environ.get("NEKORA_BUILD_NUMBER"), os.environ.get("SPARKLE_PUBLIC_ED_KEY"))
+        elif args.command == "resolve":
+            print(resolve_release_commit(ROOT, args.tag, args.main))
         elif args.command == "validate":
             print(validate_source(ROOT, args.tag))
         elif args.command == "cleanup":
@@ -365,7 +439,7 @@ def main(argv=None):
                 raise ReleaseError("Cleanup requires RUNNER_TEMP.")
             cleanup_credentials(Path(os.environ["RUNNER_TEMP"]) / "nekora-signing")
         else:
-            release(args.source_root.resolve(), args.tag, args.build_number, os.environ)
+            release(args.source_root.absolute(), args.tag, args.build_number, os.environ, dist=args.dist)
     except subprocess.CalledProcessError as error:
         # CalledProcessError.__str__ includes the full command, which may contain secrets.
         print(f"{Path(str(error.cmd[0])).name} failed (exit {error.returncode}); see the preceding tool output.", file=sys.stderr)

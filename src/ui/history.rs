@@ -81,6 +81,7 @@ impl Drop for HistorySearch {
 #[derive(Default)]
 pub(super) struct HistoryGraph {
     rows: Vec<Rc<graph::Row>>,
+    omitted_edges: bool,
     max_lanes: usize,
     branches: HashMap<String, Vec<usize>>,
     worktrees: HashMap<String, Rc<Vec<git::Worktree>>>,
@@ -88,10 +89,12 @@ pub(super) struct HistoryGraph {
 
 impl HistoryGraph {
     fn new(repo: &Repository) -> Self {
-        let rows: Vec<_> = graph::layout(&repo.commits)
-            .into_iter()
-            .map(Rc::new)
-            .collect();
+        let layout = graph::layout(&repo.commits);
+        let omitted_edges = layout.is_none();
+        let rows: Vec<_> = match layout {
+            Some(rows) => rows.into_iter().map(Rc::new).collect(),
+            None => vec![Rc::default(); repo.commits.len()],
+        };
         let max_lanes = rows.iter().map(|row| row.width).max().unwrap_or(1);
         let mut branches: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, branch) in repo.branches.iter().enumerate() {
@@ -106,6 +109,7 @@ impl HistoryGraph {
         }
         Self {
             rows,
+            omitted_edges,
             max_lanes,
             branches,
             worktrees,
@@ -1119,6 +1123,10 @@ impl Nekora {
         let can_load_older = !searching && tab.older_history_cursor().is_some();
         let history_count = match search.map(|search| search.result.as_ref()) {
             Some(None | Some(Err(_))) => None,
+            None if tab.graph.omitted_edges => Some(tr_format!(
+                "{count} · Graph too complex to draw",
+                "{count}件 · 履歴が複雑なためグラフを省略"
+            )),
             None if tab.older_history_load == HistoryPageLoad::Loading => Some(tr_format!(
                 "{count} · Loading older commits…",
                 "{count}件 · 古い履歴を読み込み中…"

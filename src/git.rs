@@ -288,10 +288,11 @@ impl Default for CommitSignature {
 }
 
 fn signature(path: &Path, oid: &str) -> Result<CommitSignature> {
-    let raw = text(path, &["cat-file", "commit", oid])?;
+    let data = history_bytes(path, &["cat-file", "commit", oid], None, MAX_COMMIT_BYTES)?;
+    let raw = String::from_utf8_lossy(&data);
     let headers = raw
         .split_once("\n\n")
-        .map_or(raw.as_str(), |(headers, _)| headers);
+        .map_or(raw.as_ref(), |(headers, _)| headers);
     // Inspect the object itself: missing verification tools or trust configuration
     // must never cause a signed commit to be reported as unsigned.
     if !headers
@@ -380,7 +381,7 @@ fn command(path: &Path, args: &[&str]) -> Command {
     // Stash internally uses magic pathspecs for cleanup; do not change its semantics.
     if matches!(
         args.first(),
-        Some(&"diff" | &"add" | &"restore" | &"rm" | &"mv" | &"status")
+        Some(&"diff" | &"add" | &"restore" | &"rm" | &"mv" | &"status" | &"ls-tree")
     ) {
         c.env("GIT_LITERAL_PATHSPECS", "1");
     }
@@ -404,11 +405,24 @@ fn text(path: &Path, args: &[&str]) -> Result<String> {
         .trim_end()
         .to_string())
 }
+fn git_path(path: &Path, args: &[&str]) -> Result<PathBuf> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let raw = run(path, args)?;
+    Ok(PathBuf::from(OsStr::from_bytes(
+        raw.strip_suffix(b"\n").unwrap_or(&raw),
+    )))
+}
+
+fn file_name(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).context(tr!(
+        "A Git file name is not valid UTF-8 and cannot be displayed safely",
+        "UTF-8 でないファイル名があるため、安全に表示できません"
+    ))
+}
+
 /// These operation markers belong to the individual worktree's Git directory.
 fn ensure_no_git_operation(path: &Path, message: &str) -> Result<()> {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-    let raw = run(path, &["rev-parse", "--absolute-git-dir"])?;
-    let directory = Path::new(OsStr::from_bytes(raw.strip_suffix(b"\n").unwrap_or(&raw)));
+    let directory = git_path(path, &["rev-parse", "--absolute-git-dir"])?;
     for marker in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -427,8 +441,25 @@ fn ensure_no_git_operation(path: &Path, message: &str) -> Result<()> {
 fn has_head(path: &Path) -> bool {
     run(path, &["rev-parse", "--verify", "HEAD"]).is_ok()
 }
-fn commits(path: &Path, args: &[&str]) -> Result<Vec<Commit>> {
-    Ok(parse_commits(&run(path, args)?))
+const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COMMIT_BYTES: usize = 1024 * 1024;
+
+fn history_size_error() -> anyhow::Error {
+    anyhow::anyhow!(tr!(
+        "Commit data exceeds the history display limit",
+        "コミットデータが履歴の表示上限を超えています"
+    ))
+}
+
+fn history_bytes(path: &Path, args: &[&str], roots: Option<&str>, limit: usize) -> Result<Vec<u8>> {
+    limited_output(
+        path,
+        args,
+        roots.map(str::as_bytes),
+        limit,
+        false,
+        history_size_error,
+    )
 }
 
 fn parse_commits(raw: &[u8]) -> Vec<Commit> {
@@ -454,10 +485,18 @@ fn parse_commits(raw: &[u8]) -> Vec<Commit> {
     }
     result
 }
-const FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%b%x00%D%x00";
+// Keep the body field empty until the user opens commit details.
+const HISTORY_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%x00%D%x00";
+const DETAIL_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%b%x00%D%x00";
 
 fn stashes(path: &Path) -> Result<Vec<Stash>> {
-    Ok(text(path, &["stash", "list", "--format=%gd%x09%H%x09%gs"])?
+    let bytes = history_bytes(
+        path,
+        &["stash", "list", "--format=%gd%x09%H%x09%gs"],
+        None,
+        MAX_HISTORY_BYTES,
+    )?;
+    Ok(String::from_utf8_lossy(&bytes)
         .lines()
         .filter_map(|line| {
             let fields: Vec<_> = line.splitn(3, '\t').collect();
@@ -476,10 +515,16 @@ fn stash_commits(path: &Path, stashes: &[Stash]) -> Result<Vec<Commit>> {
     if stashes.is_empty() {
         return Ok(Vec::new());
     }
-    let mut args = vec!["log", "--no-walk=unsorted", FORMAT];
+    let mut args = vec![
+        "log",
+        "--no-walk=unsorted",
+        "--no-show-signature",
+        "--no-notes",
+        HISTORY_FORMAT,
+    ];
     args.extend(stashes.iter().map(|stash| stash.oid.as_str()));
     args.push("--");
-    let mut snapshots = commits(path, &args)?;
+    let mut snapshots = parse_commits(&history_bytes(path, &args, None, MAX_HISTORY_BYTES)?);
     snapshots.retain_mut(|snapshot| {
         let Some(stash) = stashes.iter().find(|stash| stash.oid == snapshot.oid) else {
             return false;
@@ -580,10 +625,12 @@ fn history_window(
         "--topo-order",
         &skip,
         &limit,
-        FORMAT,
+        "--no-show-signature",
+        "--no-notes",
+        HISTORY_FORMAT,
         "--",
     ];
-    let raw = checked_stdout(history_command(path, &args, &roots)?.wait_with_output()?)?;
+    let raw = history_bytes(path, &args, Some(&roots), MAX_HISTORY_BYTES)?;
     let mut commits = parse_commits(&raw);
     let has_older = commits.len() > range.len();
     commits.truncate(range.len());
@@ -634,7 +681,16 @@ pub fn search_history(
         let mut matches = Vec::new();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut line = Vec::new();
-        while !cancelled.load(Ordering::Relaxed) && stdout.read_until(b'\n', &mut line)? > 0 {
+        let mut remaining_match_bytes = MAX_HISTORY_BYTES;
+        while !cancelled.load(Ordering::Relaxed)
+            && (&mut stdout)
+                .take(MAX_COMMIT_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)?
+                > 0
+        {
+            if line.len() > MAX_COMMIT_BYTES {
+                return Err(history_size_error());
+            }
             let record = line.strip_suffix(b"\n").unwrap_or(&line);
             let record = String::from_utf8_lossy(record);
             let mut fields = record.splitn(6, '\0');
@@ -655,6 +711,9 @@ pub fn search_history(
             ) && (stash_anchors.contains(oid)
                 || matches_commit_search(oid, subject, author, query))
             {
+                remaining_match_bytes = remaining_match_bytes
+                    .checked_sub(line.len())
+                    .ok_or_else(history_size_error)?;
                 matches.push(Commit {
                     oid: oid.to_owned(),
                     parents: parents.split_whitespace().map(str::to_owned).collect(),
@@ -752,8 +811,7 @@ pub fn load(path: &Path) -> Result<Repository> {
 
 pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository> {
     let range = range.start..range.end.max(range.start + HISTORY_PAGE_SIZE);
-    let root = text(path, &["rev-parse", "--show-toplevel"])?;
-    let path = PathBuf::from(root);
+    let path = git_path(path, &["rev-parse", "--show-toplevel"])?;
     let branch = text(&path, &["symbolic-ref", "--short", "HEAD"])
         .unwrap_or_else(|_| "detached HEAD".into());
     let head = text(&path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
@@ -839,27 +897,28 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
 }
 
 fn worktrees(path: &Path) -> Result<Vec<Worktree>> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let wt = run(path, &["worktree", "list", "--porcelain", "-z"])?;
     let mut worktrees = Vec::new();
     let mut current = Worktree::default();
     for part in wt.split(|b| *b == 0) {
-        let s = String::from_utf8_lossy(part);
-        if s.is_empty() {
+        if part.is_empty() {
             if !current.path.as_os_str().is_empty() {
                 current.main = worktrees.is_empty();
                 worktrees.push(std::mem::take(&mut current));
             }
-        } else if let Some(p) = s.strip_prefix("worktree ") {
-            current.path = p.into();
-        } else if let Some(b) = s.strip_prefix("branch ") {
-            current.branch = b.trim_start_matches("refs/heads/").into();
-        } else if let Some(head) = s.strip_prefix("HEAD ") {
-            current.head = head.into();
-        } else if s.starts_with("locked") {
+        } else if let Some(p) = part.strip_prefix(b"worktree ") {
+            current.path = OsStr::from_bytes(p).into();
+        } else if let Some(b) = part.strip_prefix(b"branch ") {
+            let name = b.strip_prefix(b"refs/heads/").unwrap_or(b);
+            current.branch = std::str::from_utf8(name)?.into();
+        } else if let Some(head) = part.strip_prefix(b"HEAD ") {
+            current.head = std::str::from_utf8(head)?.into();
+        } else if part.starts_with(b"locked") {
             current.locked = true;
-        } else if s == "detached" {
+        } else if part == b"detached" {
             current.branch = "detached HEAD".into();
-        } else if s.starts_with("prunable") {
+        } else if part.starts_with(b"prunable") {
             current.prunable = true;
         }
     }
@@ -957,7 +1016,7 @@ fn untracked_binary_overrides(path: &Path, files: &[FileChange]) -> Result<HashM
             }),
         };
         if let Some(binary) = binary {
-            overrides.insert(String::from_utf8_lossy(file).into_owned(), binary);
+            overrides.insert(file_name(file)?.to_owned(), binary);
         }
     }
     Ok(overrides)
@@ -1022,7 +1081,10 @@ fn status_paths(path: &Path, paths: &[&str]) -> Result<Vec<FileChange>> {
         "--",
     ];
     args.extend_from_slice(paths);
-    let raw = run(path, &args)?;
+    parse_status(&run(path, &args)?)
+}
+
+fn parse_status(raw: &[u8]) -> Result<Vec<FileChange>> {
     let mut parts = raw.split(|b| *b == 0);
     let mut files = Vec::new();
     while let Some(p) = parts.next() {
@@ -1032,12 +1094,12 @@ fn status_paths(path: &Path, paths: &[&str]) -> Result<Vec<FileChange>> {
         let x = p[0] as char;
         let y = p[1] as char;
         let old_path = if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
-            parts.next().map(|b| String::from_utf8_lossy(b).into())
+            parts.next().map(file_name).transpose()?.map(str::to_owned)
         } else {
             None
         };
         files.push(FileChange {
-            path: String::from_utf8_lossy(&p[3..]).into(),
+            path: file_name(&p[3..])?.into(),
             old_path,
             status: format!("{x}{y}"),
             staged: x != ' ' && x != '?',
@@ -1105,12 +1167,12 @@ fn numstat(path: &Path, options: &[&str]) -> Result<Vec<Numstat>> {
             let (Some(old), Some(new)) = (records.next(), records.next()) else {
                 break;
             };
-            (Some(String::from_utf8_lossy(old).into_owned()), new)
+            (Some(file_name(old)?.to_owned()), new)
         } else {
             (None, name)
         };
         stats.push(Numstat {
-            path: String::from_utf8_lossy(name).into_owned(),
+            path: file_name(name)?.into(),
             old_path,
             stats: parse_count(added)
                 .zip(parse_count(deleted))
@@ -1128,10 +1190,26 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
         Selection::Commit(s) | Selection::Stash(s) => s,
         _ => unreachable!(),
     };
-    let commit = commits(path, &["log", "-1", FORMAT, oid])?
-        .into_iter()
-        .next()
-        .context(tr!("Commit not found", "コミットが見つかりません"))?;
+    let object_size = text(path, &["cat-file", "-s", oid])?.parse::<u64>()?;
+    if object_size > MAX_COMMIT_BYTES as u64 {
+        return Err(history_size_error());
+    }
+    let commit = parse_commits(&history_bytes(
+        path,
+        &[
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--no-notes",
+            DETAIL_FORMAT,
+            oid,
+        ],
+        None,
+        MAX_COMMIT_BYTES,
+    )?)
+    .into_iter()
+    .next()
+    .context(tr!("Commit not found", "コミットが見つかりません"))?;
     let base = if matches!(selection, Selection::Stash(_)) {
         format!("{oid}^1")
     } else if let Some(p) = commit.parents.first() {
@@ -1156,7 +1234,20 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
             ..Default::default()
         }),
     );
-    let message = text(path, &["show", "-s", "--format=%B", &commit.oid])?;
+    let raw_message = history_bytes(
+        path,
+        &[
+            "show",
+            "-s",
+            "--no-show-signature",
+            "--no-notes",
+            "--format=%B",
+            &commit.oid,
+        ],
+        None,
+        MAX_COMMIT_BYTES,
+    )?;
+    let message = String::from_utf8_lossy(&raw_message).trim_end().to_owned();
     Ok(Detail {
         commit,
         files: files.into(),
@@ -1417,28 +1508,56 @@ fn limited_patch(path: &Path, args: &[&str], no_index: bool) -> Result<String> {
 }
 
 fn patch_bytes(path: &Path, args: &[&str], no_index: bool) -> Result<Vec<u8>> {
+    let data = limited_output(path, args, None, MAX_PREVIEW_BYTES, no_index, || {
+        PreviewLimit::PatchBytes.into()
+    })?;
+    if data.split_inclusive(|&b| b == b'\n').count() > MAX_PREVIEW_ROWS {
+        return Err(PreviewLimit::PatchRows.into());
+    }
+    Ok(data)
+}
+
+fn limited_output(
+    path: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    limit: usize,
+    no_index: bool,
+    size_error: impl FnOnce() -> anyhow::Error,
+) -> Result<Vec<u8>> {
     // Keep stderr off the pipe so Git can finish even if it writes an error during the read.
     let mut stderr = tempfile::tempfile()?;
-    let mut child = command(path, args)
+    let mut cmd = command(path, args);
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(stderr.try_clone()?)
         .spawn()
         .context(tr!("Could not start Git", "Gitを起動できませんでした"))?;
+    if let Some(input) = input
+        && let Err(error) = child.stdin.take().unwrap().write_all(input)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
+    }
     let mut data = Vec::new();
     let read = child
         .stdout
         .take()
         .unwrap()
-        .take(MAX_PREVIEW_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut data);
-    let too_large = data.len() > MAX_PREVIEW_BYTES;
+    let too_large = data.len() > limit;
     if read.is_err() || too_large {
         let _ = child.kill();
     }
     let status = child.wait()?;
     read?;
     if too_large {
-        return Err(PreviewLimit::PatchBytes.into());
+        return Err(size_error());
     }
     let no_index_changes =
         no_index && status.code() == Some(1) && (!data.is_empty() || stderr.metadata()?.len() == 0);
@@ -1447,9 +1566,6 @@ fn patch_bytes(path: &Path, args: &[&str], no_index: bool) -> Result<Vec<u8>> {
         let mut error = Vec::new();
         stderr.take(16 * 1024).read_to_end(&mut error)?;
         bail!("{}", String::from_utf8_lossy(&error).trim());
-    }
-    if data.split_inclusive(|&b| b == b'\n').count() > MAX_PREVIEW_ROWS {
-        return Err(PreviewLimit::PatchRows.into());
     }
     Ok(data)
 }
@@ -1791,7 +1907,7 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
         Operation::Unstage(file) => stage_file(path, file, true),
         Operation::StageAll => text(path, &["add", "--all"]),
         Operation::UnstageAll => {
-            let root = PathBuf::from(text(path, &["rev-parse", "--show-toplevel"])?);
+            let root = git_path(path, &["rev-parse", "--show-toplevel"])?;
             if has_head(&root) {
                 text(&root, &["restore", "--staged", "--", "."])
             } else {
@@ -1906,25 +2022,80 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
 }
 
 fn stage_file(path: &Path, file: &str, unstage: bool) -> Result<String> {
-    let current = status(path)?
+    let root = git_path(path, &["rev-parse", "--show-toplevel"])?;
+    let current = status(&root)?
         .into_iter()
-        .find(|f| f.path == file)
+        .find(|f| f.path == file && if unstage { f.staged } else { f.unstaged })
         .context(tr!(
             "Changed file not found. Please refresh.",
             "変更ファイルが見つかりません。更新してください"
         ))?;
-    let mut args = if !unstage {
-        vec!["add", "--"]
-    } else if has_head(path) {
-        vec!["restore", "--staged", "--"]
-    } else {
-        vec!["rm", "--cached", "-f", "--"]
-    };
-    args.push(file);
-    if let Some(old) = &current.old_path {
-        args.push(old);
+    let change = current.status.as_bytes()[usize::from(!unstage)];
+    let mut names = vec![file.trim_end_matches('/')];
+    // A copy changes only its destination. Only a rename on the selected side
+    // of the index changes both names.
+    if change == b'R' {
+        names.push(
+            current
+                .old_path
+                .as_deref()
+                .context("Missing rename source")?,
+        );
     }
-    text(path, &args)
+    if unstage {
+        return restore_index_entries(&root, &names);
+    }
+    // update-index takes exact entries. Without --replace it also refuses
+    // to evict other entries when files and directories change places.
+    let mut args = vec!["update-index", "--add", "--remove"];
+    if change == b'D' {
+        args.push("--force-remove");
+    }
+    args.push("--");
+    args.extend(names);
+    text(&root, &args)
+}
+
+fn restore_index_entries(root: &Path, names: &[&str]) -> Result<String> {
+    // Resolve HEAD once so both halves of a rename use the same tree.
+    let head = if has_head(root) {
+        Some(resolve_commit(root, "HEAD")?)
+    } else {
+        None
+    };
+    let mut remove = Vec::new();
+    let mut restore = Vec::new();
+    for &name in names {
+        if let Some(head) = &head {
+            let raw = run(root, &["ls-tree", "-z", "--full-tree", head, "--", name])?;
+            if !raw.is_empty() {
+                let (header, path) = file_name(&raw)?
+                    .split_once('\t')
+                    .context("Invalid Git tree entry")?;
+                anyhow::ensure!(
+                    path.strip_suffix('\0') == Some(name),
+                    "Unexpected Git tree entry"
+                );
+                let fields: Vec<_> = header.split(' ').collect();
+                let [mode, kind, oid] = fields.as_slice() else {
+                    bail!("Invalid Git tree entry");
+                };
+                if *kind != "tree" {
+                    restore.push(format!("{mode},{oid},{name}"));
+                    continue;
+                }
+            }
+        }
+        remove.push(format!("./{name}"));
+    }
+    // Apply the entire selection under one index lock. Removing entries
+    // first permits a rename between an ancestor and its descendant.
+    let mut args = vec!["update-index", "--add", "--force-remove"];
+    args.extend(remove.iter().map(String::as_str));
+    for entry in &restore {
+        args.extend(["--cacheinfo", entry]);
+    }
+    text(root, &args)
 }
 
 fn resolve_commit(path: &Path, revision: &str) -> Result<String> {
@@ -2341,7 +2512,7 @@ fn amend_message(
 }
 
 fn cherry_pick_in_progress(path: &Path) -> bool {
-    text(path, &["rev-parse", "--git-path", "CHERRY_PICK_HEAD"])
+    git_path(path, &["rev-parse", "--git-path", "CHERRY_PICK_HEAD"])
         .is_ok_and(|marker| path.join(marker).exists())
 }
 

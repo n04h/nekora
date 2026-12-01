@@ -6,6 +6,8 @@ pub const COLORS: [u32; 7] = [
 ];
 pub const LANE_SPACING: f32 = 24.;
 pub const LANE_ORIGIN: f32 = 176.;
+const MAX_GRAPH_LANES: usize = 64;
+const MAX_GRAPH_EDGES: usize = 256_000;
 pub fn color(lane: usize) -> u32 {
     COLORS[lane % COLORS.len()]
 }
@@ -67,11 +69,20 @@ fn free_lane(lanes: &mut Vec<Option<&str>>) -> usize {
 /// Sparse, stable lanes: a branch stays in its column until its actual parent
 /// node is reached. Multiple lanes may wait for the same parent; they join at
 /// that parent's row, rather than moving every intervening branch sideways.
-pub fn layout(commits: &[Commit]) -> Vec<Row> {
+pub fn layout(commits: &[Commit]) -> Option<Vec<Row>> {
     let spine = spine(commits);
     let mut lanes: Vec<Option<&str>> = vec![None];
     let mut rows = Vec::with_capacity(commits.len());
+    let mut remaining_edges = MAX_GRAPH_EDGES;
     for commit in commits {
+        let parents = if commit.stash.is_some() {
+            &commit.parents[..commit.parents.len().min(1)]
+        } else {
+            &commit.parents[..]
+        };
+        if parents.len() > MAX_GRAPH_LANES {
+            return None;
+        }
         let matching: Vec<_> = lanes
             .iter()
             .enumerate()
@@ -89,6 +100,9 @@ pub fn layout(commits: &[Commit]) -> Vec<Row> {
         } else {
             free_lane(&mut lanes)
         };
+        if lane >= MAX_GRAPH_LANES {
+            return None;
+        }
         let mut row = Row {
             lane,
             color: lane,
@@ -98,7 +112,7 @@ pub fn layout(commits: &[Commit]) -> Vec<Row> {
             if target.is_none() {
                 continue;
             }
-            let joins = matching.contains(&i);
+            let joins = *target == Some(commit.oid.as_str());
             row.incoming.push(Edge {
                 from: i,
                 to: if joins { lane } else { i },
@@ -115,7 +129,7 @@ pub fn layout(commits: &[Commit]) -> Vec<Row> {
         for i in matching {
             lanes[i] = None;
         }
-        if let Some(parent) = commit.parents.first() {
+        if let Some(parent) = parents.first() {
             lanes[lane] = Some(parent);
             row.outgoing.push(Edge {
                 from: lane,
@@ -123,16 +137,14 @@ pub fn layout(commits: &[Commit]) -> Vec<Row> {
                 color: lane,
             });
         }
-        for parent in commit
-            .parents
-            .iter()
-            .skip(1)
-            .filter(|_| commit.stash.is_none())
-        {
+        for parent in parents.iter().skip(1) {
             let target = lanes
                 .iter()
                 .position(|p| *p == Some(parent.as_str()))
                 .unwrap_or_else(|| free_lane(&mut lanes));
+            if target >= MAX_GRAPH_LANES {
+                return None;
+            }
             lanes[target] = Some(parent);
             row.outgoing.push(Edge {
                 from: lane,
@@ -148,9 +160,10 @@ pub fn layout(commits: &[Commit]) -> Vec<Row> {
             .max()
             .unwrap_or(lane + 1)
             .max(lane + 1);
+        remaining_edges = remaining_edges.checked_sub(row.incoming.len() + row.outgoing.len())?;
         rows.push(row);
     }
-    rows
+    Some(rows)
 }
 
 #[cfg(test)]
@@ -181,7 +194,7 @@ mod tests {
         stash.stash = Some("stash@{0}".into());
         let mut main = c("main", &["base"]);
         main.refs = vec!["main".into()];
-        let rows = layout(&[stash, main, c("base", &[])]);
+        let rows = layout(&[stash, main, c("base", &[])]).unwrap();
         assert_eq!(rows[0].outgoing.len(), 1);
         assert_eq!(rows[0].width, 1);
         assert!(
@@ -199,7 +212,8 @@ mod tests {
             c("main", &["base"]),
             c("b2", &["base"]),
             c("base", &[]),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(
             rows.iter().map(|r| r.lane).collect::<Vec<_>>(),
             [0, 1, 2, 0, 2, 0]
@@ -219,7 +233,8 @@ mod tests {
             c("f2", &["base"]),
             main,
             c("base", &[]),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(
             rows.iter().map(|r| r.lane).collect::<Vec<_>>(),
             [0, 0, 1, 0]
@@ -241,7 +256,8 @@ mod tests {
             c("other", &["base"]),
             main,
             c("base", &[]),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(
             rows.iter().map(|r| r.lane).collect::<Vec<_>>(),
             [0, 1, 2, 0]
@@ -262,17 +278,31 @@ mod tests {
             c("new2", &["base"]),
             c("main", &["base"]),
             c("base", &[]),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(rows[1].lane, rows[2].lane);
         assert_eq!(rows[3].lane, 2);
         assert_continuous(&rows);
     }
     #[test]
     fn linear_history_and_empty_input() {
-        let rows = layout(&[c("a", &["b"]), c("b", &[])]);
+        let rows = layout(&[c("a", &["b"]), c("b", &[])]).unwrap();
         assert_eq!(rows[0].lane, rows[1].lane);
         assert!(rows[0].incoming.is_empty());
         assert!(rows[1].outgoing.is_empty());
-        assert!(layout(&[]).is_empty());
+        assert!(layout(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn excessive_graph_width_falls_back_to_the_history_list() {
+        let merge = Commit {
+            parents: (0..=MAX_GRAPH_LANES).map(|i| i.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(layout(&[merge]).is_none());
+        let tips: Vec<_> = (0..=MAX_GRAPH_LANES)
+            .map(|i| c(&i.to_string(), &["base"]))
+            .collect();
+        assert!(layout(&tips).is_none());
     }
 }

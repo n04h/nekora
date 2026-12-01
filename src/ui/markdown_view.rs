@@ -3,7 +3,7 @@ use crate::i18n::{tr, tr_format};
 use crate::markdown_preview::Node;
 use gpui::{prelude::*, *};
 use pulldown_cmark::{Alignment, CodeBlockKind, HeadingLevel, Tag};
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 impl Nekora {
     pub(super) fn markdown_preview(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
@@ -299,11 +299,11 @@ fn table(nodes: &[Node], alignments: &[Alignment], ids: &mut usize) -> Div {
 struct InlineText {
     text: String,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
-    links: Vec<(Range<usize>, String)>,
+    links: Vec<(Range<usize>, Arc<str>)>,
 }
 
 impl InlineText {
-    fn append(&mut self, text: &str, style: HighlightStyle, link: Option<&str>) {
+    fn append(&mut self, text: &str, style: HighlightStyle, link: Option<&Arc<str>>) {
         if text.is_empty() {
             return;
         }
@@ -314,11 +314,11 @@ impl InlineText {
             self.highlights.push((range.clone(), style));
         }
         if let Some(link) = link {
-            self.links.push((range, link.to_owned()));
+            self.links.push((range, Arc::clone(link)));
         }
     }
 
-    fn collect(&mut self, nodes: &[Node], style: HighlightStyle, link: Option<&str>) {
+    fn collect(&mut self, nodes: &[Node], style: HighlightStyle, link: Option<&Arc<str>>) {
         for node in nodes {
             match node {
                 Node::Text(value) => self.append(value, style, link),
@@ -336,6 +336,7 @@ impl InlineText {
                 Node::Element(tag, children) => {
                     let mut style = style;
                     let mut link = link;
+                    let destination;
                     match tag {
                         Tag::Strong => style.font_weight = Some(FontWeight::BOLD),
                         Tag::Emphasis => style.font_style = Some(FontStyle::Italic),
@@ -346,7 +347,8 @@ impl InlineText {
                             })
                         }
                         Tag::Link { dest_url, .. } => {
-                            link = web_link(dest_url);
+                            destination = web_link(dest_url).map(Arc::from);
+                            link = destination.as_ref();
                             if link.is_some() {
                                 style.color = Some(rgb(MINT).into());
                                 style.underline = Some(UnderlineStyle {
@@ -369,7 +371,7 @@ impl InlineText {
                                     color: Some(rgb(SECOND).into()),
                                     ..style
                                 },
-                                web_link(dest_url),
+                                web_link(dest_url).map(Arc::from).as_ref(),
                             );
                             continue;
                         }
@@ -410,7 +412,23 @@ fn inline(nodes: &[Node], ids: &mut usize) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::web_link;
+    use super::{Arc, HighlightStyle, InlineText, web_link};
+
+    #[test]
+    fn styled_link_fragments_share_one_destination() {
+        let preview = crate::markdown_preview::MarkdownPreview::parse(
+            b"[normal **bold** and `code`](https://example.com/target)",
+            false,
+        )
+        .unwrap();
+        let mut text = InlineText::default();
+        text.collect(&preview.blocks, HighlightStyle::default(), None);
+        assert_eq!(text.text, "normal bold and code");
+        let (_, first) = &text.links[0];
+        assert_eq!(first.as_ref(), "https://example.com/target");
+        assert!(text.links.len() > 1);
+        assert!(text.links.iter().all(|(_, link)| Arc::ptr_eq(first, link)));
+    }
 
     #[test]
     fn only_web_links_are_openable() {
