@@ -33,7 +33,8 @@ final class NekoraUITests: XCTestCase {
     }
 
     private func trustRepository(in app: XCUIApplication, language: String = "en-US") {
-        let button = app.buttons[language == "ja-JP" ? "信頼して開く" : "Trust and Open"]
+        let sheet = app.windows["Nekora"].sheets.element
+        let button = sheet.buttons[language == "ja-JP" ? "信頼して開く" : "Trust and Open"]
         XCTAssertTrue(button.waitForExistence(timeout: 10))
         button.click()
     }
