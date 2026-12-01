@@ -1,3 +1,4 @@
+mod ai_window;
 mod context_menu;
 mod diff_scrollbar;
 mod diff_view;
@@ -193,6 +194,7 @@ pub struct Nekora {
     branch_menu: bool,
     git_action_menu: Option<GitActionMenu>,
     settings_window: Option<WindowHandle<settings::SettingsWindow>>,
+    ai_window: Option<WindowHandle<ai_window::AiWindow>>,
     restore_focus: bool,
     graph_resize: Option<(usize, f32, f32)>,
     panel_resize: Option<(PanelSide, f32, f32)>,
@@ -508,6 +510,7 @@ impl Nekora {
             branch_menu: false,
             git_action_menu: None,
             settings_window: None,
+            ai_window: None,
             restore_focus: false,
             graph_resize: None,
             panel_resize: None,
@@ -1033,31 +1036,41 @@ impl Nekora {
             let Some(workspace) = workspace.upgrade() else {
                 return;
             };
-            if workspace.read(cx).settings_window.is_some_and(|settings| {
-                settings
-                    .update(cx, |_, window, _| window.activate_window())
-                    .is_ok()
-            }) {
-                return;
-            }
-            let result = settings::SettingsWindow::open(workspace.downgrade(), window, false, cx);
-            workspace.update(cx, |workspace, cx| match result {
-                Ok(settings) => workspace.settings_window = Some(settings),
-                Err(err) => {
-                    workspace.settings_window = None;
-                    workspace.notice = Some(Notice::new(
-                        tr_format!(
-                            "Could not open Settings: {err}",
-                            "設定ウインドウを開けません: {err}"
-                        ),
-                        true,
-                        cx,
-                    ));
-                    cx.notify();
-                }
-            });
+            Self::show_settings(workspace, window, false, cx);
         });
         cx.notify();
+    }
+
+    fn show_settings(workspace: Entity<Self>, window: &Window, ai: bool, cx: &mut App) {
+        let existing = workspace.read(cx).settings_window;
+        if existing.is_some_and(|settings| {
+            settings
+                .update(cx, |settings, window, cx| {
+                    if ai {
+                        settings.show_ai(cx);
+                    }
+                    window.activate_window();
+                })
+                .is_ok()
+        }) {
+            return;
+        }
+        let result = settings::SettingsWindow::open(workspace.downgrade(), window, ai, cx);
+        workspace.update(cx, |workspace, cx| match result {
+            Ok(settings) => workspace.settings_window = Some(settings),
+            Err(err) => {
+                workspace.settings_window = None;
+                workspace.notice = Some(Notice::new(
+                    tr_format!(
+                        "Could not open Settings: {err}",
+                        "設定ウインドウを開けません: {err}"
+                    ),
+                    true,
+                    cx,
+                ));
+                cx.notify();
+            }
+        });
     }
 
     fn set_language(&mut self, language: LanguagePreference, cx: &mut Context<Self>) -> bool {
@@ -2160,10 +2173,25 @@ impl Nekora {
                             .child(muted(format!("{} files", detail.files.len()))),
                     )
                     .child(
-                        div()
-                            .text_size(rems(11. / 16.))
-                            .text_color(rgb(SECOND))
-                            .child(tr!("Commit Message", "コミットメッセージ")),
+                        row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(rems(11. / 16.))
+                                    .text_color(rgb(SECOND))
+                                    .child(tr!("Commit Message", "コミットメッセージ")),
+                            )
+                            .when(self.session_path.is_some(), |s| {
+                                s.child(self.ai_button(
+                                    "ai-draft-commit",
+                                    tr!("AI Draft", "AIで下書き"),
+                                    enabled
+                                        && detail.files.iter().any(|file| file.staged)
+                                        && !detail.files.iter().any(|file| file.conflicted()),
+                                    ai_window::Scope::Draft,
+                                    cx,
+                                ))
+                            }),
                     )
                     .child(
                         identified(div(), "commit-draft-scroll")

@@ -806,3 +806,32 @@ fn tab_drafts_keep_composed_text_and_refresh_external_changes(cx: &mut TestAppCo
         assert_eq!(view.tabs[1].commit_input.read(cx).content.as_ref(), "変更");
     });
 }
+
+#[gpui::test]
+fn ai_actions_prepare_the_requested_diff_before_sending(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    fs::write(path.join("note.txt"), "staged\n").unwrap();
+    git(path, &["add", "note.txt"]);
+    fs::write(path.join("note.txt"), "unstaged\n").unwrap();
+
+    let mut ui = Workspace::open_with_session(cx, &[path], Some(path.join("session.json")));
+    ui.click("ai-draft-commit");
+    wait_for_ai_preview(&mut ui);
+}
+
+fn wait_for_ai_preview(ui: &mut Workspace) {
+    let handle = ui.read(|app| app.ai_window.unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut window = VisualTestContext::from_window(handle.into(), &ui.cx.cx);
+    loop {
+        window.run_until_parked();
+        if window.debug_bounds("ai-send").is_some() {
+            assert!(window.debug_bounds("ai-diff-preview").is_some());
+            window.simulate_keystrokes("escape");
+            return;
+        }
+        assert!(Instant::now() < deadline, "the AI preview did not load");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

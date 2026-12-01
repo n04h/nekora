@@ -1338,6 +1338,37 @@ pub fn patch_with_context(
     )
 }
 
+pub fn ai_staged_patch(path: &Path) -> Result<String> {
+    let patch = limited_patch(
+        path,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-relative",
+            "--submodule=short",
+            "--unified=3",
+            "--",
+        ],
+        false,
+    )?;
+    if patch
+        .lines()
+        .any(|line| line.starts_with("* Unmerged path "))
+    {
+        bail!(
+            "{}",
+            tr!(
+                "Resolve staged conflicts first.",
+                "先にステージの競合を解消してください。"
+            )
+        );
+    }
+    Ok(patch)
+}
+
 fn check_blob_diff_size(path: &Path, revision: &str, name: &str) -> Result<()> {
     // A new or deleted path can be absent on one side of the diff.
     if let Ok(size) = text(path, &["cat-file", "-s", &format!("{revision}:{name}")])
