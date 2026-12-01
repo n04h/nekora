@@ -793,11 +793,15 @@ impl Nekora {
         }
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             tab.pending_reveal = false;
+            let evidence = (background && tab.selection.as_ref() == Some(&selection))
+                .then(|| tab.patch.ai_evidence.take())
+                .flatten();
             tab.selection = Some(selection.clone());
             tab.show_diff &= background;
             tab.generation += 1;
             tab.patch.release_texture(cx);
             tab.patch.invalidate();
+            tab.patch.ai_evidence = evidence;
             tab.detail = None;
             tab.detail_loading = true;
             tab.file = 0;
@@ -865,8 +869,12 @@ impl Nekora {
             tab.show_diff = true;
             tab.staged = staged;
             tab.patch.release_texture(cx);
-            let generation = tab.patch.begin();
             let preserve_scroll = std::mem::take(&mut tab.preserve_diff_scroll);
+            let evidence = preserve_scroll
+                .then(|| tab.patch.ai_evidence.take())
+                .flatten();
+            let generation = tab.patch.begin();
+            tab.patch.ai_evidence = evidence;
             if preserve_scroll {
                 tab.restore_split_scroll = Some(tab.split_scroll.logical_scroll_top());
             } else {
@@ -928,6 +936,7 @@ impl Nekora {
                 tab.diff_scroll = UniformListScrollHandle::new();
                 tab.split_scroll.reset(tab.patch.preview.list_len());
                 tab.patch.clear_text_selection();
+                tab.reveal_ai_line();
             }
             cx.notify();
         }
@@ -2476,6 +2485,18 @@ impl Nekora {
                         ),
                 )
                 .child(self.message_content(tab, detail, cx))
+                .when(
+                    !stash && self.session_path.is_some() && !detail.files.is_empty(),
+                    |s| {
+                        s.child(row().child(self.ai_button(
+                            "ai-explain-commit",
+                            tr!("Explain Commit with AI", "AIでコミットを解説"),
+                            !tab.busy && !tab.loading,
+                            ai_window::Scope::Commit,
+                            cx,
+                        )))
+                    },
+                )
             })
             .when(stash, |s| {
                 let oid = commit.oid.clone();

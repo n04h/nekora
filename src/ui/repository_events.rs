@@ -323,6 +323,17 @@ impl Nekora {
                     if let Some(offset) = tab.restore_split_scroll.take() {
                         tab.split_scroll.scroll_to(offset);
                     }
+                    if !tab.reveal_ai_line() {
+                        self.notice = Some(Notice::new(
+                            tr!(
+                                "The cited line has changed or is unavailable in this diff.",
+                                "参照先の行は変更されたか、この差分では表示できません。"
+                            )
+                            .into(),
+                            true,
+                            cx,
+                        ));
+                    }
                 }
                 Err(e) => self.notice = Some(Notice::new(e, true, cx)),
             }

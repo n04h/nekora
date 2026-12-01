@@ -1,6 +1,6 @@
 use super::{
     BAR, BG, CONTROL, GitActionMenu, LINE, MINT, MUTED, Nekora, Notice, PANEL, SECOND, SELECT, Tab,
-    button, column, icon, muted, row,
+    ToolbarHint, ai_window::Scope, button, column, icon, muted, row,
 };
 use crate::i18n::tr;
 use crate::{
@@ -204,6 +204,8 @@ pub(super) struct PatchState {
     text_selection: Option<DiffTextSelection>,
     pub(super) loading: bool,
     pub(super) preview: diff::Preview,
+    pub(super) ai_evidence: Option<crate::ai::Evidence>,
+    ai_line: Option<usize>,
 }
 
 impl PatchState {
@@ -223,6 +225,8 @@ impl PatchState {
         self.loading = false;
         self.hunk_scroll.clear();
         self.clear_text_selection();
+        self.ai_evidence = None;
+        self.ai_line = None;
         self.preview = diff::Preview::default();
     }
 
@@ -237,6 +241,34 @@ impl PatchState {
             return false;
         }
         self.loading = false;
+        true
+    }
+}
+
+impl Tab {
+    pub(super) fn reveal_ai_line(&mut self) -> bool {
+        let Some(evidence) = &self.patch.ai_evidence else {
+            return true;
+        };
+        let Some(index) = self.patch.preview.lines.iter().position(|line| {
+            let (kind, number) = if evidence.old {
+                ('-', line.old)
+            } else {
+                ('+', line.new)
+            };
+            line.kind == kind && number == Some(evidence.number) && line.text == evidence.text
+        }) else {
+            self.patch.ai_evidence = None;
+            return false;
+        };
+        self.patch.ai_line = Some(index);
+        if let Some(row) = self.patch.preview.split_rows.iter().position(|row| {
+            matches!(row, SplitRow::Pair(left, right) if *left == Some(index) || *right == Some(index))
+        }) {
+            self.split_scroll.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+        }
+        self.diff_scroll
+            .scroll_to_item_strict(index, ScrollStrategy::Center);
         true
     }
 }
@@ -374,10 +406,15 @@ impl Nekora {
             .font_family("Menlo")
             .text_size(rems(12. / 16.))
             .line_height(rems(22. / 16.))
-            .child(line_number(
-                line.and_then(|l| if old { l.old } else { l.new }),
-                number_width,
-            ))
+            .child(
+                line_number(
+                    line.and_then(|l| if old { l.old } else { l.new }),
+                    number_width,
+                )
+                .when(index.is_some() && index == tab.patch.ai_line, |s| {
+                    s.bg(rgb(SELECT)).text_color(rgb(MINT))
+                }),
+            )
             .child(
                 div()
                     .w(px(18.))
@@ -416,8 +453,18 @@ impl Nekora {
             .line_height(rems(CODE_ROW_HEIGHT))
             .bg(rgb(bg))
             .text_color(rgb(fg))
-            .child(line_number(line.old, number_width))
-            .child(line_number(line.new, number_width))
+            .child(
+                line_number(line.old, number_width)
+                    .when(tab.patch.ai_line == Some(index) && line.kind == '-', |s| {
+                        s.bg(rgb(SELECT)).text_color(rgb(MINT))
+                    }),
+            )
+            .child(
+                line_number(line.new, number_width)
+                    .when(tab.patch.ai_line == Some(index) && line.kind == '+', |s| {
+                        s.bg(rgb(SELECT)).text_color(rgb(MINT))
+                    }),
+            )
             .child(
                 div()
                     .w(px(SIGN_WIDTH))
@@ -741,7 +788,31 @@ impl Nekora {
                                     this.choose_file(id, index, true, cx)
                                 })),
                         )
-                    }),
+                    })
+                    .when(
+                        self.session_path.is_some()
+                            && file.is_some_and(|file| {
+                                !file.conflicted()
+                                    && (tab.selection != Some(Selection::Working)
+                                        || if tab.staged {
+                                            file.staged
+                                        } else {
+                                            file.unstaged
+                                        })
+                            }),
+                        |s| {
+                            s.child(
+                                self.ai_button(
+                                    "ai-explain-file",
+                                    tr!("AI Explain", "AIで解説"),
+                                    !tab.busy && !tab.loading && !tab.patch.loading,
+                                    Scope::File,
+                                    cx,
+                                )
+                                .px(px(5.)),
+                            )
+                        },
+                    ),
             );
         if mode == DiffMode::Markdown {
             return panel
@@ -1407,17 +1478,24 @@ impl Nekora {
         cx: &mut Context<Self>,
     ) -> Div {
         let line = &tab.patch.preview.lines[line_index];
-        let Some(hunk) = tab
+        let hunk = tab
             .patch
             .preview
             .hunk_actions
             .get(line_index)
             .copied()
-            .flatten()
-        else {
+            .flatten();
+        let ai_available = self.session_path.is_some()
+            && line.kind == '@'
+            && tab
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.files.get(tab.file))
+                .is_some_and(|file| !file.conflicted());
+        if hunk.is_none() && !ai_available {
             return diff_meta(line);
-        };
-        let target = DiffHunkTarget::new(tab, Some(hunk));
+        }
+        let target = DiffHunkTarget::new(tab, hunk);
         let enabled = self.active_diff_hunk(target).is_some();
         row()
             .w_full()
@@ -1438,47 +1516,77 @@ impl Nekora {
                     .text_color(rgb(SECOND))
                     .child(line.text.clone()),
             )
-            .child(
-                button(
-                    ("apply-diff-hunk", hunk),
-                    if tab.busy {
-                        tr!("Working…", "処理中…")
-                    } else {
-                        stage_hunk_label(tab.staged)
-                    },
-                    stage_hunk_icon(tab.staged),
-                )
-                .flex_none()
-                .h(rems(20. / 16.))
-                .text_size(rems(11. / 16.))
-                .when(compact, |s| s.px(px(4.)).gap(px(4.)))
-                .text_color(rgb(MINT))
-                .border_color(rgb(0x588d70))
-                .bg(rgb(0x263b30))
-                .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
-                .when(enabled, |s| {
-                    s.on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.apply_diff_hunk(target, DiffAction::Hunk, cx);
-                    }))
-                }),
-            )
-            .when(can_discard_hunk(tab), |s| {
+            .when_some(hunk, |s, hunk| {
                 s.child(
-                    button(("discard-diff-hunk", hunk), discard_hunk_label(), "undo")
-                        .flex_none()
-                        .h(rems(20. / 16.))
-                        .text_size(rems(11. / 16.))
-                        .when(compact, |s| s.px(px(4.)).gap(px(4.)))
-                        .text_color(rgb(0xff9292))
-                        .border_color(rgb(0x87595f))
-                        .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
-                        .when(enabled, |s| {
-                            s.on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.confirm_discard_diff_hunk(target, window, cx);
-                            }))
-                        }),
+                    button(
+                        ("apply-diff-hunk", hunk),
+                        if tab.busy {
+                            tr!("Working…", "処理中…")
+                        } else {
+                            stage_hunk_label(tab.staged)
+                        },
+                        stage_hunk_icon(tab.staged),
+                    )
+                    .flex_none()
+                    .h(rems(20. / 16.))
+                    .text_size(rems(11. / 16.))
+                    .when(compact, |s| s.px(px(4.)).gap(px(4.)))
+                    .text_color(rgb(MINT))
+                    .border_color(rgb(0x588d70))
+                    .bg(rgb(0x263b30))
+                    .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                    .when(enabled, |s| {
+                        s.on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.apply_diff_hunk(target, DiffAction::Hunk, cx);
+                        }))
+                    }),
+                )
+                .when(can_discard_hunk(tab), |s| {
+                    s.child(
+                        button(("discard-diff-hunk", hunk), discard_hunk_label(), "undo")
+                            .flex_none()
+                            .h(rems(20. / 16.))
+                            .text_size(rems(11. / 16.))
+                            .when(compact, |s| s.px(px(4.)).gap(px(4.)))
+                            .text_color(rgb(0xff9292))
+                            .border_color(rgb(0x87595f))
+                            .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                            .when(enabled, |s| {
+                                s.on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_discard_diff_hunk(target, window, cx);
+                                }))
+                            }),
+                    )
+                })
+            })
+            .when(ai_available, |s| {
+                s.child(
+                    self.ai_button(
+                        ("ai-explain-hunk", line_index),
+                        if compact {
+                            "AI"
+                        } else {
+                            tr!("AI Explain", "AIで解説")
+                        },
+                        !tab.busy && !tab.loading && !tab.patch.loading,
+                        Scope::Hunk {
+                            generation: tab.patch.generation,
+                            header: line_index,
+                        },
+                        cx,
+                    )
+                    .px(px(5.))
+                    .h(rems(20. / 16.))
+                    .when(compact, |s| {
+                        s.tooltip(|_, cx| {
+                            cx.new(|_| {
+                                ToolbarHint(tr!("Explain Hunk with AI", "AIでハンクを解説").into())
+                            })
+                            .into()
+                        })
+                    }),
                 )
             })
     }

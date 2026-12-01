@@ -1,24 +1,37 @@
 use super::*;
-use crate::ai::{self, Input, Output, Task as AiTask};
+use crate::ai::{self, Evidence, Input, Output, Task as AiTask};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope {
     Draft,
+    Commit,
+    File,
+    Hunk { generation: u64, header: usize },
 }
 
 impl Scope {
     fn title(self) -> &'static str {
         match self {
             Self::Draft => tr!("Draft Commit Message", "コミット文の下書き"),
+            Self::Commit => tr!("Explain Commit", "コミットを解説"),
+            Self::File => tr!("Explain File Diff", "ファイル差分を解説"),
+            Self::Hunk { .. } => tr!("Explain Hunk", "ハンクを解説"),
         }
     }
 
     fn task(self) -> AiTask {
         match self {
             Self::Draft => AiTask::Draft,
+            _ => AiTask::Explain,
         }
     }
+}
+
+enum Source {
+    Staged,
+    Files(Arc<[git::FileChange]>, Option<usize>, bool),
+    Hunk(anyhow::Result<Input>),
 }
 
 #[derive(Clone)]
@@ -26,6 +39,7 @@ struct Origin {
     tab: usize,
     path: PathBuf,
     selection: Selection,
+    staged: bool,
     draft: String,
 }
 
@@ -49,6 +63,7 @@ enum Phase {
         error: Option<String>,
     },
     Applying,
+    Explanation(String, Vec<(String, Evidence)>),
     Error(String),
 }
 
@@ -60,6 +75,7 @@ pub(super) struct AiWindow {
     label: String,
     phase: Phase,
     focus: FocusHandle,
+    jump_failed: bool,
 }
 
 impl Nekora {
@@ -115,18 +131,81 @@ impl Nekora {
         let Some((selection, detail)) = tab.selection.as_ref().zip(tab.detail.as_ref()) else {
             return;
         };
-        if selection != &Selection::Working
-            || !detail.files.iter().any(|file| file.staged)
-            || detail.files.iter().any(|file| file.conflicted())
-        {
-            return;
-        }
-        let label = tr!("Staged changes", "ステージ済みの変更").into();
+        let selected_file = || tab.show_diff.then(|| detail.files.get(tab.file)).flatten();
+        let (source, label) = match scope {
+            Scope::Draft
+                if selection == &Selection::Working
+                    && detail.files.iter().any(|file| file.staged)
+                    && !detail.files.iter().any(|file| file.conflicted()) =>
+            {
+                (
+                    Source::Staged,
+                    tr!("Staged changes", "ステージ済みの変更").into(),
+                )
+            }
+            Scope::Commit if matches!(selection, Selection::Commit(_)) => (
+                Source::Files(detail.files.clone(), None, false),
+                format!(
+                    "{} · {}",
+                    &detail.commit.oid[..detail.commit.oid.len().min(7)],
+                    detail.commit.subject
+                ),
+            ),
+            Scope::File => {
+                let Some(file) = selected_file().filter(|f| !f.conflicted()) else {
+                    return;
+                };
+                (
+                    Source::Files(detail.files.clone(), Some(tab.file), tab.staged),
+                    file.path.clone(),
+                )
+            }
+            Scope::Hunk { generation, header } => {
+                let Some(file) = selected_file().filter(|f| !f.conflicted()) else {
+                    return;
+                };
+                if generation != tab.patch.generation || tab.patch.loading {
+                    return;
+                }
+                let preview = &tab.patch.preview;
+                let Some(section) = preview
+                    .sections
+                    .iter()
+                    .position(|item| item.start == header)
+                else {
+                    return;
+                };
+                let section_end = preview
+                    .sections
+                    .get(section + 1)
+                    .map_or(preview.lines.len(), |item| item.start);
+                let end = preview
+                    .hunk_actions
+                    .get(header)
+                    .copied()
+                    .flatten()
+                    .and_then(|index| preview.staging.as_ref()?.hunks.get(index))
+                    .map_or(section_end, |hunk| {
+                        (header + hunk.line_count).min(section_end)
+                    });
+                let lines = &preview.lines[header..end];
+                if lines.first().is_none_or(|line| line.kind != '@') {
+                    return;
+                }
+                (Source::Hunk(Input::hunk(file, lines)), file.path.clone())
+            }
+            _ => return,
+        };
         let origin = Origin {
             tab: tab.id,
             path: tab.path.clone(),
             selection: selection.clone(),
-            draft: tab.commit_input.read(cx).content.to_string(),
+            staged: tab.staged,
+            draft: if scope.task() == AiTask::Draft {
+                tab.commit_input.read(cx).content.to_string()
+            } else {
+                String::new()
+            },
         };
         let workspace = cx.weak_entity();
         let workspace_window = window.window_handle();
@@ -159,8 +238,9 @@ impl Nekora {
                             label,
                             phase: Phase::Preparing,
                             focus,
+                            jump_failed: false,
                         };
-                        view.prepare(cx);
+                        view.prepare(source, cx);
                         view
                     })
                 },
@@ -187,6 +267,55 @@ impl Nekora {
             });
         });
     }
+
+    fn jump_to_ai_evidence(
+        &mut self,
+        origin: &Origin,
+        evidence: &Evidence,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.current().filter(|tab| origin.matches(tab)) else {
+            return false;
+        };
+        let Some(file) = tab.detail.as_ref().and_then(|detail| {
+            detail.files.iter().position(|file| {
+                file.path == *evidence.path && file.stash_untracked == evidence.stash_untracked
+            })
+        }) else {
+            return false;
+        };
+        let id = tab.id;
+        let staged = origin.selection == Selection::Working && origin.staged;
+        if origin.selection == Selection::Working
+            && tab.detail.as_ref().is_some_and(|detail| {
+                let file = &detail.files[file];
+                !(if staged { file.staged } else { file.unstaged })
+            })
+        {
+            return false;
+        }
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .expect("current tab");
+        let file_kind = DiffMode::preview_for(&evidence.path);
+        if tab.diff_mode_for(file_kind).is_preview() {
+            match file_kind {
+                Some(DiffMode::Image) => tab.image_diff_mode = DiffMode::Hunk,
+                Some(DiffMode::Markdown) => tab.markdown_diff_mode = DiffMode::Hunk,
+                _ => {}
+            }
+        }
+        self.choose_file(id, file, staged, cx);
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .expect("current tab");
+        tab.patch.ai_evidence = Some(evidence.clone());
+        true
+    }
 }
 
 impl AiWindow {
@@ -210,10 +339,19 @@ impl AiWindow {
         .detach();
     }
 
-    fn prepare(&mut self, cx: &mut Context<Self>) {
+    fn prepare(&mut self, source: Source, cx: &mut Context<Self>) {
         let origin = self.origin.clone();
         Self::work(
-            move || Input::staged(&origin.path),
+            move || match source {
+                Source::Staged => Input::staged(&origin.path),
+                Source::Files(files, file, staged) => Input::files(
+                    &origin.path,
+                    &origin.selection,
+                    file.map_or(&*files, |index| &files[index..=index]),
+                    staged,
+                ),
+                Source::Hunk(result) => result,
+            },
             |this, result, _| {
                 this.phase = match result {
                     Ok(input) => Phase::Review(Arc::new(input), None),
@@ -240,6 +378,9 @@ impl AiWindow {
                         patch: input,
                         error: None,
                     },
+                    Ok(Output::Explanation { summary, findings }) => {
+                        Phase::Explanation(summary, findings)
+                    }
                     Err(error) => Phase::Review(input, Some(error.to_string())),
                 };
             },
@@ -302,6 +443,21 @@ impl AiWindow {
         cx.notify();
     }
 
+    fn jump(&mut self, evidence: &Evidence, cx: &mut Context<Self>) {
+        self.jump_failed = !matches!(
+            self.workspace.update(cx, |workspace, cx| {
+                workspace.jump_to_ai_evidence(&self.origin, evidence, cx)
+            }),
+            Ok(true)
+        );
+        if !self.jump_failed {
+            let _ = self
+                .workspace_window
+                .update(cx, |_, window, _| window.activate_window());
+        }
+        cx.notify();
+    }
+
     fn settings(&self, window: &Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| {
@@ -311,7 +467,7 @@ impl AiWindow {
         });
     }
 
-    fn content(&self) -> AnyElement {
+    fn content(&self, cx: &Context<Self>) -> AnyElement {
         let block = |text: String| div().w_full().min_w_0().whitespace_normal().child(text);
         match &self.phase {
             Phase::Preparing => {
@@ -354,6 +510,45 @@ impl AiWindow {
                     s.child(block(error.clone()).text_color(rgb(0xff9292)))
                 })
                 .into_any_element(),
+            Phase::Explanation(summary, findings) => {
+                column()
+                    .gap(rems(12. / 16.))
+                    .child(block(summary.clone()))
+                    .when(self.jump_failed, |s| {
+                        s.child(muted(tr!(
+                    "Return to the original commit or working changes to open this line.",
+                    "元のコミットまたは作業中の変更を表示してから、この行を開いてください。"
+                )).text_color(rgb(0xff9292)))
+                    })
+                    .children(
+                        findings
+                            .iter()
+                            .enumerate()
+                            .map(|(index, (text, evidence))| {
+                                let evidence = evidence.clone();
+                                let side = if evidence.old { "−" } else { "+" };
+                                let label = format!("{}  {side}{}", evidence.path, evidence.number);
+                                column()
+                                    .gap(px(3.))
+                                    .pt(px(8.))
+                                    .border_t_1()
+                                    .border_color(rgb(LINE))
+                                    .child(block(text.clone()))
+                                    .child(
+                                        row().child(
+                                            button_control(("ai-evidence", index))
+                                                .max_w_full()
+                                                .text_color(rgb(MINT))
+                                                .child(div().truncate().child(label))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.jump(&evidence, cx)
+                                                })),
+                                        ),
+                                    )
+                            }),
+                    )
+                    .into_any_element()
+            }
         }
     }
 }
@@ -362,7 +557,7 @@ impl Render for AiWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content_id = match self.phase {
             Phase::Review(..) => "ai-diff-preview",
-            Phase::Draft { .. } => "ai-result",
+            Phase::Draft { .. } | Phase::Explanation(..) => "ai-result",
             _ => "ai-status",
         };
         column()
@@ -399,7 +594,7 @@ impl Render for AiWindow {
                     .min_w_0()
                     .p(px(16.))
                     .overflow_y_scroll()
-                    .child(self.content()),
+                    .child(self.content(cx)),
             )
             .child(
                 row()

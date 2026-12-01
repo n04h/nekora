@@ -1,18 +1,30 @@
 use crate::{
-    git,
+    git::{self, DiffLine, FileChange, Selection},
     i18n::{tr, tr_format},
 };
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{fmt::Write, path::Path, sync::Arc};
 
 pub const MODEL: &str = "gpt-4.1-mini";
 pub const DESTINATION: &str = "api.openai.com";
 const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_COMMIT_FILES: usize = 100;
+
+#[derive(Clone)]
+pub struct Evidence {
+    pub path: Arc<str>,
+    pub stash_untracked: bool,
+    pub number: usize,
+    pub old: bool,
+    pub text: String,
+}
+
 #[derive(Default)]
 pub struct Input {
     pub text: String,
+    evidence: Vec<Evidence>,
 }
 
 impl Input {
@@ -24,7 +36,71 @@ impl Input {
             tr!("Stage changes first.", "先に変更をステージしてください。")
         );
         check_size(text.len())?;
-        Ok(Self { text })
+        Ok(Self {
+            text,
+            evidence: Vec::new(),
+        })
+    }
+
+    pub fn files(
+        repo: &Path,
+        selection: &Selection,
+        files: &[FileChange],
+        staged: bool,
+    ) -> Result<Self> {
+        ensure!(
+            files.len() <= MAX_COMMIT_FILES,
+            "{}",
+            tr!(
+                "This commit changes too many files. Explain an individual file.",
+                "変更ファイルが多すぎます。ファイルを個別に解説してください。"
+            )
+        );
+        let mut input = Self::default();
+        for file in files {
+            let patch = git::patch_with_context(repo, selection, file, staged, 3)?;
+            check_size(patch.len())?;
+            input.append(file, &git::diff_lines(&patch))?;
+        }
+        Ok(input)
+    }
+
+    pub fn hunk(file: &FileChange, lines: &[DiffLine]) -> Result<Self> {
+        let mut input = Self::default();
+        input.append(file, lines)?;
+        Ok(input)
+    }
+
+    fn append(&mut self, file: &FileChange, lines: &[DiffLine]) -> Result<()> {
+        let path: Arc<str> = file.path.as_str().into();
+        writeln!(self.text, "File: {path:?}")?;
+        if let Some(old) = &file.old_path {
+            writeln!(self.text, "Previous path: {old:?}")?;
+        }
+        for line in lines {
+            if let Some((number, old)) = match line.kind {
+                '-' => line.old.map(|n| (n, true)),
+                '+' => line.new.map(|n| (n, false)),
+                _ => None,
+            } {
+                self.evidence.push(Evidence {
+                    path: path.clone(),
+                    stash_untracked: file.stash_untracked,
+                    number,
+                    old,
+                    text: line.text.clone(),
+                });
+                write!(self.text, "[{}] ", self.evidence.len())?;
+            }
+            if matches!(line.kind, '+' | '-' | ' ') {
+                self.text.push(line.kind);
+            }
+            self.text.push_str(&line.text);
+            self.text.push('\n');
+            check_size(self.text.len())?;
+        }
+        self.text.push('\n');
+        check_size(self.text.len())
     }
 }
 
@@ -43,6 +119,7 @@ fn check_size(bytes: usize) -> Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Task {
     Draft,
+    Explain,
 }
 
 impl Task {
@@ -58,6 +135,29 @@ impl Task {
                         "body": {"type": "string"}
                     },
                     "required": ["subject", "body"],
+                    "additionalProperties": false
+                }),
+            ),
+            Self::Explain => (
+                "Explain what changed and its observable effect in a short summary. Add up to four distinct findings grounded in changed lines. Each finding must cite one bracketed line ID from the supplied diff, as a number without brackets. Use an empty findings array if no changed line supports a finding. Mention uncertainty where needed. Avoid repeating the summary.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "summary": {"type": "string"},
+                        "findings": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "text": {"type": "string"},
+                                    "line_id": {"type": "integer"}
+                                },
+                                "required": ["text", "line_id"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["summary", "findings"],
                     "additionalProperties": false
                 }),
             ),
@@ -83,7 +183,7 @@ impl Task {
         let request = self.body(input)?;
         let (status, body) = platform::request(&request);
         match status {
-            200..=299 => self.parse(&body),
+            200..=299 => self.parse(&body, input),
             -1 => bail!(
                 "{}",
                 tr!(
@@ -123,8 +223,8 @@ impl Task {
         }
     }
 
-    fn parse(self, body: &[u8]) -> Result<Output> {
-        self.parse_response(body).ok_or_else(|| {
+    fn parse(self, body: &[u8], input: &Input) -> Result<Output> {
+        self.parse_response(body, input).ok_or_else(|| {
             anyhow::anyhow!(
                 "{}",
                 tr!(
@@ -135,7 +235,7 @@ impl Task {
         })
     }
 
-    fn parse_response(self, body: &[u8]) -> Option<Output> {
+    fn parse_response(self, body: &[u8], input: &Input) -> Option<Output> {
         let response: Value = serde_json::from_slice(body).ok()?;
         if response["status"] != "completed" {
             return None;
@@ -173,12 +273,46 @@ impl Task {
                     format!("{subject}\n\n{body}")
                 }))
             }
+            Self::Explain => {
+                #[derive(Deserialize)]
+                struct Explanation {
+                    summary: String,
+                    findings: Vec<Finding>,
+                }
+                #[derive(Deserialize)]
+                struct Finding {
+                    text: String,
+                    line_id: usize,
+                }
+                let result: Explanation = serde_json::from_str(&text).ok()?;
+                if result.summary.trim().is_empty() {
+                    return None;
+                }
+                let findings = result
+                    .findings
+                    .into_iter()
+                    .filter_map(|finding| {
+                        let line = input.evidence.get(finding.line_id.checked_sub(1)?)?.clone();
+                        let text = finding.text.trim();
+                        (!text.is_empty()).then(|| (text.to_owned(), line))
+                    })
+                    .take(4)
+                    .collect();
+                Some(Output::Explanation {
+                    summary: result.summary,
+                    findings,
+                })
+            }
         }
     }
 }
 
 pub enum Output {
     Draft(String),
+    Explanation {
+        summary: String,
+        findings: Vec<(String, Evidence)>,
+    },
 }
 
 pub fn keychain_error() -> &'static str {
@@ -312,10 +446,52 @@ mod tests {
     fn draft_response_is_a_git_message() {
         let body =
             response(json!({"subject": " Update \n note ", "body": " Cover the edge case. "}));
-        let Output::Draft(draft) = Task::Draft.parse(&body).unwrap();
+        let Output::Draft(draft) = Task::Draft.parse(&body, &Input::default()).unwrap() else {
+            panic!("expected a draft");
+        };
         assert_eq!(draft, "Update note\n\nCover the edge case.");
 
         let body = response(json!({"subject": "Unexpected\u{0}", "body": ""}));
-        assert!(Task::Draft.parse(&body).is_err());
+        assert!(Task::Draft.parse(&body, &Input::default()).is_err());
+    }
+
+    #[test]
+    fn explanation_links_resolve_only_to_changed_lines_in_the_submitted_hunk() {
+        let file = FileChange {
+            path: "note.txt".into(),
+            ..Default::default()
+        };
+        let lines = git::diff_lines("@@ -4,2 +4,2 @@\n context\n-old\n+new\n");
+        let input = Input::hunk(&file, &lines).unwrap();
+        assert!(input.text.contains("[1] -old\n[2] +new\n"));
+        let body = response(json!({
+            "summary": "Updates the note.",
+            "findings": [
+                {"text": "Removes the old note.", "line_id": 1},
+                {"text": "Adds a new note.", "line_id": 2},
+                {"text": "Fabricated reference.", "line_id": 3}
+            ]
+        }));
+        let Output::Explanation { findings, .. } = Task::Explain.parse(&body, &input).unwrap()
+        else {
+            panic!("expected an explanation");
+        };
+        assert_eq!(findings.len(), 2);
+        assert_eq!(
+            (
+                findings[0].1.path.as_ref(),
+                findings[0].1.number,
+                findings[0].1.old
+            ),
+            ("note.txt", 5, true)
+        );
+        assert_eq!(
+            (
+                findings[1].1.text.as_str(),
+                findings[1].1.number,
+                findings[1].1.old
+            ),
+            ("new", 5, false)
+        );
     }
 }

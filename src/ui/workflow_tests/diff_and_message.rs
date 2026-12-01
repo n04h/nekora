@@ -818,6 +818,17 @@ fn ai_actions_prepare_the_requested_diff_before_sending(cx: &mut TestAppContext)
     let mut ui = Workspace::open_with_session(cx, &[path], Some(path.join("session.json")));
     ui.click("ai-draft-commit");
     wait_for_ai_preview(&mut ui);
+
+    ui.click("inspector-file-1-staged-0");
+    ui.click("ai-explain-file");
+    wait_for_ai_preview(&mut ui);
+    ui.click("ai-explain-hunk-0");
+    wait_for_ai_preview(&mut ui);
+
+    ui.click("back-to-graph");
+    ui.click("commit-1");
+    ui.click("ai-explain-commit");
+    wait_for_ai_preview(&mut ui);
 }
 
 fn wait_for_ai_preview(ui: &mut Workspace) {
