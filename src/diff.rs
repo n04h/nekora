@@ -1,6 +1,7 @@
 mod intraline;
 
 use crate::git::{self, DiffLine, FileChange, HunkPatch, Selection};
+use crate::i18n::{tr, tr_format};
 use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -17,13 +18,23 @@ pub enum Mode {
     Split,
 }
 impl Mode {
-    pub fn label(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
-            Self::Image => "画像",
-            Self::Markdown => "プレビュー",
+            Self::Image => "Image",
+            Self::Markdown => "Preview",
             Self::Hunk => "Hunk",
             Self::Inline => "Inline",
             Self::Split => "Split",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Image => tr!("Image", "画像"),
+            Self::Markdown => tr!("Preview", "プレビュー"),
+            Self::Hunk => tr!("Hunk", "ハンク"),
+            Self::Inline => tr!("Inline", "インライン"),
+            Self::Split => tr!("Split", "左右比較"),
         }
     }
     pub fn context(self) -> usize {
@@ -121,7 +132,12 @@ impl Preview {
                     })
                     .transpose()
             })
-            .map_err(|e| format!("画像を表示できませんでした（{e}）"))
+            .map_err(|e| {
+                tr_format!(
+                    "Could not display the image ({e})",
+                    "画像を表示できませんでした（{e}）"
+                )
+            })
             .transpose();
             return Ok(Self {
                 image,
@@ -143,7 +159,12 @@ impl Preview {
                     })
                     .transpose()
             })
-            .map_err(|error| format!("Markdown を表示できませんでした（{error}）"))
+            .map_err(|error| {
+                tr_format!(
+                    "Could not display Markdown ({error})",
+                    "Markdown を表示できませんでした（{error}）"
+                )
+            })
             .transpose();
             return Ok(Self {
                 markdown,

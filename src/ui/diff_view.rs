@@ -2,6 +2,7 @@ use super::{
     BAR, BG, CONTROL, GitActionMenu, LINE, MINT, MUTED, Nekora, Notice, PANEL, SECOND, SELECT, Tab,
     button, column, icon, muted, row,
 };
+use crate::i18n::tr;
 use crate::{
     diff::{self, Mode as DiffMode, SplitRow},
     git::{DiffLine, HunkLines, Operation, Selection},
@@ -14,7 +15,9 @@ const CODE_FONT_SIZE: f32 = 12. / 16.;
 const LINE_NUMBER_WIDTH: f32 = 52.;
 const SIGN_WIDTH: f32 = 22.;
 const CODE_RIGHT_PADDING: f32 = 20.;
-const DISCARD_HUNK_LABEL: &str = "変更を取り消す";
+fn discard_hunk_label() -> &'static str {
+    tr!("Discard Changes", "変更を取り消す")
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct DiffHunkTarget {
@@ -47,14 +50,18 @@ enum DiffAction {
 
 fn stage_line_label(staged: bool) -> &'static str {
     if staged {
-        "この行のステージを解除"
+        tr!("Unstage This Line", "この行のステージを解除")
     } else {
-        "この行をステージ"
+        tr!("Stage This Line", "この行をステージ")
     }
 }
 
 fn stage_hunk_label(staged: bool) -> &'static str {
-    if staged { "Unstage Hunk" } else { "Stage Hunk" }
+    if staged {
+        tr!("Unstage Hunk", "ハンクのステージを解除")
+    } else {
+        tr!("Stage Hunk", "ハンクをステージ")
+    }
 }
 
 fn stage_hunk_icon(staged: bool) -> &'static str {
@@ -633,14 +640,22 @@ impl Nekora {
                     .child(
                         button(
                             "back-to-graph",
-                            if compact { "" } else { "グラフへ戻る" },
+                            if compact {
+                                ""
+                            } else {
+                                tr!("Back to Graph", "グラフへ戻る")
+                            },
                             "git-branch",
                         )
                         .flex_none()
                         .when(compact, |s| {
                             s.px(px(7.)).tooltip(|_, cx| {
-                                cx.new(|_| super::ToolbarHint("グラフへ戻る (Esc)".into()))
-                                    .into()
+                                cx.new(|_| {
+                                    super::ToolbarHint(
+                                        tr!("Back to Graph (Esc)", "グラフへ戻る (Esc)").into(),
+                                    )
+                                })
+                                .into()
                             })
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.back_to_graph(cx))),
@@ -662,15 +677,13 @@ impl Nekora {
                                 .into_iter()
                                 .flatten()
                                 .map(|choice| {
-                                    super::identified(row(), choice.label())
+                                    super::identified(row(), choice.id())
                                         .tab_index(0)
                                         .flex_none()
                                         .whitespace_nowrap()
                                         .h(rems(28. / 16.))
-                                        .px(px(if compact { 6. } else { 14. }))
-                                        .when(compact && preview == Some(DiffMode::Markdown), |s| {
-                                            s.text_size(rems(11. / 16.))
-                                        })
+                                        .px(px(if compact { 4. } else { 14. }))
+                                        .when(compact, |s| s.text_size(rems(11. / 16.)))
                                         .rounded(px(4.))
                                         .border_1()
                                         .border_color(gpui::transparent_black())
@@ -711,7 +724,7 @@ impl Nekora {
                     )
                     .when(tab.selection == Some(Selection::Working), |s| {
                         s.child(
-                            button("unstaged", "作業ツリー", "file-code")
+                            button("unstaged", tr!("Working Tree", "作業ツリー"), "file-code")
                                 .flex_none()
                                 .when(compact, |s| s.px(px(6.)).gap(px(4.)))
                                 .when(!tab.staged, |s| s.bg(rgb(SELECT)))
@@ -720,7 +733,7 @@ impl Nekora {
                                 })),
                         )
                         .child(
-                            button("staged", "ステージ済み", "circle-check")
+                            button("staged", tr!("Staged", "ステージ済み"), "circle-check")
                                 .flex_none()
                                 .when(compact, |s| s.px(px(6.)).gap(px(4.)))
                                 .when(tab.staged, |s| s.bg(rgb(SELECT)))
@@ -740,9 +753,9 @@ impl Nekora {
                 Some(Ok(preview)) => {
                     let (width, height) = preview.dimensions;
                     let label = if preview.deleted {
-                        "削除前の画像"
+                        tr!("Image Before Deletion", "削除前の画像")
                     } else {
-                        "画像"
+                        tr!("Image", "画像")
                     };
                     column()
                         .size_full()
@@ -766,8 +779,11 @@ impl Nekora {
                 result => {
                     let message = match result {
                         Some(Err(error)) => error.as_str(),
-                        _ if tab.patch.loading => "画像を読み込み中…",
-                        _ => "この表示対象に差分はありません",
+                        _ if tab.patch.loading => tr!("Loading image…", "画像を読み込み中…"),
+                        _ => tr!(
+                            "There are no changes to show in this view",
+                            "この表示対象に差分はありません"
+                        ),
                     };
                     column()
                         .size_full()
@@ -794,7 +810,7 @@ impl Nekora {
                                 .w(relative(0.5))
                                 .pl(px(16.))
                                 .text_color(rgb(SECOND))
-                                .child("変更前"),
+                                .child(tr!("Before", "変更前")),
                         )
                         .child(
                             div()
@@ -803,15 +819,18 @@ impl Nekora {
                                 .border_l_1()
                                 .border_color(rgb(LINE))
                                 .text_color(rgb(SECOND))
-                                .child("変更後"),
+                                .child(tr!("After", "変更後")),
                         )
                     })
                     .when(!split, |s| {
                         s.child(
                             muted(if mode == DiffMode::Hunk {
-                                "変更箇所と前後5行"
+                                tr!("Changes with 5 lines of context", "変更箇所と前後5行")
                             } else {
-                                "ファイル全体 · 削除 / 追加を一列で表示"
+                                tr!(
+                                    "Full file · Deletions and additions in one column",
+                                    "ファイル全体 · 削除 / 追加を一列で表示"
+                                )
                             })
                             .flex_1()
                             .min_w_0()
@@ -822,11 +841,14 @@ impl Nekora {
             )
             .when(tab.patch.preview.shortened_lines, |s| {
                 s.child(
-                    muted("長い行は先頭の 8 KiB まで表示しています")
-                        .debug_selector(|| "diff-shortened-lines".to_owned())
-                        .flex_none()
-                        .px(px(16.))
-                        .py(px(4.)),
+                    muted(tr!(
+                        "Long lines are shown up to the first 8 KiB",
+                        "長い行は先頭の 8 KiB まで表示しています"
+                    ))
+                    .debug_selector(|| "diff-shortened-lines".to_owned())
+                    .flex_none()
+                    .px(px(16.))
+                    .py(px(4.)),
                 )
             })
             .when(tab.patch.preview.lines.is_empty(), |s| {
@@ -834,9 +856,13 @@ impl Nekora {
                 let message = if let Some(limit) = limit {
                     limit.to_string()
                 } else if tab.patch.loading {
-                    "差分を読み込み中…".into()
+                    tr!("Loading diff…", "差分を読み込み中…").into()
                 } else {
-                    "この表示対象に差分はありません".into()
+                    tr!(
+                        "There are no changes to show in this view",
+                        "この表示対象に差分はありません"
+                    )
+                    .into()
                 };
                 s.child(
                     column()
@@ -858,9 +884,10 @@ impl Nekora {
                                     ),
                                 ),
                             |s| {
-                                s.child(muted(
-                                    "Hunk表示に切り替えると変更箇所を確認できる場合があります",
-                                ))
+                                s.child(muted(tr!(
+                                    "Switch to Hunk view to try viewing the changes",
+                                    "ハンク表示に切り替えると変更箇所を確認できる場合があります"
+                                )))
                             },
                         ),
                 )
@@ -868,11 +895,13 @@ impl Nekora {
             .when(!tab.patch.preview.lines.is_empty() && split, |s| {
                 let content = list(
                     tab.split_scroll.clone(),
-                    cx.processor(|this, index, _, cx| {
+                    cx.processor(move |this, index, _, cx| {
                         let tab = this.current().unwrap();
                         let number_width = number_width(&tab.patch.preview);
                         let (element, line_index) = match tab.patch.preview.split_rows[index] {
-                            SplitRow::Meta(i) => (this.diff_hunk_header(tab, i, cx), Some(i)),
+                            SplitRow::Meta(i) => {
+                                (this.diff_hunk_header(tab, i, compact, cx), Some(i))
+                            }
                             SplitRow::Pair(left, right) => (
                                 div()
                                     .flex()
@@ -925,7 +954,7 @@ impl Nekora {
                 let content = uniform_list(
                     "diff-lines",
                     tab.patch.preview.lines.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                         let tab = this.current().unwrap();
                         let preview = &tab.patch.preview;
                         let number_width = number_width(preview);
@@ -950,7 +979,7 @@ impl Nekora {
                                         });
                                 let line = &preview.lines[i];
                                 let element = if line.kind == '@' {
-                                    this.diff_hunk_header(tab, i, cx)
+                                    this.diff_hunk_header(tab, i, compact, cx)
                                 } else {
                                     this.unified_code_row(tab, i, offset, number_width, cx)
                                 };
@@ -1197,19 +1226,28 @@ impl Nekora {
             return;
         };
         let effect = if file.status == "??" {
-            "この未追跡ファイルは削除されます。"
+            tr!(
+                "This untracked file will be deleted.",
+                "この未追跡ファイルは削除されます。"
+            )
         } else {
-            "このHunkの未ステージの変更が失われます。ステージ済みの内容は保持されます。"
+            tr!(
+                "This discards the unstaged changes in this hunk and keeps any staged changes.",
+                "このハンクの未ステージの変更が失われます。ステージ済みの内容は保持されます。"
+            )
         };
         let detail = format!("{}\n\n{effect}", file.path);
         self.git_action_menu = None;
         let response = window.prompt(
             PromptLevel::Warning,
-            "このHunkの変更を取り消しますか？",
+            tr!(
+                "Discard changes in this hunk?",
+                "このハンクの変更を取り消しますか？"
+            ),
             Some(&detail),
             &[
-                PromptButton::cancel("キャンセル"),
-                PromptButton::new(DISCARD_HUNK_LABEL),
+                PromptButton::cancel(tr!("Cancel", "キャンセル")),
+                PromptButton::new(discard_hunk_label()),
             ],
             cx,
         );
@@ -1221,7 +1259,11 @@ impl Nekora {
                         this.apply_diff_hunk(target, DiffAction::Discard, cx);
                     } else {
                         this.notice = Some(Notice::new(
-                            "差分が変更されました。Hunkを選び直してください".into(),
+                            tr!(
+                                "The diff changed. Select the hunk again.",
+                                "差分が変更されました。ハンクを選び直してください"
+                            )
+                            .into(),
                             true,
                             cx,
                         ));
@@ -1295,9 +1337,9 @@ impl Nekora {
                             button(
                                 "menu-stage-diff-range",
                                 if tab.staged {
-                                    "選択範囲のステージを解除"
+                                    tr!("Unstage Selected Lines", "選択範囲のステージを解除")
                                 } else {
-                                    "選択範囲をステージ"
+                                    tr!("Stage Selected Lines", "選択範囲をステージ")
                                 },
                                 stage_hunk_icon(tab.staged),
                             )
@@ -1344,7 +1386,7 @@ impl Nekora {
                     })
                     .when(discard, |s| {
                         s.child(
-                            button("menu-discard-diff-hunk", DISCARD_HUNK_LABEL, "undo")
+                            button("menu-discard-diff-hunk", discard_hunk_label(), "undo")
                                 .text_color(rgb(0xff9292))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
@@ -1357,7 +1399,13 @@ impl Nekora {
             .into_any_element()
     }
 
-    fn diff_hunk_header(&self, tab: &Tab, line_index: usize, cx: &mut Context<Self>) -> Div {
+    fn diff_hunk_header(
+        &self,
+        tab: &Tab,
+        line_index: usize,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let line = &tab.patch.preview.lines[line_index];
         let Some(hunk) = tab
             .patch
@@ -1376,6 +1424,7 @@ impl Nekora {
             .h(rems(22. / 16.))
             .px(px(12.))
             .gap(rems(8. / 16.))
+            .when(compact, |s| s.px(px(6.)).gap(px(4.)))
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(LINE))
@@ -1393,7 +1442,7 @@ impl Nekora {
                 button(
                     ("apply-diff-hunk", hunk),
                     if tab.busy {
-                        "処理中…"
+                        tr!("Working…", "処理中…")
                     } else {
                         stage_hunk_label(tab.staged)
                     },
@@ -1402,6 +1451,7 @@ impl Nekora {
                 .flex_none()
                 .h(rems(20. / 16.))
                 .text_size(rems(11. / 16.))
+                .when(compact, |s| s.px(px(4.)).gap(px(4.)))
                 .text_color(rgb(MINT))
                 .border_color(rgb(0x588d70))
                 .bg(rgb(0x263b30))
@@ -1415,10 +1465,11 @@ impl Nekora {
             )
             .when(can_discard_hunk(tab), |s| {
                 s.child(
-                    button(("discard-diff-hunk", hunk), DISCARD_HUNK_LABEL, "undo")
+                    button(("discard-diff-hunk", hunk), discard_hunk_label(), "undo")
                         .flex_none()
                         .h(rems(20. / 16.))
                         .text_size(rems(11. / 16.))
+                        .when(compact, |s| s.px(px(4.)).gap(px(4.)))
                         .text_color(rgb(0xff9292))
                         .border_color(rgb(0x87595f))
                         .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))

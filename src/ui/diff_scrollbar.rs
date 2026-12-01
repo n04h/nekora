@@ -1,5 +1,6 @@
 use super::{CONTROL, LINE, Nekora, PANEL, Tab, ToolbarHint, identified};
 use crate::diff::Mode;
+use crate::i18n::tr;
 use gpui::{prelude::*, *};
 use std::ops::Range;
 
@@ -215,7 +216,18 @@ impl Nekora {
             .bg(rgb(PANEL))
             .hover(|s| s.bg(rgb(CONTROL)))
             .cursor_pointer()
-            .tooltip(|_, cx| cx.new(|_| ToolbarHint("赤は削除、緑は追加".into())).into())
+            .tooltip(|_, cx| {
+                cx.new(|_| {
+                    ToolbarHint(
+                        tr!(
+                            "Red marks deletions and green marks additions",
+                            "赤は削除、緑は追加"
+                        )
+                        .into(),
+                    )
+                })
+                .into()
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {

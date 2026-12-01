@@ -1,4 +1,5 @@
 use super::{CONTROL, LINE, MINT, Nekora, PANEL, SECOND, Tab, column, muted, row};
+use crate::i18n::{tr, tr_format};
 use crate::markdown_preview::Node;
 use gpui::{prelude::*, *};
 use pulldown_cmark::{Alignment, CodeBlockKind, HeadingLevel, Tag};
@@ -11,10 +12,16 @@ impl Nekora {
             Some(Ok(document)) if !document.blocks.is_empty() => document,
             _ => {
                 let message = match preview {
-                    Some(Ok(_)) => "このMarkdownには表示する内容がありません",
+                    Some(Ok(_)) => tr!(
+                        "This Markdown file has no content to display",
+                        "このMarkdownには表示する内容がありません"
+                    ),
                     Some(Err(error)) => error,
-                    _ if tab.patch.loading => "Markdown を読み込み中…",
-                    _ => "この表示対象に差分はありません",
+                    _ if tab.patch.loading => tr!("Loading Markdown…", "Markdown を読み込み中…"),
+                    _ => tr!(
+                        "There are no changes to show in this view",
+                        "この表示対象に差分はありません"
+                    ),
                 };
                 return column()
                     .debug_selector(|| "markdown-preview-message".to_owned())
@@ -32,7 +39,11 @@ impl Nekora {
             .flex_1()
             .min_h_0()
             .when(document.deleted, |s| {
-                s.child(muted("削除前の内容").px(rems(20. / 16.)).py(rems(8. / 16.)))
+                s.child(
+                    muted(tr!("Content Before Deletion", "削除前の内容"))
+                        .px(rems(20. / 16.))
+                        .py(rems(8. / 16.)),
+                )
             })
             .child(
                 list(
@@ -348,9 +359,9 @@ impl InlineText {
                             let mut alt = Self::default();
                             alt.collect(children, HighlightStyle::default(), None);
                             let label = if alt.text.is_empty() {
-                                "[画像]".to_owned()
+                                tr!("[Image]", "[画像]").to_owned()
                             } else {
-                                format!("[画像: {}]", alt.text)
+                                tr_format!("[Image: {}]", "[画像: {}]", alt.text)
                             };
                             self.append(
                                 &label,

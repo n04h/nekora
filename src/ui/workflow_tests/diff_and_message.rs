@@ -520,7 +520,7 @@ fn discarding_from_the_button_and_menu_requires_confirmation(cx: &mut TestAppCon
     ui.click("inspector-file-1-unstaged-0");
     ui.click("discard-diff-hunk-0");
     assert!(ui.cx.cx.has_pending_prompt());
-    ui.cx.cx.simulate_prompt_answer("キャンセル");
+    ui.cx.cx.simulate_prompt_answer("Cancel");
     ui.ready();
     assert_eq!(fs::read_to_string(&note).unwrap(), "after\n");
 
@@ -528,7 +528,7 @@ fn discarding_from_the_button_and_menu_requires_confirmation(cx: &mut TestAppCon
     ui.click("menu-discard-diff-hunk");
     assert!(ui.cx.cx.has_pending_prompt());
     assert_eq!(fs::read_to_string(&note).unwrap(), "after\n");
-    ui.cx.cx.simulate_prompt_answer("変更を取り消す");
+    ui.cx.cx.simulate_prompt_answer("Discard Changes");
     ui.ready();
     assert_eq!(fs::read_to_string(&note).unwrap(), "before\n");
     assert!(git(path, &["diff", "--cached"]).is_empty());
@@ -561,7 +561,7 @@ fn narrow_diff_keeps_controls_visible_and_stages_the_complete_long_line(cx: &mut
     assert!(right <= px(321.));
     for selector in [
         "back-to-graph",
-        "画像",
+        "Image",
         "Hunk",
         "Inline",
         "Split",
@@ -673,7 +673,7 @@ fn image_preview_tree_and_source_diff(cx: &mut TestAppContext) {
             .iter()
             .any(|line| line.text.contains("<svg"))
     }));
-    ui.click("画像");
+    ui.click("Image");
     assert!(ui.read(|app| {
         app.current()
             .unwrap()
@@ -710,7 +710,7 @@ fn markdown_preview_switches_between_rendered_markdown_and_source_diff(cx: &mut 
     let mut ui = Workspace::open(cx, &[path]);
     ui.click("inspector-file-1-unstaged-0");
     assert!(ui.cx.debug_bounds("apply-diff-hunk-0").is_some());
-    ui.click("プレビュー");
+    ui.click("Preview");
     assert!(ui.cx.debug_bounds("markdown-preview").is_some());
     assert!(ui.cx.debug_bounds("markdown-block-4").is_some());
     ui.click("staged");
@@ -746,7 +746,7 @@ fn markdown_preview_switches_between_rendered_markdown_and_source_diff(cx: &mut 
     ui.cx.simulate_resize(size(px(1100.), px(700.)));
     let right = ui.cx.debug_bounds("inspector-resize").unwrap().center().x;
     assert!(right <= px(321.));
-    for mode in ["プレビュー", "Hunk", "Inline", "Split"] {
+    for mode in ["Preview", "Hunk", "Inline", "Split"] {
         assert!(ui.cx.debug_bounds(mode).unwrap().right() <= right, "{mode}");
     }
 }
