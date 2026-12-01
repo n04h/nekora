@@ -6,7 +6,7 @@ mod markdown_view;
 mod repository_events;
 mod settings;
 
-use crate::i18n::{tr, tr_format};
+use crate::i18n::{LanguagePreference, tr, tr_format};
 use crate::{
     branch_tree,
     diff::{self, Mode as DiffMode},
@@ -181,7 +181,7 @@ pub struct Nekora {
     next_id: usize,
     session: Session,
     draft_save: Option<Task<()>>,
-    session_enabled: bool,
+    session_path: Option<PathBuf>,
     tx: Sender<Message>,
     focus: FocusHandle,
     search: Entity<TextInput>,
@@ -466,7 +466,8 @@ fn shorten_path(path: &std::path::Path) -> String {
 impl Nekora {
     pub fn new(
         paths: Vec<PathBuf>,
-        session_enabled: bool,
+        session: Session,
+        session_path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -494,12 +495,8 @@ impl Nekora {
             active: None,
             next_id: 1,
             draft_save: None,
-            session: if session_enabled {
-                Session::load()
-            } else {
-                Session::default()
-            },
-            session_enabled,
+            session,
+            session_path,
             tx,
             focus: cx.focus_handle(),
             search,
@@ -569,10 +566,10 @@ impl Nekora {
         let id = self.active?;
         self.tabs.iter().find(|t| t.id == id)
     }
-    fn save(&mut self, cx: &mut Context<Self>) {
-        if !self.session_enabled {
-            return;
-        }
+    fn save(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.session_path.as_deref() else {
+            return true;
+        };
         self.draft_save = None;
         self.session.tabs = self
             .tabs
@@ -580,7 +577,7 @@ impl Nekora {
             .filter(|t| t.repo.is_some())
             .map(|t| t.path.clone())
             .collect();
-        if let Err(e) = self.session.save() {
+        if let Err(e) = self.session.save_to(path) {
             self.notice = Some(Notice::new(
                 tr_format!(
                     "Could not save the session: {e}",
@@ -589,7 +586,9 @@ impl Nekora {
                 true,
                 cx,
             ));
+            return false;
         }
+        true
     }
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.git_action_menu = None;
@@ -609,7 +608,7 @@ impl Nekora {
             commit_input.update(cx, |input, _| input.set_content(draft));
         }
         cx.observe(&commit_input, move |this, input, cx| {
-            if this.session_enabled
+            if this.session_path.is_some()
                 && let Some(tab) = this.tabs.iter().find(|t| t.id == id)
             {
                 let content = input.read(cx).content.as_ref();
@@ -1059,6 +1058,19 @@ impl Nekora {
             });
         });
         cx.notify();
+    }
+
+    fn set_language(&mut self, language: LanguagePreference, cx: &mut Context<Self>) -> bool {
+        if self.session.language == language {
+            return true;
+        }
+        let previous = std::mem::replace(&mut self.session.language, language);
+        if self.save(cx) {
+            return true;
+        }
+        self.session.language = previous;
+        cx.notify();
+        false
     }
 
     fn set_font_size(&mut self, value: u8, cx: &mut Context<Self>) {

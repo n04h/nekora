@@ -1,9 +1,9 @@
 use super::{DiffMode, Nekora};
-use crate::git;
+use crate::{git, i18n::LanguagePreference, state::Session};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -40,9 +40,22 @@ struct Workspace<'a> {
 
 impl<'a> Workspace<'a> {
     fn open(cx: &'a mut TestAppContext, paths: &[&Path]) -> Self {
+        Self::open_with_session(cx, paths, None)
+    }
+
+    fn open_with_session(
+        cx: &'a mut TestAppContext,
+        paths: &[&Path],
+        session_path: Option<PathBuf>,
+    ) -> Self {
         cx.update(crate::bind_keys);
         let paths = paths.iter().map(|p| p.to_path_buf()).collect();
-        let (view, cx) = cx.add_window_view(|window, cx| Nekora::new(paths, false, window, cx));
+        let session = session_path
+            .as_deref()
+            .map(Session::load_from)
+            .unwrap_or_default();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Nekora::new(paths, session, session_path, window, cx));
         cx.simulate_resize(size(px(1440.), px(960.)));
         let mut ui = Self { view, cx };
         ui.ready();
@@ -176,6 +189,27 @@ fn settings_sidebar_home_and_repository_tabs(cx: &mut TestAppContext) {
     let resumed = ui.read(|app| app.active.unwrap());
     ui.cx.simulate_keystrokes("cmd-w");
     assert!(ui.read(|app| app.tabs.len() == 1 && !app.tabs.iter().any(|t| t.id == resumed)));
+}
+
+#[gpui::test]
+fn language_settings_save_each_preference(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let mut ui = Workspace::open_with_session(cx, &[], Some(path.clone()));
+    ui.click("open-settings");
+    let handle = ui.read(|app| app.settings_window.unwrap());
+    let mut settings = VisualTestContext::from_window(handle.into(), &ui.cx.cx);
+    settings.simulate_resize(size(px(610.), px(370.)));
+    click(&mut settings, "settings-language");
+    for (option, preference) in [
+        ("language-japanese", LanguagePreference::Japanese),
+        ("language-english", LanguagePreference::English),
+        ("language-system", LanguagePreference::System),
+    ] {
+        click(&mut settings, option);
+        assert_eq!(ui.read(|app| app.session.language), preference);
+        assert_eq!(Session::load_from(&path).language, preference);
+    }
 }
 
 mod diff_and_message;

@@ -1,3 +1,4 @@
+use crate::i18n::LanguagePreference;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -23,6 +24,8 @@ pub struct Session {
     pub appearance: Appearance,
     #[serde(default)]
     pub file_view: crate::file_tree::View,
+    #[serde(default)]
+    pub language: LanguagePreference,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -88,12 +91,12 @@ impl PanelWidths {
     }
 }
 impl Session {
-    fn path() -> Option<PathBuf> {
+    pub fn path() -> Option<PathBuf> {
         Some(dirs::data_local_dir()?.join("Nekora/session.json"))
     }
-    pub fn load() -> Self {
-        Self::path()
-            .and_then(|p| std::fs::read(p).ok())
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
             .and_then(|d| serde_json::from_slice(&d).ok())
             .unwrap_or_default()
     }
@@ -110,14 +113,7 @@ impl Session {
         );
         self.recent.truncate(20);
     }
-    pub fn save(&self) -> anyhow::Result<()> {
-        if let Some(path) = Self::path() {
-            self.save_to(&path)?;
-        }
-        Ok(())
-    }
-
-    fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
         let directory = path.parent().expect("session path has a directory");
         std::fs::create_dir_all(directory)?;
         // Each instance writes a complete snapshot before replacing the shared session.
@@ -138,12 +134,14 @@ mod tests {
         assert_eq!(session.panels.sidebar, 244.);
         assert_eq!(session.appearance.font_size(), 13);
         assert!(session.file_view == crate::file_tree::View::List);
+        assert_eq!(session.language, LanguagePreference::System);
         assert!(session.commit_drafts.is_empty());
         let repo = PathBuf::from("/tmp/日本語の作業ツリー");
         session
             .commit_drafts
             .insert(repo.clone(), "件名\n本文".into());
         session.file_view = crate::file_tree::View::Tree;
+        session.language = LanguagePreference::Japanese;
         session.appearance.font_size = 17;
         session.panels = PanelWidths {
             sidebar: 310.,
@@ -156,6 +154,7 @@ mod tests {
         assert_eq!(loaded.panels.inspector, 470.);
         assert_eq!(loaded.appearance.font_size(), 17);
         assert!(loaded.file_view == crate::file_tree::View::Tree);
+        assert_eq!(loaded.language, LanguagePreference::Japanese);
     }
 
     #[test]

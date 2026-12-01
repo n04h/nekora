@@ -8,6 +8,7 @@ fn title() -> &'static str {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Category {
     Appearance,
+    Language,
     Updates,
 }
 
@@ -15,6 +16,7 @@ impl Category {
     fn label(self) -> &'static str {
         match self {
             Self::Appearance => tr!("Appearance", "外観"),
+            Self::Language => tr!("Language", "言語"),
             Self::Updates => tr!("Updates", "アップデート"),
         }
     }
@@ -25,6 +27,7 @@ pub(super) struct SettingsWindow {
     focus: FocusHandle,
     scroll: ScrollHandle,
     category: Category,
+    language_save_failed: bool,
 }
 
 impl SettingsWindow {
@@ -56,6 +59,7 @@ impl SettingsWindow {
                         focus,
                         scroll: ScrollHandle::new(),
                         category: Category::Appearance,
+                        language_save_failed: false,
                     }
                 })
             },
@@ -65,6 +69,7 @@ impl SettingsWindow {
     fn category_button(&self, category: Category, cx: &Context<Self>) -> impl IntoElement {
         let (id, asset, size) = match category {
             Category::Appearance => ("settings-appearance", "monitor", 16.),
+            Category::Language => ("settings-language", "settings", 16.),
             Category::Updates => ("settings-updates", "refresh-cw", 20.),
         };
         button_control(id)
@@ -84,7 +89,8 @@ impl SettingsWindow {
                 // The scroll view has one direct child per section, followed by the footer.
                 match category {
                     Category::Appearance => this.scroll.scroll_to_top_of_item(0),
-                    Category::Updates => this.scroll.scroll_to_item(1),
+                    Category::Language => this.scroll.scroll_to_item(1),
+                    Category::Updates => this.scroll.scroll_to_item(2),
                 }
                 cx.notify();
             }))
@@ -177,6 +183,91 @@ impl SettingsWindow {
             .child(preview(font_size))
     }
 
+    fn language(
+        &self,
+        selected: LanguagePreference,
+        session_enabled: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use LanguagePreference::{English, Japanese, System};
+
+        let detail = if !session_enabled {
+            tr!(
+                "Language changes are unavailable when settings are disabled.",
+                "設定を保存しないセッションでは言語を変更できません。"
+            )
+        } else {
+            tr!(
+                "Language changes take effect after restarting Nekora.",
+                "言語の変更はNekoraの再起動後に反映されます。"
+            )
+        };
+        column()
+            .w_full()
+            .flex_none()
+            .gap(px(8.))
+            .pt(px(16.))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(heading(Category::Language.label(), 17.))
+            .child(
+                row().gap(px(8.)).children(
+                    [
+                        (
+                            "language-system",
+                            System,
+                            tr!("Use System Language", "システムに従う"),
+                        ),
+                        ("language-english", English, "English"),
+                        ("language-japanese", Japanese, "日本語"),
+                    ]
+                    .map(|(id, preference, label)| {
+                        let checked = preference == selected;
+                        button_control(id)
+                            .h(px(32.))
+                            .child(icon("circle-check").size(px(14.)).opacity(if checked {
+                                1.
+                            } else {
+                                0.
+                            }))
+                            .child(label)
+                            .when(checked, |button| {
+                                button
+                                    .bg(rgb(SELECT))
+                                    .text_color(rgb(MINT))
+                                    .border_color(rgb(MINT))
+                                    .focus(|style| style.border_color(rgb(TEXT)))
+                            })
+                            .when_else(
+                                session_enabled,
+                                |button| {
+                                    button.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.language_save_failed = this
+                                            .workspace
+                                            .update(cx, |workspace, cx| {
+                                                workspace.set_language(preference, cx)
+                                            })
+                                            .is_ok_and(|saved| !saved);
+                                        cx.notify();
+                                    }))
+                                },
+                                |button| button.tab_index(-1).cursor_default().opacity(0.5),
+                            )
+                    }),
+                ),
+            )
+            .child(muted(detail))
+            .when(self.language_save_failed, |section| {
+                section.child(
+                    muted(tr!(
+                        "Could not save the language setting.",
+                        "言語設定を保存できませんでした。"
+                    ))
+                    .text_color(rgb(0xff9292)),
+                )
+            })
+    }
+
     fn updates(&self, cx: &Context<Self>) -> impl IntoElement {
         #[cfg(feature = "sparkle")]
         let (enabled, detail) = (
@@ -254,17 +345,22 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (font_size, session_enabled) = self
+        let (font_size, language, session_enabled) = self
             .workspace
             .upgrade()
             .map(|workspace| {
                 let workspace = workspace.read(cx);
                 (
                     workspace.session.appearance.font_size(),
-                    workspace.session_enabled,
+                    workspace.session.language,
+                    workspace.session_path.is_some(),
                 )
             })
-            .unwrap_or((crate::state::Appearance::default().font_size(), false));
+            .unwrap_or((
+                crate::state::Appearance::default().font_size(),
+                LanguagePreference::default(),
+                false,
+            ));
 
         identified(column(), "settings-screen")
             .size_full()
@@ -321,6 +417,7 @@ impl Render for SettingsWindow {
                                     .child(tr!("Settings", "設定項目")),
                             )
                             .child(self.category_button(Category::Appearance, cx))
+                            .child(self.category_button(Category::Language, cx))
                             .child(self.category_button(Category::Updates, cx)),
                     )
                     .child(
@@ -332,6 +429,7 @@ impl Render for SettingsWindow {
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .child(self.appearance(font_size, cx))
+                            .child(self.language(language, session_enabled, cx))
                             .child(self.updates(cx))
                             .child(
                                 row()

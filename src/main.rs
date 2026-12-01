@@ -64,6 +64,13 @@ fn main() {
             paths.push(PathBuf::from(arg));
         }
     }
+    let session_path = session_enabled.then(state::Session::path).flatten();
+    let session = session_path
+        .as_deref()
+        .map(state::Session::load_from)
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    i18n::configure(session.language);
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
@@ -104,7 +111,9 @@ fn main() {
                         }),
                         ..Default::default()
                     },
-                    |window, cx| cx.new(|cx| ui::Nekora::new(paths, session_enabled, window, cx)),
+                    |window, cx| {
+                        cx.new(|cx| ui::Nekora::new(paths, session, session_path, window, cx))
+                    },
                 )
                 .expect(tr!(
                     "Could not open the window",
