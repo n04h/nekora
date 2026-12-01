@@ -31,7 +31,7 @@ lto = "thin"
 strip = true
 
 [features]
-sparkle = ["dep:cc"]
+sparkle = []
 
 [build-dependencies]
-cc = { version = "1", optional = true }
+cc = "1"

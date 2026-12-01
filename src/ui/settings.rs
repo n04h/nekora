@@ -1,6 +1,9 @@
 use super::*;
+use crate::i18n::{tr, tr_format};
 
-const TITLE: &str = "Nekoraの設定";
+fn title() -> &'static str {
+    tr!("Nekora Settings", "Nekoraの設定")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Category {
@@ -11,8 +14,8 @@ enum Category {
 impl Category {
     fn label(self) -> &'static str {
         match self {
-            Self::Appearance => "外観",
-            Self::Updates => "アップデート",
+            Self::Appearance => tr!("Appearance", "外観"),
+            Self::Updates => tr!("Updates", "アップデート"),
         }
     }
 }
@@ -38,7 +41,7 @@ impl SettingsWindow {
                 window_min_size: Some(size(px(610.), px(370.))),
                 display_id: display,
                 titlebar: Some(TitlebarOptions {
-                    title: Some(TITLE.into()),
+                    title: Some(title().into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(20.), px(16.))),
                 }),
@@ -100,7 +103,7 @@ impl SettingsWindow {
     fn appearance(&self, font_size: u8, cx: &Context<Self>) -> impl IntoElement {
         let standard = crate::state::Appearance::default().font_size();
         let value = if font_size == standard {
-            format!("{font_size} px · 標準")
+            tr_format!("{font_size} px · Default", "{font_size} px · 標準")
         } else {
             format!("{font_size} px")
         };
@@ -114,7 +117,7 @@ impl SettingsWindow {
                     .child(heading(Category::Appearance.label(), 21.))
                     .child(
                         button_control("reset-font-size")
-                            .child("標準に戻す")
+                            .child(tr!("Reset to Default", "標準に戻す"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.change_font_size(standard, cx)
                             })),
@@ -128,7 +131,7 @@ impl SettingsWindow {
                             .justify_between()
                             .text_size(px(12.))
                             .text_color(rgb(SECOND))
-                            .child("文字サイズ")
+                            .child(tr!("Text Size", "文字サイズ"))
                             .child(
                                 div()
                                     .px(px(8.))
@@ -178,10 +181,16 @@ impl SettingsWindow {
         #[cfg(feature = "sparkle")]
         let (enabled, detail) = (
             crate::updater::automatic(),
-            "Nekoraの新しいバージョンを確認",
+            tr!(
+                "Check for new versions of Nekora",
+                "Nekoraの新しいバージョンを確認"
+            ),
         );
         #[cfg(not(feature = "sparkle"))]
-        let (enabled, detail) = (false, "配布版で利用できます");
+        let (enabled, detail) = (
+            false,
+            tr!("Available in the distributed app", "配布版で利用できます"),
+        );
 
         let toggle = identified(row(), "automatic-updates")
             .w(px(54.))
@@ -231,7 +240,10 @@ impl SettingsWindow {
                                 div()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("アップデートを自動で確認"),
+                                    .child(tr!(
+                                        "Automatically Check for Updates",
+                                        "アップデートを自動で確認"
+                                    )),
                             )
                             .child(muted(detail)),
                     )
@@ -284,7 +296,7 @@ impl Render for SettingsWindow {
                     .text_size(px(14.))
                     .font_weight(FontWeight::MEDIUM)
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-                    .child(TITLE),
+                    .child(title()),
             )
             .child(
                 div()
@@ -306,7 +318,7 @@ impl Render for SettingsWindow {
                                     .text_size(px(11.))
                                     .line_height(px(16.))
                                     .text_color(rgb(MUTED))
-                                    .child("設定項目"),
+                                    .child(tr!("Settings", "設定項目")),
                             )
                             .child(self.category_button(Category::Appearance, cx))
                             .child(self.category_button(Category::Updates, cx)),
@@ -327,9 +339,15 @@ impl Render for SettingsWindow {
                                     .gap(px(6.))
                                     .child(icon("circle-check").size(px(20.)))
                                     .child(muted(if session_enabled {
-                                        "変更は自動で保存されます"
+                                        tr!(
+                                            "Changes are saved automatically",
+                                            "変更は自動で保存されます"
+                                        )
                                     } else {
-                                        "このセッションにのみ適用されます"
+                                        tr!(
+                                            "Changes apply to this session only",
+                                            "このセッションにのみ適用されます"
+                                        )
                                     })),
                             ),
                     ),
@@ -359,13 +377,13 @@ fn preview(font_size: u8) -> Div {
                 .justify_between()
                 .text_size(px(12.))
                 .text_color(rgb(SECOND))
-                .child("プレビュー")
+                .child(tr!("Preview", "プレビュー"))
                 .child(
                     row()
                         .gap(px(6.))
                         .text_size(px(11.))
                         .child(div().size(px(6.)).rounded_full().bg(rgb(MINT)))
-                        .child("即時反映"),
+                        .child(tr!("Live", "即時反映")),
                 ),
         )
         .child(
@@ -383,7 +401,10 @@ fn preview(font_size: u8) -> Div {
                 .text_size(px(size))
                 .line_height(px((size * 1.46).round()))
                 .font_weight(FontWeight::MEDIUM)
-                .child("feat: 履歴の表示を整える"),
+                .child(tr!(
+                    "feat: improve history display",
+                    "feat: 履歴の表示を整える"
+                )),
         )
         .child(
             div()

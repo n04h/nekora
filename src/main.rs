@@ -3,6 +3,7 @@ mod diff;
 mod file_tree;
 mod git;
 mod graph;
+mod i18n;
 mod image_preview;
 mod input;
 mod markdown_preview;
@@ -12,6 +13,7 @@ mod ui;
 mod updater;
 #[cfg(feature = "sparkle")]
 gpui::actions!(nekora, [CheckForUpdates]);
+use crate::i18n::tr;
 use gpui::*;
 use rust_embed::RustEmbed;
 use std::{borrow::Cow, path::PathBuf};
@@ -49,19 +51,19 @@ fn bind_keys(cx: &mut App) {
 }
 
 fn main() {
-    let mut session = true;
-    let paths: Vec<PathBuf> = std::env::args()
-        .skip(1)
-        .filter(|arg| {
-            if arg == "--no-session" {
-                session = false;
-                false
-            } else {
-                true
-            }
-        })
-        .map(PathBuf::from)
-        .collect();
+    let mut session_enabled = true;
+    let mut paths = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--no-session" {
+            session_enabled = false;
+        } else if arg == "-AppleLanguages" {
+            // macOS reads this launch preference separately from repository arguments.
+            args.next();
+        } else {
+            paths.push(PathBuf::from(arg));
+        }
+    }
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
@@ -75,12 +77,18 @@ fn main() {
             cx.set_menus(vec![Menu {
                 name: "Nekora".into(),
                 items: vec![
-                    MenuItem::action("リポジトリを開く", ui::OpenRepository),
-                    MenuItem::action("設定…", ui::OpenSettings),
+                    MenuItem::action(
+                        tr!("Open Repository", "リポジトリを開く"),
+                        ui::OpenRepository,
+                    ),
+                    MenuItem::action(tr!("Settings…", "設定…"), ui::OpenSettings),
                     #[cfg(feature = "sparkle")]
-                    MenuItem::action("アップデートを確認…", CheckForUpdates),
+                    MenuItem::action(
+                        tr!("Check for Updates…", "アップデートを確認…"),
+                        CheckForUpdates,
+                    ),
                     MenuItem::separator(),
-                    MenuItem::action("Nekoraを終了", ui::Quit),
+                    MenuItem::action(tr!("Quit Nekora", "Nekoraを終了"), ui::Quit),
                 ],
             }]);
             let bounds = Bounds::centered(None, size(px(1440.), px(960.)), cx);
@@ -96,9 +104,12 @@ fn main() {
                         }),
                         ..Default::default()
                     },
-                    |window, cx| cx.new(|cx| ui::Nekora::new(paths, session, window, cx)),
+                    |window, cx| cx.new(|cx| ui::Nekora::new(paths, session_enabled, window, cx)),
                 )
-                .expect("ウィンドウを開けませんでした");
+                .expect(tr!(
+                    "Could not open the window",
+                    "ウィンドウを開けませんでした"
+                ));
             cx.on_window_closed(move |cx| {
                 if !cx.windows().contains(&main_window.into()) {
                     cx.quit();

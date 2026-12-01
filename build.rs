@@ -1,5 +1,13 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=packaging/localization.m");
+        cc::Build::new()
+            .file("packaging/localization.m")
+            .flag("-fobjc-arc")
+            .compile("nekora_localization");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
     #[cfg(feature = "sparkle")]
     {
         let sdk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/sparkle-sdk");

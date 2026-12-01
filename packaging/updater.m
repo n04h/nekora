@@ -1,6 +1,8 @@
 #import <AppKit/AppKit.h>
 #import <Sparkle/Sparkle.h>
 
+extern bool nekora_uses_japanese(void);
+
 // All entry points run on the AppKit main thread, including Sparkle delegate calls.
 @interface NekoraUpdateDelegate : NSObject <SPUUpdaterDelegate>
 @property(nonatomic) BOOL gitBusy;
@@ -11,8 +13,13 @@
     if (!self.gitBusy) return YES;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = @"Git操作の完了後にアップデートできます";
-        alert.informativeText = @"操作が終わってから、Nekoraメニューの「アップデートを確認…」を選んでください。";
+        if (nekora_uses_japanese()) {
+            alert.messageText = @"Git操作の完了後にアップデートできます";
+            alert.informativeText = @"操作が終わってから、Nekoraメニューの「アップデートを確認…」を選んでください。";
+        } else {
+            alert.messageText = @"An update can be installed after the Git operation finishes";
+            alert.informativeText = @"When the operation finishes, choose Check for Updates… from the Nekora menu.";
+        }
         [alert runModal];
     });
     return NO;
