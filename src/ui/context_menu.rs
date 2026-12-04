@@ -2,7 +2,7 @@ use super::{
     CONTROL, GitActionMenu, LINE, MINT, Nekora, PANEL, ToolbarHint, branch_label, button, column,
     icon, muted, row, shorten_path,
 };
-use crate::git::{self, Operation};
+use crate::git::{self, BranchDeletion, Operation};
 use crate::i18n::{tr, tr_format};
 use gpui::{prelude::*, *};
 
@@ -368,11 +368,46 @@ impl Nekora {
     ) -> AnyElement {
         let Operation::DeleteBranch {
             name,
-            remote,
+            mode,
             expected_oid,
         } = op
         else {
             return div().into_any_element();
+        };
+        let (title, description, confirm_label) = match mode {
+            BranchDeletion::Local => (
+                tr!(
+                    "Delete this local branch?",
+                    "ローカルブランチを削除しますか？"
+                ),
+                tr!(
+                    "Deletes the local branch if it has been merged.",
+                    "マージ済みのローカルブランチを削除します。"
+                ),
+                tr!("Delete", "削除する"),
+            ),
+            BranchDeletion::ForceLocal => (
+                tr!(
+                    "Force delete this local branch?",
+                    "ローカルブランチを強制削除しますか？"
+                ),
+                tr!(
+                    "This deletes the local branch even if it has unmerged commits. Commits unique to this branch may become unreachable.",
+                    "未マージのコミットがあってもローカルブランチを削除します。このブランチだけにあるコミットは参照できなくなる可能性があります。"
+                ),
+                tr!("Force Delete", "強制削除する"),
+            ),
+            BranchDeletion::Remote => (
+                tr!(
+                    "Delete this remote branch?",
+                    "リモートブランチを削除しますか？"
+                ),
+                tr!(
+                    "This deletes the branch from the server for everyone using this remote. The local branch is kept.",
+                    "サーバー上のブランチを削除します。このリモートを利用する他の人にも反映されます。ローカルブランチは残ります。"
+                ),
+                tr!("Delete", "削除する"),
+            ),
         };
         let id = menu.tab_id;
         let op = op.clone();
@@ -381,33 +416,105 @@ impl Nekora {
             .iter()
             .find(|tab| tab.id == id)
             .is_some_and(|tab| !tab.busy && !tab.loading);
-        div().id("delete-branch-overlay").absolute().inset_0().occlude()
-            .flex().items_center().justify_center().bg(rgba(0x00000080))
-            .on_click(cx.listener(|this, _, window, cx| { this.git_action_menu = None; window.focus(&this.focus); cx.notify(); }))
-            .child(column().id("delete-branch-confirmation").w(px(460.)).max_w_full().max_h_full().overflow_y_scroll()
-                .p(px(24.)).gap(rems(1.)).bg(rgb(PANEL)).border_1().border_color(rgb(LINE)).rounded(px(10.)).shadow_lg().occlude()
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_size(rems(1.)).child(if *remote { tr!("Delete this remote branch?", "リモートブランチを削除しますか？") } else { tr!("Delete this local branch?", "ローカルブランチを削除しますか？") }))
-                .child(row().gap(rems(8. / 16.)).child(icon(if *remote { "cloud" } else { "git-branch" }))
-                    .child(div().min_w_0().child(name.clone())))
-                .child(muted(tr_format!("Commit {}", "コミット {}", &expected_oid[..expected_oid.len().min(7)])))
-                .child(div().child(if *remote {
-                    tr!("This deletes the branch from the server for everyone using this remote. The local branch is kept.", "サーバー上のブランチを削除します。このリモートを利用する他の人にも反映されます。ローカルブランチは残ります。")
-                } else {
-                    tr!("This deletes the local branch and keeps the remote branch. The branch must be merged and free of any worktree checkout.", "ローカルブランチを削除します。リモートブランチは残ります。未マージのブランチや、ワークツリーで使用中のブランチは削除できません。")
-                }))
-                .child(row().justify_end().gap(rems(8. / 16.))
-                    .child(button("cancel-delete-branch", tr!("Cancel", "キャンセル"), "x").on_click(cx.listener(|this, _, window, cx| {
-                        this.git_action_menu = None; window.focus(&this.focus); cx.notify();
-                    })))
-                    .child(button("confirm-delete-branch", tr!("Delete", "削除する"), "x").text_color(rgb(0xff9292))
-                        .when(!ready, |s| s.opacity(0.4).cursor_default().tab_index(-1))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            window.focus(&this.focus);
-                            if ready { this.operate(id, op.clone(), cx); }
-                        }))))
-            ).into_any_element()
+        div()
+            .id("delete-branch-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000080))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.git_action_menu = None;
+                window.focus(&this.focus);
+                cx.notify();
+            }))
+            .child(
+                column()
+                    .id("delete-branch-confirmation")
+                    .w(px(460.))
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .p(px(24.))
+                    .gap(rems(1.))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded(px(10.))
+                    .shadow_lg()
+                    .occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(rems(1.))
+                            .child(title),
+                    )
+                    .child(
+                        row()
+                            .gap(rems(8. / 16.))
+                            .child(icon(if *mode == BranchDeletion::Remote {
+                                "cloud"
+                            } else {
+                                "git-branch"
+                            }))
+                            .child(div().min_w_0().child(name.clone())),
+                    )
+                    .child(muted(tr_format!(
+                        "Commit {}",
+                        "コミット {}",
+                        &expected_oid[..expected_oid.len().min(7)]
+                    )))
+                    .child(div().child(description))
+                    .when(*mode == BranchDeletion::Local, |s| {
+                        s.child(
+                            button(
+                                "request-force-delete-branch",
+                                tr!("Review Force Delete…", "強制削除の確認へ"),
+                                "git-branch",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(Operation::DeleteBranch { mode, .. }) = this
+                                    .git_action_menu
+                                    .as_mut()
+                                    .and_then(|menu| menu.confirmation.as_mut())
+                                {
+                                    *mode = BranchDeletion::ForceLocal;
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                    })
+                    .child(
+                        row()
+                            .justify_end()
+                            .gap(rems(8. / 16.))
+                            .child(
+                                button("cancel-delete-branch", tr!("Cancel", "キャンセル"), "x")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.git_action_menu = None;
+                                        window.focus(&this.focus);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                button("confirm-delete-branch", confirm_label, "x")
+                                    .text_color(rgb(0xff9292))
+                                    .when(!ready, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.focus(&this.focus);
+                                        if ready {
+                                            this.operate(id, op.clone(), cx);
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub(super) fn git_actions(
@@ -537,7 +644,11 @@ impl Nekora {
                 let enabled = ready && !progress && !used;
                 let op = Operation::DeleteBranch {
                     name: name.clone(),
-                    remote: *remote,
+                    mode: if *remote {
+                        BranchDeletion::Remote
+                    } else {
+                        BranchDeletion::Local
+                    },
                     expected_oid: branch.oid.clone(),
                 };
                 Some(

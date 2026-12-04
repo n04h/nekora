@@ -1736,13 +1736,13 @@ fn delete_local_branch_preserves_files_and_rejects_current_unmerged_and_stale_re
     let p = d.path();
     commit(p, "base", "base\n", "base");
     let base = load(p).unwrap().head;
-    let deletion = |name: &str, oid: &str| Operation::DeleteBranch {
+    let deletion = |name: &str, oid: &str, mode| Operation::DeleteBranch {
         name: name.into(),
-        remote: false,
+        mode,
         expected_oid: oid.into(),
     };
     assert!(
-        operate(p, &deletion("main", &base))
+        operate(p, &deletion("main", &base, BranchDeletion::Local))
             .unwrap_err()
             .to_string()
             .contains("checked out in a worktree")
@@ -1752,7 +1752,7 @@ fn delete_local_branch_preserves_files_and_rejects_current_unmerged_and_stale_re
     operate(p, &Operation::Stage("base".into())).unwrap();
     std::fs::write(p.join("base"), "working\n").unwrap();
     let index = text(p, &["write-tree"]).unwrap();
-    operate(p, &deletion("merged", &base)).unwrap();
+    operate(p, &deletion("merged", &base, BranchDeletion::Local)).unwrap();
     assert!(resolve_commit(p, "refs/heads/merged").is_err());
     assert_eq!(text(p, &["write-tree"]).unwrap(), index);
     assert_eq!(
@@ -1776,19 +1776,27 @@ fn delete_local_branch_preserves_files_and_rejects_current_unmerged_and_stale_re
     let feature = load(p).unwrap().head;
     operate(p, &Operation::Checkout("main".into())).unwrap();
     assert!(
-        operate(p, &deletion("unmerged", &base))
+        operate(p, &deletion("unmerged", &base, BranchDeletion::Local))
             .unwrap_err()
             .to_string()
             .contains("The branch moved")
     );
     assert!(
-        operate(p, &deletion("unmerged", &feature))
+        operate(p, &deletion("unmerged", &feature, BranchDeletion::Local))
             .unwrap_err()
             .to_string()
             .contains("unmerged commits")
     );
     assert_eq!(resolve_commit(p, "refs/heads/unmerged").unwrap(), feature);
-    assert!(operate(p, &deletion("--help", &base)).is_err());
+    assert!(operate(p, &deletion("--help", &base, BranchDeletion::Local)).is_err());
+    assert!(operate(p, &deletion("unmerged", &base, BranchDeletion::ForceLocal)).is_err());
+    assert_eq!(resolve_commit(p, "refs/heads/unmerged").unwrap(), feature);
+    operate(
+        p,
+        &deletion("unmerged", &feature, BranchDeletion::ForceLocal),
+    )
+    .unwrap();
+    assert!(resolve_commit(p, "refs/heads/unmerged").is_err());
 }
 
 #[test]
@@ -1811,7 +1819,7 @@ fn delete_local_branch_rejects_other_worktree() {
     .unwrap();
     let op = Operation::DeleteBranch {
         name: "other".into(),
-        remote: false,
+        mode: BranchDeletion::ForceLocal,
         expected_oid: oid.clone(),
     };
     assert!(
@@ -1834,7 +1842,7 @@ fn delete_remote_branch_deletes_server_ref_and_retains_local_branch() {
         p,
         &Operation::DeleteBranch {
             name: "origin/feature/ui".into(),
-            remote: true,
+            mode: BranchDeletion::Remote,
             expected_oid: oid.clone(),
         },
     )
@@ -1856,7 +1864,7 @@ fn delete_remote_branch_lease_rejects_new_server_commit() {
     let latest = load(seed.path()).unwrap().head;
     let op = Operation::DeleteBranch {
         name: "origin/feature/ui".into(),
-        remote: true,
+        mode: BranchDeletion::Remote,
         expected_oid: old.clone(),
     };
     assert!(operate(p, &op).is_err());
@@ -1986,7 +1994,7 @@ fn worktree_detach_releases_branch_and_preserves_index_and_working_files() {
         p,
         &Operation::DeleteBranch {
             name: "feature".into(),
-            remote: false,
+            mode: BranchDeletion::Local,
             expected_oid: target.head,
         },
     )

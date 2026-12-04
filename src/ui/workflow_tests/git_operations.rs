@@ -107,6 +107,35 @@ fn branch_tree_cherry_pick_checkout_and_delete(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn unmerged_local_branch_requires_explicit_force_confirmation(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["switch", "-c", "topic"]);
+    git(path, &["commit", "--allow-empty", "-m", "topic only"]);
+    let tip = git(path, &["rev-parse", "topic"]);
+    git(path, &["switch", "main"]);
+    let mut ui = Workspace::open(cx, &[path]);
+
+    ui.context_menu("branch-tree-1-false-topic");
+    ui.click("delete-branch-false-topic");
+    ui.click("confirm-delete-branch");
+    assert_eq!(git(path, &["rev-parse", "topic"]), tip);
+
+    ui.context_menu("branch-tree-1-false-topic");
+    ui.click("delete-branch-false-topic");
+    ui.click("request-force-delete-branch");
+    ui.click("cancel-delete-branch");
+    assert_eq!(git(path, &["rev-parse", "topic"]), tip);
+
+    ui.context_menu("branch-tree-1-false-topic");
+    ui.click("delete-branch-false-topic");
+    ui.click("request-force-delete-branch");
+    assert_eq!(git(path, &["rev-parse", "topic"]), tip);
+    ui.click("confirm-delete-branch");
+    assert_eq!(git(path, &["branch", "--list", "topic"]), "");
+}
+
+#[gpui::test]
 fn worktree_open_lock_detach_and_remove(cx: &mut TestAppContext) {
     let dir = repository();
     let parent = tempfile::tempdir().unwrap();
@@ -239,6 +268,7 @@ fn remote_branch_update_and_confirmed_deletion_preserve_local_branch(cx: &mut Te
     );
     ui.context_menu("branch-tree-1-true-origin/topic");
     ui.click("delete-branch-true-origin/topic");
+    assert!(ui.cx.debug_bounds("request-force-delete-branch").is_none());
     assert!(!git(remote.path(), &["branch", "--list", "topic"]).is_empty());
     ui.click("confirm-delete-branch");
     assert_eq!(git(remote.path(), &["branch", "--list", "topic"]), "");

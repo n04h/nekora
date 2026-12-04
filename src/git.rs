@@ -1781,6 +1781,13 @@ pub enum WorktreeAction {
     Remove,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchDeletion {
+    Local,
+    ForceLocal,
+    Remote,
+}
+
 #[derive(Clone, Debug)]
 pub enum Operation {
     Fetch,
@@ -1791,7 +1798,7 @@ pub enum Operation {
     UpdateLocalFromRemote(String),
     DeleteBranch {
         name: String,
-        remote: bool,
+        mode: BranchDeletion,
         expected_oid: String,
     },
     Worktree {
@@ -1866,9 +1873,9 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
         Operation::UpdateLocalFromRemote(name) => checkout_remote(path, name, true),
         Operation::DeleteBranch {
             name,
-            remote,
+            mode,
             expected_oid,
-        } => delete_branch(path, name, *remote, expected_oid),
+        } => delete_branch(path, name, *mode, expected_oid),
         Operation::Worktree { target, action } => operate_worktree(path, target, action),
         Operation::CheckoutCommit(oid) => {
             let oid = resolve_commit(path, oid)?;
@@ -2250,7 +2257,13 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
     }
 }
 
-fn delete_branch(path: &Path, name: &str, remote: bool, expected_oid: &str) -> Result<String> {
+fn delete_branch(
+    path: &Path,
+    name: &str,
+    mode: BranchDeletion,
+    expected_oid: &str,
+) -> Result<String> {
+    let remote = mode == BranchDeletion::Remote;
     let reference = format!("refs/{}/{name}", if remote { "remotes" } else { "heads" });
     text(path, &["check-ref-format", &reference])?;
     if resolve_commit(path, &reference)? != expected_oid {
@@ -2302,10 +2315,14 @@ fn delete_branch(path: &Path, name: &str, remote: bool, expected_oid: &str) -> R
                 "使用中のブランチは削除できません。別のブランチへ切り替えてください（他のワークツリーも含みます）"
             ));
         }
-        text(path, &["branch", "-d", "--", name]).context(tr!(
-            "Could not delete the branch. Merge any unmerged commits first.",
-            "ブランチを削除できませんでした。未マージのコミットがある場合は、先に統合してください"
-        ))?;
+        if mode == BranchDeletion::ForceLocal {
+            text(path, &["branch", "-D", "--", name])?;
+        } else {
+            text(path, &["branch", "-d", "--", name]).with_context(|| tr!(
+                "Could not delete the branch. To discard unmerged commits, choose Force Delete in the deletion dialog.",
+                "ブランチを削除できませんでした。未マージのコミットが不要な場合は、削除ダイアログで「強制削除の確認へ」を選んでください。"
+            ))?;
+        }
         Ok(tr_format!(
             "Deleted local branch {name}",
             "ローカルブランチ {name} を削除しました"
