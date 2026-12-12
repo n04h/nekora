@@ -158,6 +158,12 @@ impl Nekora {
                 ) {
                     // Annotated tags resolve to their commit, not the tag object.
                     let oid = detail.commit.oid.clone();
+                    if let Some(menu) = &mut self.git_action_menu
+                        && menu.tab_id == id
+                        && matches!(&tab.selection, Some(Selection::Commit(selected)) if selected == &menu.oid)
+                    {
+                        menu.oid = oid.clone();
+                    }
                     tab.selection = Some(if matches!(tab.selection, Some(Selection::Stash(_))) {
                         Selection::Stash(oid.clone())
                     } else {
@@ -364,7 +370,7 @@ impl Nekora {
                             tab.undo = Some(record.clone());
                             tab.selection = None;
                         }
-                        Operation::Commit(_) => {
+                        Operation::Commit { .. } => {
                             tab.undo = edit;
                             tab.redo = None;
                         }
@@ -400,7 +406,7 @@ impl Nekora {
                             cx,
                         ));
                     }
-                    if let Operation::Commit(message) = &op {
+                    if let Operation::Commit { message, .. } = &op {
                         tab.commit_input.update(cx, |input, cx| {
                             if input.content.as_ref() == message {
                                 input.reset();
@@ -413,7 +419,7 @@ impl Nekora {
                     }
                     if matches!(
                         op,
-                        Operation::Commit(_)
+                        Operation::Commit { .. }
                             | Operation::AmendMessage { .. }
                             | Operation::Rebase { .. }
                             | Operation::ContinueRebase

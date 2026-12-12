@@ -887,7 +887,7 @@ impl Nekora {
                 && matches!(request, DetailRequest::Reload { .. })
                 && let Some(repo) = &tab.repo
             {
-                let detail = Detail::working(repo.changes.clone());
+                let detail = Detail::working(repo.changes.clone(), repo.staged_snapshot.clone());
                 self.detail_loaded(id, generation, Ok(detail), cx);
                 cx.notify();
                 return;
@@ -2247,6 +2247,7 @@ impl Nekora {
             && !detail.files.iter().any(|f| f.conflicted())
             && !tab.commit_input.read(cx).content.trim().is_empty();
         let input = tab.commit_input.clone();
+        let expected = detail.staged_snapshot.clone();
         column()
             .w(px(width))
             .flex_none()
@@ -2316,7 +2317,10 @@ impl Nekora {
                             if can_commit {
                                 this.operate(
                                     id,
-                                    Operation::Commit(input.read(cx).content.to_string()),
+                                    Operation::Commit {
+                                        message: input.read(cx).content.to_string(),
+                                        expected: expected.clone(),
+                                    },
                                     cx,
                                 );
                             }

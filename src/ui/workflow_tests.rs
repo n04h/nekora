@@ -135,7 +135,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 #[gpui::test]
 fn restored_tabs_wait_for_trust_before_starting_git(cx: &mut TestAppContext) {
     let dir = repository();
-    let session = Session {
+    let mut session = Session {
         tabs: vec![dir.path().to_owned()],
         ..Default::default()
     };
@@ -241,6 +241,102 @@ fn language_settings_save_each_preference(cx: &mut TestAppContext) {
 
 mod diff_and_message;
 mod git_operations;
+
+#[gpui::test]
+fn followup_tag_on_head_disables_cherry_pick(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["tag", "-a", "v1", "-m", "release"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.context_menu("tag-0");
+    ui.click("git-action-1");
+    assert!(!path.join(".git/CHERRY_PICK_HEAD").exists());
+    assert!(ui.read(|app| app.git_action_menu.is_some()));
+}
+
+#[gpui::test]
+fn followup_tag_on_merge_disables_cherry_pick(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["switch", "-c", "topic"]);
+    git(path, &["commit", "--allow-empty", "-m", "feature"]);
+    git(path, &["switch", "main"]);
+    git(path, &["merge", "--no-ff", "topic", "-m", "merge topic"]);
+    git(path, &["tag", "-a", "v1", "-m", "release"]);
+    git(path, &["commit", "--allow-empty", "-m", "next"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.context_menu("tag-0");
+    ui.click("git-action-1");
+    assert!(ui.read(|app| app.git_action_menu.is_some()));
+}
+
+#[gpui::test]
+fn annotated_tag_on_a_normal_commit_allows_cherry_pick(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["switch", "-c", "topic"]);
+    fs::write(path.join("note.txt"), "from topic\n").unwrap();
+    git(path, &["commit", "-am", "topic edit"]);
+    git(path, &["tag", "-a", "v1", "-m", "release"]);
+    git(path, &["switch", "main"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.context_menu("tag-0");
+    ui.click("git-action-1");
+    assert_eq!(git(path, &["branch", "--show-current"]), "main");
+    assert_eq!(git(path, &["show", "HEAD:note.txt"]), "from topic");
+}
+
+#[gpui::test]
+fn followup_tag_named_like_current_branch_keeps_local_name(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["config", "core.warnAmbiguousRefs", "true"]);
+    git(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(path, &["tag", "main"]);
+    let ui = Workspace::open(cx, &[path]);
+    ui.read(|app| {
+        let repo = app.current().unwrap().repo.as_ref().unwrap();
+        assert_eq!(repo.branch, "main");
+        assert!(
+            repo.branches
+                .iter()
+                .any(|b| !b.remote && b.name == repo.branch && b.oid == repo.head)
+        );
+    });
+}
+
+#[gpui::test]
+fn followup_external_restage_cancels_commit_and_keeps_draft(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let head = git(path, &["rev-parse", "HEAD"]);
+    fs::write(path.join("note.txt"), "reviewed\n").unwrap();
+    git(path, &["add", "note.txt"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("commit-draft-scroll");
+    ui.cx.simulate_input("reviewed change");
+    // Same path, status and line counts, but different staged bytes.
+    fs::write(path.join("note.txt"), "external\n").unwrap();
+    git(path, &["add", "note.txt"]);
+    ui.click("commit-staged");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(path, &["show", ":note.txt"]), "external");
+    ui.cx.cx.read(|cx| {
+        let tab = ui.view.read(cx).current().unwrap();
+        assert_eq!(
+            tab.commit_input.read(cx).content.as_ref(),
+            "reviewed change"
+        );
+    });
+    // After the refresh, allow a deliberate retry. Unstaged edits must stay out.
+    fs::write(path.join("note.txt"), "unstaged\n").unwrap();
+    ui.click("commit-staged");
+    assert_eq!(git(path, &["show", "HEAD:note.txt"]), "external");
+    assert_eq!(
+        fs::read_to_string(path.join("note.txt")).unwrap(),
+        "unstaged\n"
+    );
+}
 
 #[gpui::test]
 fn graph_fits_all_initially_visible_lanes_and_keeps_its_width_on_scroll(cx: &mut TestAppContext) {

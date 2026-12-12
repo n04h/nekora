@@ -13,6 +13,26 @@ fn fixture() -> tempfile::TempDir {
 }
 
 #[test]
+fn followup_stalled_fetch_times_out_and_releases_the_worker() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = fixture();
+    let path = repo.path();
+    let helper = path.join("stalled-upload-pack");
+    std::fs::write(&helper, "#!/bin/sh\nsleep 10\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start = Instant::now();
+    let error = remote_output(
+        path,
+        &["fetch", "--upload-pack=./stalled-upload-pack", "."],
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    run(path, &["status", "--short"]).unwrap();
+}
+
+#[test]
 fn working_changes_keep_staged_and_unstaged_line_counts_separate() {
     let d = fixture();
     let p = d.path();
@@ -272,10 +292,17 @@ fn markdown_preview_reads_each_selected_snapshot_and_deleted_version() {
         false,
     );
 }
+fn commit_op(path: &Path, message: &str) -> Operation {
+    Operation::Commit {
+        message: message.into(),
+        expected: staged_snapshot(path).unwrap(),
+    }
+}
+
 fn commit(path: &Path, file: &str, content: &str, message: &str) {
     std::fs::write(path.join(file), content).unwrap();
     operate(path, &Operation::Stage(file.into())).unwrap();
-    operate(path, &Operation::Commit(message.into())).unwrap();
+    operate(path, &commit_op(path, message)).unwrap();
 }
 
 fn apply_test_hunk(path: &Path, name: &str, staged: bool, index: usize) {
@@ -1063,7 +1090,7 @@ fn initial_commit_and_deletion_support_staging_without_touching_worktree() {
     operate(p, &Operation::Unstage("a".into())).unwrap();
     assert_eq!(status(p).unwrap()[0].status, "??");
     apply_test_hunk(p, "a", false, 0);
-    operate(p, &Operation::Commit("最初のコミット\n\n本文".into())).unwrap();
+    operate(p, &commit_op(p, "最初のコミット\n\n本文")).unwrap();
     assert_eq!(
         text(p, &["show", "-s", "--format=%B", "HEAD"]).unwrap(),
         "最初のコミット\n\n本文"
@@ -1092,7 +1119,7 @@ fn commit_uses_only_staged_content_and_binary_files_use_whole_file_actions() {
         .unwrap();
     assert!(hunk_patch(p, &file, false).unwrap().hunks.is_empty());
     operate(p, &Operation::Stage("binary".into())).unwrap();
-    operate(p, &Operation::Commit("staged only".into())).unwrap();
+    operate(p, &commit_op(p, "staged only")).unwrap();
     assert_eq!(run(p, &["show", "HEAD:a"]).unwrap(), b"staged\n");
     assert_eq!(std::fs::read(p.join("a")).unwrap(), b"working\n");
     assert_eq!(run(p, &["show", "HEAD:binary"]).unwrap(), [0, 1, 255]);
@@ -1419,6 +1446,18 @@ fn ssh_signatures_report_verification_trust_failures_and_tampering() {
         SignatureStatus::Verified
     );
 }
+#[test]
+fn cherry_pick_rechecks_head_after_the_menu_opens() {
+    let repo = fixture();
+    let p = repo.path();
+    commit(p, "file", "one", "first");
+    let target = resolve_commit(p, "HEAD").unwrap();
+    let op = Operation::CherryPick(target.clone());
+    assert!(operate(p, &op).is_err());
+    assert_eq!(resolve_commit(p, "HEAD").unwrap(), target);
+    assert!(!cherry_pick_in_progress(p));
+}
+
 #[test]
 fn cherry_pick_applies_a_selected_commit_without_switching_branch() {
     let d = fixture();
@@ -2311,7 +2350,7 @@ fn undo_redo_preserves_staged_and_unstaged_content() {
     let before = text(p, &["rev-parse", "HEAD"]).unwrap();
     std::fs::write(p.join("a"), "committed\n").unwrap();
     operate(p, &Operation::Stage("a".into())).unwrap();
-    let (_, edit) = operate_recorded(p, &Operation::Commit("next".into())).unwrap();
+    let (_, edit) = operate_recorded(p, &commit_op(p, "next")).unwrap();
     let edit = edit.unwrap();
     std::fs::write(p.join("a"), "unfinished\n").unwrap();
     std::fs::write(p.join("untracked"), "keep me").unwrap();
@@ -2343,7 +2382,7 @@ fn undo_rejects_external_branch_index_and_head_changes() {
     commit(p, "a", "base\n", "base");
     std::fs::write(p.join("a"), "next\n").unwrap();
     operate(p, &Operation::Stage("a".into())).unwrap();
-    let (_, edit) = operate_recorded(p, &Operation::Commit("next".into())).unwrap();
+    let (_, edit) = operate_recorded(p, &commit_op(p, "next")).unwrap();
     let edit = edit.unwrap();
     run(p, &["switch", "-c", "other"]).unwrap();
     assert!(operate(p, &Operation::Undo(edit.clone())).is_err());
@@ -2352,7 +2391,7 @@ fn undo_rejects_external_branch_index_and_head_changes() {
     operate(p, &Operation::Stage("a".into())).unwrap();
     assert!(operate(p, &Operation::Undo(edit.clone())).is_err());
     assert_eq!(text(p, &["show", ":a"]).unwrap(), "external staged change");
-    operate(p, &Operation::Commit("external".into())).unwrap();
+    operate(p, &commit_op(p, "external")).unwrap();
     let head = text(p, &["rev-parse", "HEAD"]).unwrap();
     assert!(operate(p, &Operation::Undo(edit)).is_err());
     assert_eq!(text(p, &["rev-parse", "HEAD"]).unwrap(), head);
@@ -2631,7 +2670,7 @@ fn literal_paths_staging_and_rename() {
     assert!(status(p).unwrap()[0].unstaged);
     assert!(!p.join("danger").exists());
     operate(p, &Operation::Stage(name.into())).unwrap();
-    operate(p, &Operation::Commit("update".into())).unwrap();
+    operate(p, &commit_op(p, "update")).unwrap();
     run(p, &["mv", "--", name, "renamed.txt"]).unwrap();
     let f = status(p).unwrap().remove(0);
     assert_eq!(f.path, "renamed.txt");

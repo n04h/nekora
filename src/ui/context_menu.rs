@@ -603,12 +603,13 @@ impl Nekora {
             .history_search
             .as_ref()
             .map_or(&[][..], |search| search.commits());
-        let merge = repo
+        let commit = repo
             .commits
             .iter()
             .chain(search_results)
-            .find(|c| c.oid == menu.oid)
-            .is_some_and(|c| c.parents.len() > 1);
+            .chain(tab.detail.iter().map(|d| &d.commit))
+            .find(|c| c.oid == menu.oid);
+        let merge = commit.is_some_and(|c| c.parents.len() > 1);
         let show_in_graph = !self.query.is_empty();
         let (checkout_label, checkout, current) = match &menu.branch {
             Some((name, true)) => (
@@ -651,7 +652,7 @@ impl Nekora {
                 },
                 "copy",
                 Operation::CherryPick(menu.oid.clone()),
-                ready && !progress && !merge && menu.oid != repo.head,
+                ready && !progress && commit.is_some() && !merge && menu.oid != repo.head,
             ),
         ];
         if let Some((name, true)) = &menu.branch {

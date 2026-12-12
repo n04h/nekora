@@ -13,6 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -186,6 +187,7 @@ pub struct Repository {
     pub stashes: Vec<Stash>,
     pub worktrees: Vec<Worktree>,
     pub changes: Arc<[FileChange]>,
+    pub staged_snapshot: Arc<[u8]>,
     pub remotes: Vec<String>,
     pub cherry_pick_in_progress: bool,
     pub rebase_in_progress: bool,
@@ -219,15 +221,17 @@ pub enum Selection {
 pub struct Detail {
     pub commit: Commit,
     pub files: Arc<[FileChange]>,
+    pub staged_snapshot: Arc<[u8]>,
     pub signature: Option<CommitSignature>,
     pub message: String,
 }
 
 impl Detail {
-    pub fn working(files: Arc<[FileChange]>) -> Self {
+    pub fn working(files: Arc<[FileChange]>, staged_snapshot: Arc<[u8]>) -> Self {
         Self {
             commit: Commit::default(),
             files,
+            staged_snapshot,
             signature: None,
             message: String::new(),
         }
@@ -389,10 +393,60 @@ fn command(path: &Path, args: &[&str]) -> Command {
     c
 }
 pub fn run(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    if matches!(args.first(), Some(&"fetch" | &"pull" | &"push")) {
+        return remote_output(path, args, Duration::from_secs(300));
+    }
     let output = command(path, args)
         .output()
         .context(tr!("Could not start Git", "Gitを起動できませんでした"))?;
     checked_stdout(output)
+}
+
+fn remote_output(path: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    use std::os::unix::process::CommandExt;
+
+    // Helpers (including SSH) can inherit Git's pipes. Keep the output off
+    // pipes so neither a full buffer nor a stuck helper can block the deadline.
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = command(path, args)
+        .process_group(0)
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()
+        .context(tr!("Could not start Git", "Gitを起動できませんでした"))?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let output = if status.success() {
+                &mut stdout
+            } else {
+                &mut stderr
+            };
+            output.rewind()?;
+            let mut data = Vec::new();
+            output.read_to_end(&mut data)?;
+            if !status.success() {
+                bail!("{}", String::from_utf8_lossy(&data).trim());
+            }
+            return Ok(data);
+        }
+        if start.elapsed() >= timeout {
+            let group = Pid::from_child(&child);
+            let _ = kill_process_group(group, Signal::TERM);
+            // Keep the group leader unreaped until the final signal to avoid PID reuse.
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = kill_process_group(group, Signal::KILL);
+            let _ = child.kill();
+            child.wait()?;
+            bail!(tr!(
+                "Git timed out. Check the local and remote state before retrying.",
+                "Git操作がタイムアウトしました。再試行前にローカルとリモートの状態を確認してください。"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn checked_stdout(output: Output) -> Result<Vec<u8>> {
@@ -814,11 +868,17 @@ pub fn load(path: &Path) -> Result<Repository> {
     load_with_history(path, 0..HISTORY_PAGE_SIZE)
 }
 
+fn current_branch(path: &Path) -> String {
+    // --short can return "heads/main" when a tag is also named "main".
+    text(path, &["symbolic-ref", "-q", "HEAD"])
+        .map(|name| name.strip_prefix("refs/heads/").unwrap_or(&name).to_owned())
+        .unwrap_or_else(|_| "detached HEAD".into())
+}
+
 pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository> {
     let range = range.start..range.end.max(range.start + HISTORY_PAGE_SIZE);
     let path = git_path(path, &["rev-parse", "--show-toplevel"])?;
-    let branch = text(&path, &["symbolic-ref", "--short", "HEAD"])
-        .unwrap_or_else(|_| "detached HEAD".into());
+    let branch = current_branch(&path);
     let head = text(&path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
     let stashes = stashes(&path)?;
     let worktrees = worktrees(&path)?;
@@ -860,7 +920,7 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
             }
         }
     }
-    let changes = working_changes(&path)?;
+    let (changes, staged_snapshot) = working_changes(&path)?;
     // A dirty checkout may be older than the latest 500 commits on other refs.
     // Keep its actual HEAD available so the WIP node can connect to it.
     let history = if !changes.is_empty()
@@ -894,6 +954,7 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
         stashes,
         worktrees,
         changes: changes.into(),
+        staged_snapshot,
         remotes,
         cherry_pick_in_progress,
         rebase_in_progress,
@@ -936,7 +997,37 @@ pub fn status(path: &Path) -> Result<Vec<FileChange>> {
     status_paths(path, &[])
 }
 
-fn working_changes(path: &Path) -> Result<Vec<FileChange>> {
+// Compare full object IDs, modes and NUL-delimited names, not diff statistics.
+fn staged_snapshot(path: &Path) -> Result<Arc<[u8]>> {
+    Ok(run(
+        path,
+        &[
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--no-ext-diff",
+            "-z",
+            "--",
+        ],
+    )?
+    .into())
+}
+
+fn check_staged_snapshot(path: &Path, expected: &[u8]) -> Result<()> {
+    if staged_snapshot(path)?.as_ref() != expected {
+        bail!(tr!(
+            "The index has changed. Review the staged files again before committing.",
+            "ステージ内容が変わりました。再確認してからコミットしてください。"
+        ));
+    }
+    Ok(())
+}
+
+fn working_changes(path: &Path) -> Result<(Vec<FileChange>, Arc<[u8]>)> {
+    let snapshot = staged_snapshot(path)?;
     let mut files = status(path)?;
     for staged in [true, false] {
         let side = usize::from(!staged);
@@ -993,7 +1084,10 @@ fn working_changes(path: &Path) -> Result<Vec<FileChange>> {
                 untracked_stats(&path.join(&file.path), overrides.get(&file.path).copied());
         }
     }
-    Ok(files)
+    if files.iter().any(|f| f.staged) {
+        check_staged_snapshot(path, &snapshot)?;
+    }
+    Ok((files, snapshot))
 }
 
 fn untracked_binary_overrides(path: &Path, files: &[FileChange]) -> Result<HashMap<String, bool>> {
@@ -1192,7 +1286,8 @@ fn numstat(path: &Path, options: &[&str]) -> Result<Vec<Numstat>> {
 
 pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
     if *selection == Selection::Working {
-        return Ok(Detail::working(working_changes(path)?.into()));
+        let (files, snapshot) = working_changes(path)?;
+        return Ok(Detail::working(files.into(), snapshot));
     }
     let oid = match selection {
         Selection::Commit(s) | Selection::Stash(s) => s,
@@ -1259,6 +1354,7 @@ pub fn detail(path: &Path, selection: &Selection) -> Result<Detail> {
     Ok(Detail {
         commit,
         files: files.into(),
+        staged_snapshot: Arc::default(),
         signature,
         message,
     })
@@ -1719,7 +1815,7 @@ pub struct CommitEdit {
 }
 
 pub fn operate_recorded(path: &Path, op: &Operation) -> Result<(String, Option<CommitEdit>)> {
-    let before = if matches!(op, Operation::Commit(_)) {
+    let before = if matches!(op, Operation::Commit { .. }) {
         text(path, &["rev-parse", "--verify", "HEAD"]).ok()
     } else {
         None
@@ -1853,7 +1949,10 @@ pub enum Operation {
         expected: String,
         index: usize,
     },
-    Commit(String),
+    Commit {
+        message: String,
+        expected: Arc<[u8]>,
+    },
     AmendMessage {
         expected_head: String,
         expected_branch: String,
@@ -1899,6 +1998,12 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
         }
         Operation::CherryPick(oid) => {
             let oid = resolve_commit(path, oid)?;
+            if resolve_commit(path, "HEAD").is_ok_and(|head| head == oid) {
+                bail!(tr!(
+                    "Cannot cherry-pick HEAD onto itself",
+                    "現在のHEAD自身はチェリーピックできません"
+                ));
+            }
             let parents = text(path, &["show", "-s", "--format=%P", &oid])?;
             if parents.split_whitespace().count() > 1 {
                 bail!(tr!(
@@ -2035,13 +2140,14 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
             expected,
             HunkSelection::Hunk(*index),
         ),
-        Operation::Commit(message) => {
+        Operation::Commit { message, expected } => {
             if message.trim().is_empty() {
                 bail!(tr!(
                     "Enter a commit message",
                     "コミットメッセージを入力してください"
                 ));
             }
+            check_staged_snapshot(path, expected)?;
             text(path, &["commit", "-m", message])
         }
         Operation::AmendMessage {
@@ -2536,8 +2642,7 @@ fn amend_message(
             "コミットメッセージの件名を入力してください"
         ));
     }
-    let branch =
-        text(path, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_else(|_| "detached HEAD".into());
+    let branch = current_branch(path);
     if text(path, &["rev-parse", "HEAD"])? != expected_head || branch != expected_branch {
         bail!(tr!(
             "HEAD or the branch changed. Refresh and edit the message again.",

@@ -16,6 +16,7 @@ resvg = { version = "0.45", default-features = false, features = ["text", "syste
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rust-embed = { version = "8", features = ["debug-embed"] }
+rustix = { version = "1", features = ["process"] }
 unicode-segmentation = "1"
 tempfile = "3"
 pulldown-cmark = { version = "0.13", default-features = false }
