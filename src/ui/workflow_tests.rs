@@ -243,6 +243,43 @@ mod diff_and_message;
 mod git_operations;
 
 #[gpui::test]
+fn graph_fits_all_initially_visible_lanes_and_keeps_its_width_on_scroll(cx: &mut TestAppContext) {
+    use crate::graph::{LANE_ORIGIN, LANE_SPACING};
+
+    let dir = repository();
+    let path = dir.path();
+    // Every tip adds one lane until they all join at the common parent below the fold.
+    for index in 0..40 {
+        let name = format!("topic-{index}");
+        let tip = git(
+            path,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", &name],
+        );
+        git(path, &["branch", &name, &tip]);
+    }
+    let mut ui = Workspace::open(cx, &[path]);
+    let rail = ui.cx.debug_bounds("history-vertical-scrollbar-1").unwrap();
+    let row = ui.cx.debug_bounds("commit-0").unwrap();
+    let visible = (rail.size.height / row.size.height).ceil();
+    assert!(visible < 40.);
+    let expected = LANE_ORIGIN + (visible - 1.) * LANE_SPACING + 24.;
+    ui.read(|app| {
+        let tab = app.current().unwrap();
+        assert_eq!(tab.graph_column_width, Some(expected));
+    });
+    ui.cx.simulate_click(
+        gpui::point(rail.center().x, rail.bottom() - px(2.)),
+        Modifiers::default(),
+    );
+    ui.ready();
+    ui.read(|app| {
+        let tab = app.current().unwrap();
+        assert!(tab.history_scroll.0.borrow().base_handle.offset().y < px(0.));
+        assert_eq!(tab.graph_column_width, Some(expected));
+    });
+}
+
+#[gpui::test]
 fn resize_panels_and_scroll_history(cx: &mut TestAppContext) {
     use gpui::point;
     let dir = repository();

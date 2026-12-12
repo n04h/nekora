@@ -117,10 +117,10 @@ impl HistoryGraph {
     }
 }
 
-fn initial_graph_width(lanes: usize, viewport: f32) -> f32 {
-    let needed = graph::LANE_ORIGIN + lanes.saturating_sub(1) as f32 * graph::LANE_SPACING + 24.;
-    // Reserve at least 45% of the initial viewport for commit messages.
-    needed.clamp(GRAPH_MIN_WIDTH, (viewport * 0.55).max(GRAPH_MIN_WIDTH))
+fn graph_width_for_lanes(lanes: usize) -> f32 {
+    // The shared horizontal scrollbar handles graphs wider than the viewport.
+    (graph::LANE_ORIGIN + lanes.saturating_sub(1) as f32 * graph::LANE_SPACING + 24.)
+        .max(GRAPH_MIN_WIDTH)
 }
 fn history_message_width(commits: &[git::Commit], width: f32, window: &Window) -> f32 {
     commits.iter().fold(width, |width, commit| {
@@ -524,12 +524,8 @@ impl Nekora {
             return;
         }
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-            let full_width = graph::LANE_ORIGIN
-                + tab.graph.max_lanes.saturating_sub(1) as f32 * graph::LANE_SPACING
-                + 24.;
-            let max_width = full_width
-                .max(f32::from(tab.history_x.bounds().size.width) - 160.)
-                .max(GRAPH_MIN_WIDTH);
+            let max_width = graph_width_for_lanes(tab.graph.max_lanes)
+                .max(f32::from(tab.history_x.bounds().size.width) - 160.);
             tab.graph_column_width = Some(
                 (start_width + f32::from(event.position.x) - start_x)
                     .clamp(GRAPH_MIN_WIDTH, max_width),
@@ -1252,10 +1248,7 @@ impl Nekora {
                                                 .map(|i| tab.graph.rows[i].width)
                                                 .max()
                                                 .unwrap_or(1);
-                                            let width = initial_graph_width(
-                                                lanes,
-                                                f32::from(tab.history_x.bounds().size.width),
-                                            );
+                                            let width = graph_width_for_lanes(lanes);
                                             cx.defer_in(window, move |this, _, cx| {
                                                 if let Some(tab) =
                                                     this.tabs.iter_mut().find(|t| t.id == tab_id)
