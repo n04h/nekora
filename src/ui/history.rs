@@ -624,7 +624,11 @@ impl Nekora {
             && name == repo.branch
             && oid == repo.head
             && matches!(selection, Selection::Commit(_));
-        let action = match (repo.cherry_pick_in_progress, remote, current) {
+        let action = match (
+            repo.cherry_pick_in_progress || repo.rebase_in_progress,
+            remote,
+            current,
+        ) {
             (true, _, _) | (_, false, true) => None,
             (_, true, _) => Some(Operation::UpdateLocalFromRemote(name.clone())),
             _ => Some(Operation::Checkout(name.clone())),

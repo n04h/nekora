@@ -410,75 +410,61 @@ impl Nekora {
         }));
     }
 
-    fn delete_branch_confirmation(
+    fn branch_confirmation(
         &self,
         menu: &GitActionMenu,
         op: &Operation,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Operation::DeleteBranch {
-            name,
-            mode,
-            expected_oid,
-        } = op
-        else {
-            return div().into_any_element();
-        };
-        let title = if *mode == BranchDeletion::Remote {
-            tr!(
-                "Delete this remote branch?",
-                "リモートブランチを削除しますか？"
-            )
-        } else {
-            tr!(
-                "Delete this local branch?",
-                "ローカルブランチを削除しますか？"
-            )
-        };
-        let id = menu.tab_id;
-        let op = op.clone();
-        let ready = menu.merge_check.is_none()
-            && self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .is_some_and(|tab| !tab.busy && !tab.loading);
-        div()
-            .id("delete-branch-overlay")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000080))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.git_action_menu = None;
-                window.focus(&this.focus);
-                cx.notify();
-            }))
-            .child(
-                column()
-                    .id("delete-branch-confirmation")
-                    .w(px(460.))
-                    .max_w_full()
-                    .max_h_full()
-                    .overflow_y_scroll()
-                    .p(px(24.))
-                    .gap(rems(1.))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .rounded(px(10.))
-                    .shadow_lg()
-                    .occlude()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(rems(1.))
-                            .child(title),
+        let (title, details, action, confirm_label) = match op {
+            Operation::Rebase {
+                expected_branch,
+                expected_head,
+                onto,
+                ..
+            } => {
+                let details = column().gap(rems(0.5))
+                    .child(tr_format!(
+                        "Current branch: {expected_branch} ({})",
+                        "現在のブランチ: {expected_branch}（{}）",
+                        &expected_head[..expected_head.len().min(7)]
+                    ))
+                    .child(tr_format!(
+                        "Rebase onto: {} ({})",
+                        "リベース先: {}（{}）",
+                        menu.title, &onto[..onto.len().min(7)]
+                    ))
+                    .child(muted(tr!(
+                        "This replays the current branch’s commits on the selected commit. Rewritten commits get new IDs. Take care with shared branches.",
+                        "選択したコミットの上に現在のブランチのコミットを積み直します。書き換えたコミットのIDが変わるため、共有ブランチではご注意ください。"
+                    )));
+                (
+                    tr!(
+                        "Rebase the current branch?",
+                        "現在のブランチをリベースしますか？"
+                    ),
+                    details,
+                    "rebase",
+                    tr!("Rebase", "リベースする"),
+                )
+            }
+            Operation::DeleteBranch {
+                name,
+                mode,
+                expected_oid,
+            } => {
+                let title = if *mode == BranchDeletion::Remote {
+                    tr!(
+                        "Delete this remote branch?",
+                        "リモートブランチを削除しますか？"
                     )
+                } else {
+                    tr!(
+                        "Delete this local branch?",
+                        "ローカルブランチを削除しますか？"
+                    )
+                };
+                let details = column().gap(rems(1.))
                     .child(
                         row()
                             .gap(rems(8. / 16.))
@@ -504,13 +490,62 @@ impl Nekora {
                     .when(*mode == BranchDeletion::Remote, |s| s.child(div().child(tr!(
                         "This deletes the branch from the server for everyone using this remote. The local branch is kept.",
                         "サーバー上のブランチを削除します。このリモートを利用する他の人にも反映されます。ローカルブランチは残ります。"
-                    ))))
+                    ))));
+                (title, details, "delete-branch", tr!("Delete", "削除する"))
+            }
+            _ => return div().into_any_element(),
+        };
+        let id = menu.tab_id;
+        let op = op.clone();
+        let ready = menu.merge_check.is_none()
+            && self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .is_some_and(|tab| !tab.busy && !tab.loading);
+        div()
+            .id("branch-action-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000080))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.git_action_menu = None;
+                window.focus(&this.focus);
+                cx.notify();
+            }))
+            .child(
+                column()
+                    .id("branch-action-confirmation")
+                    .w(px(460.))
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .p(px(24.))
+                    .gap(rems(1.))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded(px(10.))
+                    .shadow_lg()
+                    .occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(rems(1.))
+                            .child(title),
+                    )
+                    .child(details)
                     .child(
                         row()
                             .justify_end()
                             .gap(rems(8. / 16.))
                             .child(
-                                button_control("cancel-delete-branch")
+                                button_control(SharedString::from(format!("cancel-{action}")))
                                     .child(tr!("Cancel", "キャンセル"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.git_action_menu = None;
@@ -519,9 +554,13 @@ impl Nekora {
                                     })),
                             )
                             .child(
-                                button_control("confirm-delete-branch")
-                                    .child(tr!("Delete", "削除する"))
-                                    .text_color(rgb(0xff9292))
+                                button_control(SharedString::from(format!("confirm-{action}")))
+                                    .child(confirm_label)
+                                    .text_color(rgb(if matches!(op, Operation::Rebase { .. }) {
+                                        MINT
+                                    } else {
+                                        0xff9292
+                                    }))
                                     .when(!ready, |s| s.opacity(0.4).cursor_default().tab_index(-1))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
@@ -549,7 +588,7 @@ impl Nekora {
             return self.worktree_actions(menu, target, window, cx);
         }
         if let Some(op) = &menu.confirmation {
-            return self.delete_branch_confirmation(menu, op, cx);
+            return self.branch_confirmation(menu, op, cx);
         }
         let Some(tab) = self.current().filter(|tab| tab.id == menu.tab_id) else {
             return div().into_any_element();
@@ -558,7 +597,7 @@ impl Nekora {
             return div().into_any_element();
         };
         let ready = !tab.busy && !tab.loading;
-        let progress = repo.cherry_pick_in_progress;
+        let progress = repo.cherry_pick_in_progress || repo.rebase_in_progress;
         let stash = repo.stashes.iter().find(|stash| stash.oid == menu.oid);
         let search_results = self
             .history_search
@@ -629,7 +668,20 @@ impl Nekora {
                 ),
             );
         }
-        if progress {
+        if repo.rebase_in_progress {
+            actions.push((
+                tr!("Continue Rebase", "リベースを続行"),
+                "circle-check",
+                Operation::ContinueRebase,
+                ready && !repo.changes.iter().any(|file| file.conflicted()),
+            ));
+            actions.push((
+                tr!("Abort Rebase", "リベースを中断"),
+                "x",
+                Operation::AbortRebase,
+                ready,
+            ));
+        } else if repo.cherry_pick_in_progress {
             actions.push((
                 tr!("Continue Cherry-pick", "チェリーピックを続行"),
                 "circle-check",
@@ -641,6 +693,25 @@ impl Nekora {
                 "x",
                 Operation::AbortCherryPick,
                 ready,
+            ));
+        } else {
+            actions.push((
+                tr!(
+                    "Rebase Current Branch onto This…",
+                    "現在のブランチをここにリベース…"
+                ),
+                "git-branch",
+                Operation::Rebase {
+                    expected_branch: repo.branch.clone(),
+                    expected_head: repo.head.clone(),
+                    onto: menu.oid.clone(),
+                    target_branch: menu.branch.clone(),
+                },
+                ready
+                    && !current
+                    && !repo.head.is_empty()
+                    && repo.branch != "detached HEAD"
+                    && menu.oid != repo.head,
             ));
         }
         if stash.is_some() {
@@ -737,11 +808,9 @@ impl Nekora {
         let y = f32::from(menu.position.y).clamp(
             50.,
             (f32::from(viewport.height)
-                - ((if progress || menu.branch.as_ref().is_some_and(|(_, remote)| *remote) {
-                    300.
-                } else {
-                    230.
-                }) + delete_actions.len() as f32 * 36.
+                - (166.
+                    + actions.len() as f32 * 32.
+                    + delete_actions.len() as f32 * 36.
                     + if show_in_graph { 32. } else { 0. }
                     + worktree_buttons.len() as f32 * 52.)
                     * scale
@@ -838,7 +907,14 @@ impl Nekora {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     if enabled {
-                                        this.operate(id, op.clone(), cx);
+                                        if matches!(op, Operation::Rebase { .. }) {
+                                            if let Some(menu) = &mut this.git_action_menu {
+                                                menu.confirmation = Some(op.clone());
+                                                cx.notify();
+                                            }
+                                        } else {
+                                            this.operate(id, op.clone(), cx);
+                                        }
                                     }
                                 }))
                         },

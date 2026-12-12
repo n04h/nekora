@@ -224,6 +224,54 @@ fn cherry_pick_conflict_can_be_aborted_or_resolved(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn rebase_from_branch_menu_can_be_cancelled_aborted_and_continued(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["switch", "-c", "topic"]);
+    fs::write(path.join("note.txt"), "topic\n").unwrap();
+    git(path, &["commit", "-am", "topic edit"]);
+    let target = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "main"]);
+    fs::write(path.join("note.txt"), "main\n").unwrap();
+    git(path, &["commit", "-am", "main edit"]);
+    let original = git(path, &["rev-parse", "HEAD"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.context_menu("branch-tree-1-false-topic");
+    ui.click("git-action-2");
+    ui.click("cancel-rebase");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), original);
+
+    ui.context_menu("branch-tree-1-false-topic");
+    ui.click("git-action-2");
+    ui.click("confirm-rebase");
+    assert!(!git(path, &["ls-files", "-u"]).is_empty());
+    ui.click("rebase-progress");
+    ui.click("git-action-3");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), original);
+    assert_eq!(git(path, &["status", "--porcelain"]), "");
+
+    ui.context_menu("branch-tree-1-false-topic");
+    ui.click("git-action-2");
+    ui.click("confirm-rebase");
+    fs::write(path.join("note.txt"), "resolved\n").unwrap();
+    ui.click("working-tree");
+    ui.click("stage-all-files");
+    ui.click("rebase-progress");
+    ui.click("git-action-2");
+    assert_eq!(git(path, &["branch", "--show-current"]), "main");
+    assert_eq!(git(path, &["rev-parse", "HEAD^"]), target);
+    assert_eq!(git(path, &["rev-parse", "topic"]), target);
+    assert_eq!(git(path, &["show", "HEAD:note.txt"]), "resolved");
+    assert_eq!(git(path, &["log", "-1", "--format=%s"]), "main edit");
+    // GPUI keeps debug bounds for previously rendered controls.
+    ui.read(|app| {
+        let repo = app.current().unwrap().repo.as_ref().unwrap();
+        assert!(!repo.rebase_in_progress);
+        assert_eq!(repo.branch, "main");
+    });
+}
+
+#[gpui::test]
 fn tag_menu_copies_sha_and_checks_out_detached(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();

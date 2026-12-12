@@ -1819,6 +1819,74 @@ fn branch_deletion_checks_the_upstream_then_falls_back_to_head() {
 }
 
 #[test]
+fn rebase_replays_only_the_current_branch_onto_a_remote_tip() {
+    let d = fixture();
+    let p = d.path();
+    commit(p, "base", "base", "base");
+    run(p, &["branch", "topic"]).unwrap();
+    commit(p, "upstream", "new", "upstream");
+    let onto = resolve_commit(p, "HEAD").unwrap();
+    run(p, &["update-ref", "refs/remotes/origin/main", &onto]).unwrap();
+    run(p, &["switch", "topic"]).unwrap();
+    commit(p, "one", "1", "first");
+    let first = resolve_commit(p, "HEAD").unwrap();
+    run(p, &["branch", "other"]).unwrap();
+    commit(p, "two", "2", "second");
+    run(p, &["config", "rebase.updateRefs", "true"]).unwrap();
+    let op = Operation::Rebase {
+        expected_branch: "topic".into(),
+        expected_head: resolve_commit(p, "HEAD").unwrap(),
+        onto: onto.clone(),
+        target_branch: Some(("origin/main".into(), true)),
+    };
+    operate(p, &op).unwrap();
+    assert_eq!(resolve_commit(p, "topic~2").unwrap(), onto);
+    assert_eq!(resolve_commit(p, "other").unwrap(), first);
+    assert_eq!(
+        text(p, &["log", "-2", "--format=%s"]).unwrap(),
+        "second\nfirst"
+    );
+    assert!(!load(p).unwrap().rebase_in_progress);
+    assert!(operate(p, &Operation::ContinueRebase).is_err());
+    assert!(operate(p, &Operation::AbortRebase).is_err());
+}
+
+#[test]
+fn rebase_checks_branch_head_target_and_working_tree_before_rewriting() {
+    let d = fixture();
+    let p = d.path();
+    commit(p, "base", "base", "base");
+    run(p, &["branch", "topic"]).unwrap();
+    commit(p, "target", "target", "target");
+    let onto = resolve_commit(p, "HEAD").unwrap();
+    run(p, &["switch", "topic"]).unwrap();
+    commit(p, "local", "local", "local");
+    let tip = resolve_commit(p, "HEAD").unwrap();
+    let op = Operation::Rebase {
+        expected_branch: "topic".into(),
+        expected_head: tip.clone(),
+        onto: onto.clone(),
+        target_branch: Some(("main".into(), false)),
+    };
+    run(p, &["switch", "-c", "same-tip"]).unwrap();
+    assert!(operate(p, &op).is_err());
+    run(p, &["switch", "--detach"]).unwrap();
+    assert!(operate(p, &op).is_err());
+    run(p, &["switch", "topic"]).unwrap();
+    run(p, &["branch", "-f", "main", "HEAD~1"]).unwrap();
+    assert!(operate(p, &op).is_err());
+    run(p, &["branch", "-f", "main", &onto]).unwrap();
+    run(p, &["config", "rebase.autoStash", "true"]).unwrap();
+    std::fs::write(p.join("local"), "dirty").unwrap();
+    assert!(operate(p, &op).is_err());
+    assert_eq!(resolve_commit(p, "HEAD").unwrap(), tip);
+    assert_eq!(std::fs::read_to_string(p.join("local")).unwrap(), "dirty");
+    commit(p, "local", "updated", "another commit");
+    assert!(operate(p, &op).is_err());
+    assert_eq!(resolve_commit(p, "HEAD^").unwrap(), tip);
+}
+
+#[test]
 fn delete_local_branch_rejects_other_worktree() {
     let d = fixture();
     let p = d.path();

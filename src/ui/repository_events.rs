@@ -415,6 +415,9 @@ impl Nekora {
                         op,
                         Operation::Commit(_)
                             | Operation::AmendMessage { .. }
+                            | Operation::Rebase { .. }
+                            | Operation::ContinueRebase
+                            | Operation::AbortRebase
                             | Operation::UpdateLocalFromRemote(_)
                     ) {
                         tab.selection = None;

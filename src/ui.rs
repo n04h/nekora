@@ -1329,7 +1329,11 @@ impl Nekora {
                         .overflow_hidden()
                         .bg(rgb(CONTROL))
                         .child(icon("chevron-down"))
+                        .when(repo.rebase_in_progress, |s| s.opacity(0.5).cursor_default().tab_index(-1))
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if this.current().and_then(|tab| tab.repo.as_ref()).is_some_and(|r| r.rebase_in_progress) {
+                                return;
+                            }
                             this.branch_menu = !this.branch_menu;
                             cx.notify();
                         })),
@@ -1377,7 +1381,8 @@ impl Nekora {
                         ]
                         .into_iter()
                         .map(|(key, label, name, op)| {
-                            let enabled = ready && op.is_some();
+                            let enabled = ready && op.is_some()
+                                && (key == "fetch" || !tab.repo.as_ref().is_some_and(|r| r.rebase_in_progress));
                             let hint = match key {
                                 "undo" => tr!("Undo the last commit made in this tab and keep its changes staged", "このタブで直前に作成したコミットを取り消す（変更はステージに保持）"),
                                 "redo" => tr!("Restore the commit you just undid", "取り消したコミットを復元"),
@@ -1417,13 +1422,19 @@ impl Nekora {
                     .child(self.search.clone())
                     .child(muted("⌘F")),
             )
-            .when_some(self.current().filter(|t| t.repo.as_ref().is_some_and(|r| r.cherry_pick_in_progress)), |s, tab| {
+            .when_some(self.current().filter(|t| t.repo.as_ref().is_some_and(|r| r.cherry_pick_in_progress || r.rebase_in_progress)), |s, tab| {
                 let id = tab.id;
-                let oid = tab.repo.as_ref().unwrap().head.clone();
-                s.child(button("cherry-pick-progress", tr!("Cherry-pick in Progress", "チェリーピック中"), "git-branch")
+                let repo = tab.repo.as_ref().unwrap();
+                let oid = repo.head.clone();
+                let (selector, label) = if repo.rebase_in_progress {
+                    ("rebase-progress", tr!("Rebase in Progress", "リベース中"))
+                } else {
+                    ("cherry-pick-progress", tr!("Cherry-pick in Progress", "チェリーピック中"))
+                };
+                s.child(button(selector, label, "git-branch")
                     .text_color(rgb(MINT))
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        this.open_git_actions(id, tr!("Cherry-pick in progress", "進行中のチェリーピック").into(), oid.clone(), None, event.position(), cx);
+                        this.open_git_actions(id, label.into(), oid.clone(), None, event.position(), cx);
                     })))
             })
     }
@@ -2228,6 +2239,10 @@ impl Nekora {
         let stat_columns = DiffStatColumns::for_working_files(&detail.files);
         let enabled = !tab.busy && !tab.loading;
         let can_commit = enabled
+            && !tab
+                .repo
+                .as_ref()
+                .is_some_and(|repo| repo.rebase_in_progress)
             && detail.files.iter().any(|f| f.staged)
             && !detail.files.iter().any(|f| f.conflicted())
             && !tab.commit_input.read(cx).content.trim().is_empty();
@@ -2442,10 +2457,9 @@ impl Nekora {
             && !stash
             && !tab.busy
             && !tab.loading
-            && tab
-                .repo
-                .as_ref()
-                .is_some_and(|repo| repo.head == commit.oid && !repo.cherry_pick_in_progress);
+            && tab.repo.as_ref().is_some_and(|repo| {
+                repo.head == commit.oid && !repo.cherry_pick_in_progress && !repo.rebase_in_progress
+            });
         column()
             .id("inspector-scroll")
             .w(px(width))

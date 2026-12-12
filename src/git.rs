@@ -188,6 +188,7 @@ pub struct Repository {
     pub changes: Arc<[FileChange]>,
     pub remotes: Vec<String>,
     pub cherry_pick_in_progress: bool,
+    pub rebase_in_progress: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -420,9 +421,13 @@ fn file_name(bytes: &[u8]) -> Result<&str> {
     ))
 }
 
+fn git_dir(path: &Path) -> Result<PathBuf> {
+    git_path(path, &["rev-parse", "--absolute-git-dir"])
+}
+
 /// These operation markers belong to the individual worktree's Git directory.
 fn ensure_no_git_operation(path: &Path, message: &str) -> Result<()> {
-    let directory = git_path(path, &["rev-parse", "--absolute-git-dir"])?;
+    let directory = git_dir(path)?;
     for marker in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -870,7 +875,9 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
         .lines()
         .map(str::to_owned)
         .collect();
-    let cherry_pick_in_progress = cherry_pick_in_progress(&path);
+    let directory = git_dir(&path)?;
+    let cherry_pick_in_progress = directory.join("CHERRY_PICK_HEAD").try_exists()?;
+    let rebase_in_progress = is_rebasing(&directory)?;
     let mut repo = Repository {
         name: path
             .file_name()
@@ -889,6 +896,7 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
         changes: changes.into(),
         remotes,
         cherry_pick_in_progress,
+        rebase_in_progress,
     };
     if let Some(page) = history {
         repo.replace_history(page);
@@ -1809,6 +1817,14 @@ pub enum Operation {
     CherryPick(String),
     ContinueCherryPick,
     AbortCherryPick,
+    Rebase {
+        expected_branch: String,
+        expected_head: String,
+        onto: String,
+        target_branch: Option<(String, bool)>,
+    },
+    ContinueRebase,
+    AbortRebase,
     Stage(String),
     Unstage(String),
     StageAll,
@@ -1909,6 +1925,28 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
                 ));
             }
             text(path, &["cherry-pick", "--abort"])
+        }
+        Operation::Rebase {
+            expected_branch,
+            expected_head,
+            onto,
+            target_branch,
+        } => start_rebase(
+            path,
+            expected_branch,
+            expected_head,
+            onto,
+            target_branch.as_ref(),
+        ),
+        Operation::ContinueRebase | Operation::AbortRebase => {
+            if !is_rebasing(&git_dir(path)?)? {
+                bail!(tr!("No rebase in progress", "進行中のリベースがありません"));
+            }
+            if matches!(op, Operation::AbortRebase) {
+                text(path, &["rebase", "--abort"])
+            } else {
+                rebase(path, &["rebase", "--continue"])
+            }
         }
         Operation::Stage(file) => stage_file(path, file, false),
         Operation::Unstage(file) => stage_file(path, file, true),
@@ -2547,9 +2585,77 @@ fn amend_message(
     Ok(String::from_utf8_lossy(&output.stdout).trim_end().into())
 }
 
+fn start_rebase(
+    path: &Path,
+    expected_branch: &str,
+    expected_head: &str,
+    onto: &str,
+    target_branch: Option<&(String, bool)>,
+) -> Result<String> {
+    ensure_no_git_operation(
+        path,
+        tr!(
+            "Finish the Git operation in progress before rebasing",
+            "進行中のGit操作を完了してからリベースしてください"
+        ),
+    )?;
+    if text(path, &["symbolic-ref", "-q", "HEAD"]).ok()
+        != Some(format!("refs/heads/{expected_branch}"))
+        || resolve_commit(path, "HEAD")? != expected_head
+    {
+        bail!(tr!(
+            "The current branch or HEAD changed. Refresh before rebasing.",
+            "現在のブランチまたはHEADが変わりました。更新してからリベースしてください"
+        ));
+    }
+    let target = resolve_commit(path, onto)?;
+    if let Some((name, remote)) = target_branch {
+        let namespace = if *remote { "remotes" } else { "heads" };
+        if resolve_commit(path, &format!("refs/{namespace}/{name}"))? != target {
+            bail!(tr!(
+                "The rebase target changed. Refresh and try again.",
+                "リベース先が変わりました。更新してからやり直してください"
+            ));
+        }
+    }
+    // Only rewrite the confirmed branch, even with rebase.updateRefs enabled.
+    rebase(
+        path,
+        &[
+            "-c",
+            "rebase.updateRefs=false",
+            "rebase",
+            "--no-autostash",
+            &target,
+        ],
+    )
+}
+
+fn is_rebasing(dir: &Path) -> Result<bool> {
+    // git am also uses rebase-apply, but does not set the rebasing marker.
+    Ok(dir.join("rebase-merge").try_exists()? || dir.join("rebase-apply/rebasing").try_exists()?)
+}
+
+fn rebase(path: &Path, args: &[&str]) -> Result<String> {
+    let output = command(path, args).env("GIT_EDITOR", "true").output()?;
+    if !output.status.success() && is_rebasing(&git_dir(path)?)? {
+        let hint = tr!(
+            "Resolve conflicts and stage the files, then choose Continue Rebase. Abort Rebase restores the previous state.",
+            "競合を解消してステージ後、「リベースを続行」を選んでください。「リベースを中断」で開始前に戻せます。"
+        );
+        bail!(
+            "{hint}\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&checked_stdout(output)?)
+        .trim_end()
+        .into())
+}
+
 fn cherry_pick_in_progress(path: &Path) -> bool {
-    git_path(path, &["rev-parse", "--git-path", "CHERRY_PICK_HEAD"])
-        .is_ok_and(|marker| path.join(marker).exists())
+    git_dir(path).is_ok_and(|dir| dir.join("CHERRY_PICK_HEAD").exists())
 }
 
 fn cherry_pick(path: &Path, args: &[&str]) -> Result<String> {
