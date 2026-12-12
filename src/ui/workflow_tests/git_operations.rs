@@ -272,6 +272,31 @@ fn rebase_from_branch_menu_can_be_cancelled_aborted_and_continued(cx: &mut TestA
 }
 
 #[gpui::test]
+fn graph_hover_lists_an_annotated_tag_below_local_and_remote_branches(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(path, &["tag", "-a", "v0.2.0", "-m", "release"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    let chip = ui.cx.debug_bounds("graph-branch-0").unwrap();
+    assert!(ui.cx.debug_bounds("graph-tag-0").is_none());
+    ui.cx
+        .simulate_mouse_move(chip.center(), None, Modifiers::default());
+    ui.cx.executor().advance_clock(Duration::from_millis(600));
+    ui.ready();
+    let remote = ui.cx.debug_bounds("graph-branch-1").unwrap();
+    let tag = ui.cx.debug_bounds("graph-tag-0").unwrap();
+    assert!(tag.top() >= remote.bottom());
+    ui.context_menu("graph-tag-0");
+    ui.read(|app| {
+        let menu = app.git_action_menu.as_ref().unwrap();
+        assert_eq!(menu.title, "v0.2.0");
+        assert!(menu.branch.is_none());
+        assert!(menu.delete_branches.is_empty());
+    });
+}
+
+#[gpui::test]
 fn tag_menu_copies_sha_and_checks_out_detached(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();

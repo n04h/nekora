@@ -50,6 +50,12 @@ pub struct Branch {
     pub remote: bool,
 }
 #[derive(Clone, Debug)]
+pub struct Tag {
+    pub name: String,
+    pub oid: String,
+    pub target: String,
+}
+#[derive(Clone, Debug)]
 pub struct Stash {
     pub name: String,
     pub oid: String,
@@ -182,7 +188,7 @@ pub struct Repository {
     pub commits: Vec<Commit>,
     pub history_cursor: Option<HistoryCursor>,
     pub branches: Vec<Branch>,
-    pub tags: Vec<(String, String)>,
+    pub tags: Vec<Tag>,
     pub stashes: Vec<Stash>,
     pub worktrees: Vec<Worktree>,
     pub changes: Arc<[FileChange]>,
@@ -836,7 +842,7 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
         &path,
         &[
             "for-each-ref",
-            "--format=%(refname)%09%(objectname)",
+            "--format=%(refname)%09%(*objectname)%09%(objectname)",
             "refs/heads",
             "refs/remotes",
             "refs/tags",
@@ -845,9 +851,15 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
     let mut branches = Vec::new();
     let mut tags = Vec::new();
     for line in refs.lines() {
-        if let Some((r, oid)) = line.split_once('\t') {
+        let mut fields = line.split('\t');
+        if let (Some(r), Some(peeled), Some(oid)) = (fields.next(), fields.next(), fields.next()) {
             if let Some(name) = r.strip_prefix("refs/tags/") {
-                tags.push((name.into(), oid.into()));
+                // Keep the tag object's ID for sidebar actions and group by its target in the graph.
+                tags.push(Tag {
+                    name: name.into(),
+                    oid: oid.into(),
+                    target: if peeled.is_empty() { oid } else { peeled }.into(),
+                });
             } else if !r.ends_with("/HEAD") {
                 branches.push(Branch {
                     name: r

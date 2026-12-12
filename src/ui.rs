@@ -1668,9 +1668,9 @@ impl Nekora {
                 column()
                     .child(self.section("tags", tr!("Tags", "タグ"), repo.tags.len(), cx))
                     .when(!self.collapsed.contains("tags"), |s| {
-                        s.children(repo.tags.iter().enumerate().map(|(i, (name, oid))| {
-                            let oid = oid.clone();
-                            let name = name.clone();
+                        s.children(repo.tags.iter().enumerate().map(|(i, tag)| {
+                            let oid = tag.oid.clone();
+                            let name = tag.name.clone();
                             let click_oid = oid.clone();
                             button(("tag", i), &name, "tag")
                                 .pl(px(18.))

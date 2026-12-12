@@ -77,13 +77,43 @@ impl Drop for HistorySearch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphRef {
+    Branch(usize),
+    Tag(usize),
+}
+
+impl GraphRef {
+    fn name(self, repo: &Repository) -> &str {
+        match self {
+            Self::Branch(i) => &repo.branches[i].name,
+            Self::Tag(i) => &repo.tags[i].name,
+        }
+    }
+
+    fn is_current(self, repo: &Repository) -> bool {
+        let Self::Branch(i) = self else { return false };
+        let branch = &repo.branches[i];
+        !branch.remote && branch.name == repo.branch && branch.oid == repo.head
+    }
+
+    fn priority(self, repo: &Repository) -> u8 {
+        match self {
+            _ if self.is_current(repo) => 0,
+            Self::Branch(i) if repo.branches[i].remote => 1,
+            Self::Branch(_) => 2,
+            Self::Tag(_) => 3,
+        }
+    }
+}
+
 /// Render-time lookups are tied to the repository snapshot that supplied the rows.
 #[derive(Default)]
 pub(super) struct HistoryGraph {
     rows: Vec<Rc<graph::Row>>,
     omitted_edges: bool,
     max_lanes: usize,
-    branches: HashMap<String, Vec<usize>>,
+    refs: HashMap<String, Vec<GraphRef>>,
     worktrees: HashMap<String, Rc<Vec<git::Worktree>>>,
 }
 
@@ -96,9 +126,16 @@ impl HistoryGraph {
             None => vec![Rc::default(); repo.commits.len()],
         };
         let max_lanes = rows.iter().map(|row| row.width).max().unwrap_or(1);
-        let mut branches: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut refs: HashMap<String, Vec<GraphRef>> = HashMap::new();
         for (index, branch) in repo.branches.iter().enumerate() {
-            branches.entry(branch.oid.clone()).or_default().push(index);
+            refs.entry(branch.oid.clone())
+                .or_default()
+                .push(GraphRef::Branch(index));
+        }
+        for (index, tag) in repo.tags.iter().enumerate() {
+            refs.entry(tag.target.clone())
+                .or_default()
+                .push(GraphRef::Tag(index));
         }
         let mut worktrees = HashMap::new();
         for tree in repo.worktrees.iter().filter(|tree| !tree.prunable) {
@@ -111,7 +148,7 @@ impl HistoryGraph {
             rows,
             omitted_edges,
             max_lanes,
-            branches,
+            refs,
             worktrees,
         }
     }
@@ -207,18 +244,18 @@ fn paint_graph_edge(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum BranchLabelStyle {
+enum RefLabelStyle {
     Graph,
     List,
 }
 
-struct BranchList {
+struct GraphRefList {
     owner: WeakEntity<Nekora>,
     tab_id: usize,
     selection: Selection,
 }
 
-impl Render for BranchList {
+impl Render for GraphRefList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (Selection::Commit(oid) | Selection::Stash(oid)) = &self.selection else {
             return div().into_any_element();
@@ -231,11 +268,11 @@ impl Render for BranchList {
                 else {
                     return div().into_any_element();
                 };
-                let Some(branches) = tab.graph.branches.get(oid) else {
+                let Some(refs) = tab.graph.refs.get(oid) else {
                     return div().into_any_element();
                 };
                 let list = column()
-                    .id("graph-branch-list")
+                    .id("graph-ref-list")
                     .occlude()
                     .text_color(rgb(TEXT))
                     .p(px(5.))
@@ -249,12 +286,12 @@ impl Render for BranchList {
                     .max_w(window.viewport_size().width * 0.8)
                     .max_h(window.viewport_size().height * 0.5)
                     .overflow_y_scroll()
-                    .children(branches.iter().map(|&index| {
-                        app.graph_branch_label(
+                    .children(refs.iter().map(|&reference| {
+                        app.graph_ref_label(
                             tab,
-                            index,
+                            reference,
                             &self.selection,
-                            BranchLabelStyle::List,
+                            RefLabelStyle::List,
                             cx,
                         )
                     }));
@@ -602,45 +639,60 @@ impl Nekora {
             }
         }
     }
-    fn graph_branch_label(
+    fn graph_ref_label(
         &self,
         tab: &Tab,
-        index: usize,
+        reference: GraphRef,
         selection: &Selection,
-        style: BranchLabelStyle,
+        style: RefLabelStyle,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let repo = tab.repo.as_ref().unwrap();
-        let branch = &repo.branches[index];
         let id = tab.id;
-        let name = branch.name.clone();
-        let oid = branch.oid.clone();
-        let remote = branch.remote;
-        let current = !remote
-            && name == repo.branch
-            && oid == repo.head
-            && matches!(selection, Selection::Commit(_));
-        let action = match (
-            repo.cherry_pick_in_progress || repo.rebase_in_progress,
-            remote,
-            current,
-        ) {
-            (true, _, _) | (_, false, true) => None,
-            (_, true, _) => Some(Operation::UpdateLocalFromRemote(name.clone())),
-            _ => Some(Operation::Checkout(name.clone())),
+        let name = reference.name(repo).to_owned();
+        let current = reference.is_current(repo) && matches!(selection, Selection::Commit(_));
+        let (key, oid, symbol, kind, branch) = match reference {
+            GraphRef::Branch(i) => {
+                let branch = &repo.branches[i];
+                let (symbol, kind) = if branch.remote {
+                    ("cloud", tr!("Remote", "リモート"))
+                } else {
+                    (
+                        if current { "circle-check" } else { "monitor" },
+                        tr!("Local", "ローカル"),
+                    )
+                };
+                (
+                    ("graph-branch", i),
+                    branch.oid.clone(),
+                    symbol,
+                    kind,
+                    Some((name.clone(), branch.remote)),
+                )
+            }
+            GraphRef::Tag(i) => (
+                ("graph-tag", i),
+                repo.tags[i].target.clone(),
+                "tag",
+                tr!("Tag", "タグ"),
+                None,
+            ),
+        };
+        let action = if repo.cherry_pick_in_progress || repo.rebase_in_progress || current {
+            None
+        } else {
+            branch.as_ref().map(|(name, remote)| {
+                if *remote {
+                    Operation::UpdateLocalFromRemote(name.clone())
+                } else {
+                    Operation::Checkout(name.clone())
+                }
+            })
         };
         let click_selection = selection.clone();
         let menu_selection = selection.clone();
-        let in_list = style == BranchLabelStyle::List;
-        let symbol = if current {
-            "circle-check"
-        } else if remote {
-            "cloud"
-        } else {
-            "monitor"
-        };
-        let label = row()
-            .id(("graph-branch", index))
+        let in_list = style == RefLabelStyle::List;
+        let label = super::identified(row(), key)
             .min_w_0()
             .cursor_pointer()
             .when_else(
@@ -676,11 +728,7 @@ impl Nekora {
                         .flex_none()
                         .text_color(rgb(SECOND))
                         .text_size(rems(10. / 16.))
-                        .child(if remote {
-                            tr!("Remote", "リモート")
-                        } else {
-                            tr!("Local", "ローカル")
-                        }),
+                        .child(kind),
                 )
             });
         label
@@ -696,7 +744,11 @@ impl Nekora {
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 this.choose(id, menu_selection.clone(), cx);
-                this.open_graph_git_actions(id, name.clone(), oid.clone(), Some((name.clone(), remote)), event.position, cx);
+                if branch.is_some() {
+                    this.open_graph_git_actions(id, name.clone(), oid.clone(), branch.clone(), event.position, cx);
+                } else {
+                    this.open_git_actions(id, name.clone(), oid.clone(), None, event.position, cx);
+                }
             }))
     }
 
@@ -722,14 +774,14 @@ impl Nekora {
         let selected = tab.selection.as_ref() == Some(&selection);
         let color = graph::color(g.color);
         let worktrees = tab.graph.worktrees.get(&oid);
-        let branch_indices = tab
+        let refs = tab
             .graph
-            .branches
+            .refs
             .get(&oid)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        // Git decorations can also name a tag, stash or detached HEAD on this row.
-        // Branch names themselves come from refs/heads and refs/remotes, independent of HEAD.
+        let primary_ref = refs.iter().copied().min_by_key(|r| r.priority(repo));
+        // Tags and branches are already represented in the grouped label.
         let decoration = commit.stash.as_deref().or_else(|| {
             let reference = commit
                 .refs
@@ -737,11 +789,10 @@ impl Nekora {
                 .find(|r| r.as_str() == "HEAD" || r.starts_with("HEAD -> "))
                 .or(commit.refs.first())?;
             let reference = reference.strip_prefix("HEAD -> ").unwrap_or(reference);
-            (branch_indices.is_empty() || reference == "HEAD" || reference.starts_with("tag: "))
-                .then_some(reference)
+            (refs.is_empty() || reference == "HEAD").then_some(reference)
         });
         let label = decoration.map(str::to_owned).or_else(|| {
-            if !branch_indices.is_empty() {
+            if !refs.is_empty() {
                 return None;
             }
             let tree = worktrees?.first()?;
@@ -751,32 +802,18 @@ impl Nekora {
                 tree.path.file_name().unwrap_or_default().to_string_lossy()
             ))
         });
-        let primary_branch = branch_indices
-            .iter()
-            .copied()
-            .find(|&i| {
-                let branch = &repo.branches[i];
-                !branch.remote && oid == repo.head && branch.name == repo.branch
-            })
-            .or_else(|| {
-                branch_indices
-                    .iter()
-                    .copied()
-                    .find(|&i| repo.branches[i].remote)
-            })
-            .or_else(|| branch_indices.first().copied());
         let label_oid = oid.clone();
         let label_title = label.clone().unwrap_or_else(|| commit.subject.clone());
         let click_selection = selection.clone();
         let label_selection = selection.clone();
-        let branch_selection = selection.clone();
+        let ref_selection = selection.clone();
         let commit_title = commit.subject.clone();
         let graph_width = tab.graph_width();
-        let has_label = label.is_some() || !branch_indices.is_empty();
+        let has_label = label.is_some() || !refs.is_empty();
         let is_tag = label
             .as_ref()
             .is_some_and(|label| label.starts_with("tag: "));
-        let expanded = branch_indices.len() <= 1 && self.hovered_graph_ref == Some((id, index));
+        let expanded = refs.len() <= 1 && self.hovered_graph_ref == Some((id, index));
         let label_max_width = (f32::from(tab.history_x.bounds().size.width) - 24.).max(LABEL_WIDTH);
         let lane = g.lane;
         let node_x = graph::LANE_ORIGIN + lane as f32 * graph::LANE_SPACING;
@@ -864,8 +901,7 @@ impl Nekora {
                         .size_full(),
                     )
                     .when(has_label, |s| {
-                        let label = row()
-                            .id(("graph-ref", index))
+                        let label = super::identified(row(), ("graph-ref", index))
                             .absolute()
                             .left(px(12.))
                             .top(px((row_height - 22. * scale) / 2.))
@@ -911,49 +947,48 @@ impl Nekora {
                             .when_some(label, |s, name| {
                                 s.child(div().truncate().text_size(rems(11. / 16.)).child(name))
                             })
-                            .when_some(primary_branch, |s, index| {
-                                let hidden_count = branch_indices.len() - 1;
-                                let branch = self.graph_branch_label(
+                            .when_some(primary_ref, |s, reference| {
+                                let hidden_count = refs.len() - 1;
+                                let chip = self.graph_ref_label(
                                     tab,
-                                    index,
-                                    &branch_selection,
-                                    BranchLabelStyle::Graph,
+                                    reference,
+                                    &ref_selection,
+                                    RefLabelStyle::Graph,
                                     cx,
                                 );
                                 if hidden_count == 0 {
-                                    let name: SharedString =
-                                        repo.branches[index].name.clone().into();
-                                    return s.child(branch.tooltip(move |_, cx| {
+                                    let name: SharedString = reference.name(repo).to_owned().into();
+                                    return s.child(chip.tooltip(move |_, cx| {
                                         cx.new(|_| ToolbarHint(name.clone())).into()
                                     }));
                                 }
                                 let owner = cx.weak_entity();
-                                let selection = branch_selection.clone();
+                                let selection = ref_selection.clone();
                                 s.child(
-                                    branch
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .px(px(4.))
-                                                .rounded(px(4.))
-                                                .bg(rgba(0xffffff16))
-                                                .text_color(rgb(TEXT))
-                                                .text_size(rems(10. / 16.))
-                                                .child(format!("+{hidden_count}")),
-                                        )
-                                        .hoverable_tooltip(move |_, cx| {
-                                            cx.new(|_| BranchList {
+                                    chip.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(4.))
+                                            .rounded(px(4.))
+                                            .bg(rgba(0xffffff16))
+                                            .text_color(rgb(TEXT))
+                                            .text_size(rems(10. / 16.))
+                                            .child(format!("+{hidden_count}")),
+                                    )
+                                    .hoverable_tooltip(
+                                        move |_, cx| {
+                                            cx.new(|_| GraphRefList {
                                                 owner: owner.clone(),
                                                 tab_id: id,
                                                 selection: selection.clone(),
                                             })
                                             .into()
-                                        }),
+                                        },
+                                    ),
                                 )
                             })
                             .when(
-                                branch_indices.is_empty()
-                                    && (worktrees.is_none() || is_stash || is_tag),
+                                refs.is_empty() && (worktrees.is_none() || is_stash || is_tag),
                                 |s| {
                                     s.child(
                                         icon(if is_stash {
@@ -1440,7 +1475,7 @@ impl Nekora {
 
 #[cfg(test)]
 mod tests {
-    use super::{HistoryGraph, WORKING_OID, insert_working_row};
+    use super::{GraphRef, HistoryGraph, WORKING_OID, insert_working_row};
     use crate::git;
 
     #[test]
@@ -1465,6 +1500,24 @@ mod tests {
         )
         .unwrap();
         git::run(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        git::run(path, &["-c", "tag.gpgsign=false", "tag", "v1"]).unwrap();
+        git::run(
+            path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "tag.gpgsign=false",
+                "tag",
+                "-a",
+                "v2",
+                "-m",
+                "release",
+            ],
+        )
+        .unwrap();
         std::fs::write(path.join("working.txt"), "uncommitted").unwrap();
         let mut repo = git::load(path).unwrap();
         repo.worktrees.push(git::Worktree {
@@ -1477,14 +1530,24 @@ mod tests {
         assert_eq!(repo.commits[0].oid, WORKING_OID);
         assert_eq!(repo.commits[0].parents, [repo.head.clone()]);
         assert_eq!(graph.rows.len(), repo.commits.len());
-        let branches: Vec<_> = graph.branches[&repo.head]
-            .iter()
-            .map(|&index| {
-                let branch = &repo.branches[index];
-                (branch.name.as_str(), branch.remote)
-            })
-            .collect();
-        assert_eq!(branches, [("main", false), ("origin/main", true)]);
+        let refs = &graph.refs[&repo.head];
+        assert_eq!(
+            refs,
+            &[
+                GraphRef::Branch(0),
+                GraphRef::Branch(1),
+                GraphRef::Tag(0),
+                GraphRef::Tag(1)
+            ]
+        );
+        assert_eq!(
+            refs.iter().map(|r| r.name(&repo)).collect::<Vec<_>>(),
+            ["main", "origin/main", "v1", "v2"]
+        );
+        assert_eq!(
+            refs.iter().min_by_key(|r| r.priority(&repo)),
+            Some(&GraphRef::Branch(0))
+        );
         assert_eq!(graph.worktrees[&repo.head].len(), 1);
         assert!(!graph.worktrees.contains_key(WORKING_OID));
     }

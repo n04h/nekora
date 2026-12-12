@@ -2444,7 +2444,8 @@ fn reveal_old_branch_remote_and_annotated_tag() {
     assert_eq!(repo.commits.len(), 500);
     assert!(!repo.commits.iter().any(|c| c.oid == target));
     assert!(repo.branches.iter().any(|b| b.remote && b.oid == target));
-    let tag_oid = &repo.tags[0].1;
+    let tag_oid = &repo.tags[0].oid;
+    assert_eq!(repo.tags[0].target, target);
     assert_ne!(tag_oid, &target);
     assert_eq!(
         detail(p, &Selection::Commit(tag_oid.clone()))
