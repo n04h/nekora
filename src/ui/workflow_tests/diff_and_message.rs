@@ -358,6 +358,38 @@ fn right_click_stages_and_unstages_the_hunk_under_the_pointer(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn qa_split_stages_only_the_displayed_replacement_after_an_insertion(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let note = path.join("note.txt");
+    fs::write(&note, "feature: enabled\n").unwrap();
+    git(path, &["commit", "-am", "feature setting"]);
+    let changed = "# comment\nfeature: disabled\n";
+    fs::write(&note, changed).unwrap();
+
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.click("inspector-file-1-unstaged-0");
+    ui.click("Split");
+    let before = ui.cx.debug_bounds("diff-split-before-1").unwrap();
+    let after = ui.cx.debug_bounds("diff-split-after-3").unwrap();
+    assert_eq!(before.top(), after.top());
+    ui.context_menu("diff-split-after-3");
+    ui.click("menu-stage-diff-line");
+    assert_eq!(fs::read_to_string(&note).unwrap(), changed);
+    assert_eq!(git(path, &["show", ":note.txt"]), "feature: disabled");
+
+    ui.click("apply-diff-hunk-0");
+    ui.click("staged");
+    ui.context_menu("diff-split-before-1");
+    ui.click("menu-stage-diff-line");
+    assert_eq!(
+        git(path, &["show", ":note.txt"]),
+        "# comment\nfeature: enabled"
+    );
+    assert_eq!(fs::read_to_string(note).unwrap(), changed);
+}
+
+#[gpui::test]
 fn dragged_text_targets_one_line_for_staging_and_unstaging(cx: &mut TestAppContext) {
     use gpui::point;
 
@@ -749,6 +781,49 @@ fn markdown_preview_switches_between_rendered_markdown_and_source_diff(cx: &mut 
     for mode in ["Preview", "Hunk", "Inline", "Split"] {
         assert!(ui.cx.debug_bounds(mode).unwrap().right() <= right, "{mode}");
     }
+}
+
+#[gpui::test]
+fn qa_command_left_in_commit_body_stays_on_the_current_line(cx: &mut TestAppContext) {
+    let dir = repository();
+    fs::write(dir.path().join("note.txt"), "work\n").unwrap();
+    let mut ui = Workspace::open(cx, &[dir.path()]);
+    ui.click("commit-draft-scroll");
+    ui.cx.simulate_input("件名");
+    ui.cx.simulate_keystrokes("enter enter");
+    ui.cx.simulate_input("本文");
+    ui.cx.simulate_keystrokes("cmd-left");
+    ui.cx.simulate_input("追記 ");
+    ui.cx.simulate_keystrokes("home cmd-right");
+    ui.cx.simulate_input("！");
+    ui.cx.cx.read(|cx| {
+        let tab = ui.view.read(cx).current().unwrap();
+        assert_eq!(
+            tab.commit_input.read(cx).content.as_ref(),
+            "件名！\n\n追記 本文"
+        );
+    });
+}
+
+#[gpui::test]
+fn qa_opening_a_subdirectory_restores_the_repository_draft(cx: &mut TestAppContext) {
+    let dir = repository();
+    let root = dir.path().canonicalize().unwrap();
+    let subdir = root.join("src");
+    fs::create_dir(&subdir).unwrap();
+    fs::write(subdir.join("note.txt"), "work\n").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let session_path = state.path().join("session.json");
+    let mut session = Session::default();
+    session.commit_drafts.insert(root.clone(), "下書き".into());
+    session.save_to(&session_path).unwrap();
+
+    let ui = Workspace::open_with_session(cx, &[&subdir], Some(session_path));
+    ui.cx.cx.read(|cx| {
+        let tab = ui.view.read(cx).current().unwrap();
+        assert_eq!(tab.path, root);
+        assert_eq!(tab.commit_input.read(cx).content.as_ref(), "下書き");
+    });
 }
 
 #[gpui::test]

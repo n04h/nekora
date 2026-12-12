@@ -836,7 +836,7 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
         &path,
         &[
             "for-each-ref",
-            "--format=%(refname)%09%(objectname)",
+            "--format=%(refname)%09%(*objectname)%09%(objectname)",
             "refs/heads",
             "refs/remotes",
             "refs/tags",
@@ -845,9 +845,12 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
     let mut branches = Vec::new();
     let mut tags = Vec::new();
     for line in refs.lines() {
-        if let Some((r, oid)) = line.split_once('\t') {
+        let mut fields = line.split('\t');
+        if let (Some(r), Some(peeled), Some(oid)) = (fields.next(), fields.next(), fields.next()) {
             if let Some(name) = r.strip_prefix("refs/tags/") {
-                tags.push((name.into(), oid.into()));
+                // Sidebar actions (including Copy Commit SHA) target the commit.
+                let target = if peeled.is_empty() { oid } else { peeled };
+                tags.push((name.into(), target.into()));
             } else if !r.ends_with("/HEAD") {
                 branches.push(Branch {
                     name: r
@@ -2248,19 +2251,53 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
             &["switch", "-c", local_name, "--track", "--", &remote_ref],
         )?;
     } else {
+        let mut restore = None;
         if update {
             let local = resolve_commit(path, local_ref)?;
-            if !is_ancestor(path, &local, &target)? && !is_ancestor(path, &target, &local)? {
+            let fast_forward = is_ancestor(path, &local, &target)?;
+            if !fast_forward && !is_ancestor(path, &target, &local)? {
                 bail!(tr!(
                     "The local and remote branches have diverged. Merge or rebase them before updating.",
                     "ローカルとリモートの履歴が分岐しています。上書きせず更新を中止しました。マージまたはrebaseで統合してください"
                 ));
             }
+            // Switching to the old local tip may succeed even when the fetched
+            // tip would overwrite local work. Check the final tree before switching.
+            let previous = text(path, &["branch", "--show-current"])?;
+            if previous != local_name
+                && let Ok(head) = resolve_commit(path, "HEAD")
+            {
+                if fast_forward && local != target {
+                    run(
+                        path,
+                        &["read-tree", "--dry-run", "-m", "-u", &head, &target],
+                    )?;
+                }
+                restore = Some((previous, head, local));
+            }
         }
         text(path, &["switch", "--", local_name])?;
         // Git protects staged/working changes and branches checked out in other worktrees.
-        if update {
-            text(path, &["merge", "--ff-only", "--no-edit", &target])?;
+        if update && let Err(error) = text(path, &["merge", "--ff-only", "--no-edit", &target]) {
+            // A late failure (for example, a merge option error) can still occur.
+            // Never force a checkout or undo a concurrent change to the destination.
+            if let Some((previous, head, local)) = restore
+                && text(path, &["symbolic-ref", "-q", "HEAD"]).as_deref().ok() == Some(local_ref)
+                && resolve_commit(path, "HEAD").as_deref().ok() == Some(local.as_str())
+            {
+                let restored = if previous.is_empty() {
+                    run(path, &["switch", "--detach", "--", &head])
+                } else {
+                    run(path, &["switch", "--no-guess", "--", &previous])
+                };
+                if let Err(restore_error) = restored {
+                    bail!(tr_format!(
+                        "{error}\nCould not restore the previous checkout: {restore_error}",
+                        "{error}\n元のチェックアウトに戻せませんでした: {restore_error}"
+                    ));
+                }
+            }
+            return Err(error);
         }
         if existing.is_some_and(|(_, upstream)| upstream.is_empty()) {
             text(

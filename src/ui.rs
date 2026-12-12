@@ -685,12 +685,9 @@ impl Nekora {
         let commit_input = cx.new(|cx| {
             TextInput::new(tr!("Describe your changes…", "変更内容を入力…"), cx).multiline()
         });
-        if let Some(draft) = self.session.commit_drafts.get(&path) {
-            commit_input.update(cx, |input, _| input.set_content(draft));
-        }
         cx.observe(&commit_input, move |this, input, cx| {
             if this.session_path.is_some()
-                && let Some(tab) = this.tabs.iter().find(|t| t.id == id)
+                && let Some(tab) = this.tabs.iter().find(|t| t.id == id && t.repo.is_some())
             {
                 let content = input.read(cx).content.as_ref();
                 let saved = this.session.commit_drafts.get(&tab.path);

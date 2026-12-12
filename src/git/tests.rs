@@ -1668,6 +1668,59 @@ fn remote_update_rejects_divergence_and_unrelated_upstream_without_switching() {
 }
 
 #[test]
+fn qa_failed_remote_update_leaves_dirty_work_on_the_original_branch() {
+    let (_server, seed, client) = remote_update_fixture();
+    let p = client.path();
+    run(p, &["branch", "feature/ui"]).unwrap();
+    std::fs::write(p.join("shared"), "unfinished work\n").unwrap();
+    commit(seed.path(), "shared", "remote\n", "remote change");
+    run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
+
+    let op = Operation::UpdateLocalFromRemote("origin/feature/ui".into());
+    assert!(operate(p, &op).is_err());
+    assert_eq!(
+        resolve_commit(p, "origin/feature/ui").unwrap(),
+        resolve_commit(seed.path(), "HEAD").unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("shared")).unwrap(),
+        "unfinished work\n"
+    );
+    assert_eq!(text(p, &["branch", "--show-current"]).unwrap(), "main");
+}
+
+#[test]
+fn remote_update_restores_branch_or_detached_head_on_late_merge_failure() {
+    let (_server, seed, client) = remote_update_fixture();
+    let p = client.path();
+    let original = resolve_commit(p, "HEAD").unwrap();
+    run(p, &["branch", "feature/ui"]).unwrap();
+    // Git reads the destination branch's merge options only after switching.
+    run(
+        p,
+        &[
+            "config",
+            "branch.feature/ui.mergeOptions",
+            "--invalid-merge-option",
+        ],
+    )
+    .unwrap();
+    commit(seed.path(), "shared", "remote\n", "advance remote");
+    run(seed.path(), &["push", "origin", "feature/ui"]).unwrap();
+    let op = Operation::UpdateLocalFromRemote("origin/feature/ui".into());
+    for branch in ["main", ""] {
+        if branch.is_empty() {
+            run(p, &["switch", "--detach", &original]).unwrap();
+        }
+        let error = operate(p, &op).unwrap_err().to_string();
+        assert!(error.contains("invalid-merge-option"), "{error}");
+        assert_eq!(text(p, &["branch", "--show-current"]).unwrap(), branch);
+        assert_eq!(resolve_commit(p, "HEAD").unwrap(), original);
+        assert_eq!(resolve_commit(p, "feature/ui").unwrap(), original);
+    }
+}
+
+#[test]
 fn remote_update_preserves_dirty_files_and_blocks_in_progress_operations() {
     let (_server, seed, client) = remote_update_fixture();
     let p = client.path();
@@ -2444,8 +2497,9 @@ fn reveal_old_branch_remote_and_annotated_tag() {
     assert_eq!(repo.commits.len(), 500);
     assert!(!repo.commits.iter().any(|c| c.oid == target));
     assert!(repo.branches.iter().any(|b| b.remote && b.oid == target));
-    let tag_oid = &repo.tags[0].1;
-    assert_ne!(tag_oid, &target);
+    assert_eq!(repo.tags[0].1, target);
+    let tag_oid = text(p, &["rev-parse", "refs/tags/old-tag"]).unwrap();
+    assert_ne!(tag_oid, target);
     assert_eq!(
         detail(p, &Selection::Commit(tag_oid.clone()))
             .unwrap()
