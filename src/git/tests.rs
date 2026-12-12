@@ -1781,12 +1781,7 @@ fn delete_local_branch_preserves_files_and_rejects_current_unmerged_and_stale_re
             .to_string()
             .contains("The branch moved")
     );
-    assert!(
-        operate(p, &deletion("unmerged", &feature, BranchDeletion::Local))
-            .unwrap_err()
-            .to_string()
-            .contains("unmerged commits")
-    );
+    assert!(operate(p, &deletion("unmerged", &feature, BranchDeletion::Local)).is_err());
     assert_eq!(resolve_commit(p, "refs/heads/unmerged").unwrap(), feature);
     assert!(operate(p, &deletion("--help", &base, BranchDeletion::Local)).is_err());
     assert!(operate(p, &deletion("unmerged", &base, BranchDeletion::ForceLocal)).is_err());
@@ -1797,6 +1792,30 @@ fn delete_local_branch_preserves_files_and_rejects_current_unmerged_and_stale_re
     )
     .unwrap();
     assert!(resolve_commit(p, "refs/heads/unmerged").is_err());
+}
+
+#[test]
+fn branch_deletion_checks_the_upstream_then_falls_back_to_head() {
+    let d = fixture();
+    let p = d.path();
+    commit(p, "base", "base", "base");
+    run(p, &["branch", "upstream"]).unwrap();
+    commit(p, "feature", "feature", "feature");
+    run(p, &["branch", "topic"]).unwrap();
+    let tip = resolve_commit(p, "topic").unwrap();
+    let mode = || local_branch_deletion_mode(p, "topic", &tip).unwrap();
+
+    assert_eq!(mode(), BranchDeletion::Local);
+    run(p, &["branch", "--set-upstream-to=upstream", "topic"]).unwrap();
+    assert_eq!(mode(), BranchDeletion::ForceLocal);
+    run(p, &["branch", "-d", "upstream"]).unwrap();
+    assert_eq!(mode(), BranchDeletion::Local);
+    run(p, &["branch", "upstream", "topic"]).unwrap();
+    run(p, &["switch", "--detach", "HEAD~1"]).unwrap();
+    assert_eq!(mode(), BranchDeletion::Local);
+    run(p, &["branch", "--unset-upstream", "topic"]).unwrap();
+    run(p, &["switch", "--orphan", "empty"]).unwrap();
+    assert_eq!(mode(), BranchDeletion::ForceLocal);
 }
 
 #[test]

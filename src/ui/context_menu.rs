@@ -1,6 +1,6 @@
 use super::{
-    CONTROL, GitActionMenu, LINE, MINT, Nekora, PANEL, ToolbarHint, branch_label, button, column,
-    icon, muted, row, shorten_path,
+    CONTROL, GitActionMenu, LINE, MINT, Nekora, Notice, PANEL, ToolbarHint, branch_label, button,
+    button_control, column, icon, muted, row, shorten_path,
 };
 use crate::git::{self, BranchDeletion, Operation};
 use crate::i18n::{tr, tr_format};
@@ -24,6 +24,7 @@ impl Nekora {
             branch: None,
             delete_branches: vec![],
             confirmation: None,
+            merge_check: None,
             worktree: Some(target),
             diff_hunk: None,
         });
@@ -326,6 +327,7 @@ impl Nekora {
             delete_branches: branch.clone().into_iter().collect(),
             branch,
             confirmation: None,
+            merge_check: None,
             worktree: None,
             diff_hunk: None,
         });
@@ -360,6 +362,54 @@ impl Nekora {
         }
     }
 
+    fn prepare_branch_deletion(&mut self, branch: &git::Branch, cx: &mut Context<Self>) {
+        let Some(repo) = self.current().and_then(|tab| tab.repo.as_ref()) else {
+            return;
+        };
+        let path = repo.path.clone();
+        let Some(menu) = &mut self.git_action_menu else {
+            return;
+        };
+        menu.confirmation = Some(Operation::DeleteBranch {
+            name: branch.name.clone(),
+            expected_oid: branch.oid.clone(),
+            mode: if branch.remote {
+                BranchDeletion::Remote
+            } else {
+                BranchDeletion::Local
+            },
+        });
+        if branch.remote {
+            return;
+        }
+        let (name, oid) = (branch.name.clone(), branch.oid.clone());
+        let check = cx
+            .background_executor()
+            .spawn(async move { git::local_branch_deletion_mode(&path, &name, &oid) });
+        // Closing the menu drops the task, so its result cannot affect another dialog.
+        menu.merge_check = Some(cx.spawn(async move |weak, cx| {
+            let result = check.await;
+            let _ = weak.update(cx, |this, cx| {
+                let Some(menu) = &mut this.git_action_menu else {
+                    return;
+                };
+                menu.merge_check = None;
+                match result {
+                    Ok(checked_mode) => {
+                        if let Some(Operation::DeleteBranch { mode, .. }) = &mut menu.confirmation {
+                            *mode = checked_mode;
+                        }
+                    }
+                    Err(error) => {
+                        this.git_action_menu = None;
+                        this.notice = Some(Notice::new(error.to_string(), true, cx));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn delete_branch_confirmation(
         &self,
         menu: &GitActionMenu,
@@ -374,48 +424,25 @@ impl Nekora {
         else {
             return div().into_any_element();
         };
-        let (title, description, confirm_label) = match mode {
-            BranchDeletion::Local => (
-                tr!(
-                    "Delete this local branch?",
-                    "ローカルブランチを削除しますか？"
-                ),
-                tr!(
-                    "Deletes the local branch if it has been merged.",
-                    "マージ済みのローカルブランチを削除します。"
-                ),
-                tr!("Delete", "削除する"),
-            ),
-            BranchDeletion::ForceLocal => (
-                tr!(
-                    "Force delete this local branch?",
-                    "ローカルブランチを強制削除しますか？"
-                ),
-                tr!(
-                    "This deletes the local branch even if it has unmerged commits. Commits unique to this branch may become unreachable.",
-                    "未マージのコミットがあってもローカルブランチを削除します。このブランチだけにあるコミットは参照できなくなる可能性があります。"
-                ),
-                tr!("Force Delete", "強制削除する"),
-            ),
-            BranchDeletion::Remote => (
-                tr!(
-                    "Delete this remote branch?",
-                    "リモートブランチを削除しますか？"
-                ),
-                tr!(
-                    "This deletes the branch from the server for everyone using this remote. The local branch is kept.",
-                    "サーバー上のブランチを削除します。このリモートを利用する他の人にも反映されます。ローカルブランチは残ります。"
-                ),
-                tr!("Delete", "削除する"),
-            ),
+        let title = if *mode == BranchDeletion::Remote {
+            tr!(
+                "Delete this remote branch?",
+                "リモートブランチを削除しますか？"
+            )
+        } else {
+            tr!(
+                "Delete this local branch?",
+                "ローカルブランチを削除しますか？"
+            )
         };
         let id = menu.tab_id;
         let op = op.clone();
-        let ready = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id == id)
-            .is_some_and(|tab| !tab.busy && !tab.loading);
+        let ready = menu.merge_check.is_none()
+            && self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .is_some_and(|tab| !tab.busy && !tab.loading);
         div()
             .id("delete-branch-overlay")
             .absolute()
@@ -467,33 +494,24 @@ impl Nekora {
                         "コミット {}",
                         &expected_oid[..expected_oid.len().min(7)]
                     )))
-                    .child(div().child(description))
-                    .when(*mode == BranchDeletion::Local, |s| {
-                        s.child(
-                            button(
-                                "request-force-delete-branch",
-                                tr!("Review Force Delete…", "強制削除の確認へ"),
-                                "git-branch",
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(Operation::DeleteBranch { mode, .. }) = this
-                                    .git_action_menu
-                                    .as_mut()
-                                    .and_then(|menu| menu.confirmation.as_mut())
-                                {
-                                    *mode = BranchDeletion::ForceLocal;
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                    })
+                    .when(menu.merge_check.is_some(), |s| s.child(muted(tr!("Checking merge status…", "マージ状態を確認中…"))))
+                    .when(*mode == BranchDeletion::ForceLocal, |s| s.child(
+                        super::identified(div(), "unmerged-branch-note").child(tr!(
+                            "This branch has unmerged commits. Deleting it may make those commits unreachable.",
+                            "未マージのコミットがあります。削除すると、そのコミットを参照できなくなる場合があります。"
+                        ))
+                    ))
+                    .when(*mode == BranchDeletion::Remote, |s| s.child(div().child(tr!(
+                        "This deletes the branch from the server for everyone using this remote. The local branch is kept.",
+                        "サーバー上のブランチを削除します。このリモートを利用する他の人にも反映されます。ローカルブランチは残ります。"
+                    ))))
                     .child(
                         row()
                             .justify_end()
                             .gap(rems(8. / 16.))
                             .child(
-                                button("cancel-delete-branch", tr!("Cancel", "キャンセル"), "x")
+                                button_control("cancel-delete-branch")
+                                    .child(tr!("Cancel", "キャンセル"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.git_action_menu = None;
                                         window.focus(&this.focus);
@@ -501,7 +519,8 @@ impl Nekora {
                                     })),
                             )
                             .child(
-                                button("confirm-delete-branch", confirm_label, "x")
+                                button_control("confirm-delete-branch")
+                                    .child(tr!("Delete", "削除する"))
                                     .text_color(rgb(0xff9292))
                                     .when(!ready, |s| s.opacity(0.4).cursor_default().tab_index(-1))
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -642,15 +661,7 @@ impl Nekora {
                     .find(|branch| branch.name == *name && branch.remote == *remote)?;
                 let used = !remote && repo.worktrees.iter().any(|tree| tree.branch == *name);
                 let enabled = ready && !progress && !used;
-                let op = Operation::DeleteBranch {
-                    name: name.clone(),
-                    mode: if *remote {
-                        BranchDeletion::Remote
-                    } else {
-                        BranchDeletion::Local
-                    },
-                    expected_oid: branch.oid.clone(),
-                };
+                let branch = branch.clone();
                 Some(
                     button(
                         SharedString::from(format!("delete-branch-{remote}-{name}")),
@@ -677,8 +688,8 @@ impl Nekora {
                     .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        if enabled && let Some(menu) = &mut this.git_action_menu {
-                            menu.confirmation = Some(op.clone());
+                        if enabled {
+                            this.prepare_branch_deletion(&branch, cx);
                             window.focus(&this.focus);
                             cx.notify();
                         }

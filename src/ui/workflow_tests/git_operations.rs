@@ -101,13 +101,14 @@ fn branch_tree_cherry_pick_checkout_and_delete(cx: &mut TestAppContext) {
     ui.ready();
     ui.context_menu("branch-tree-1-false-merged");
     ui.click("delete-branch-false-merged");
+    assert!(ui.cx.debug_bounds("unmerged-branch-note").is_none());
     assert_eq!(git(path, &["branch", "--list", "merged"]).trim(), "merged");
     ui.click("confirm-delete-branch");
     assert_eq!(git(path, &["branch", "--list", "merged"]), "");
 }
 
 #[gpui::test]
-fn unmerged_local_branch_requires_explicit_force_confirmation(cx: &mut TestAppContext) {
+fn unmerged_local_branch_shows_note_and_uses_the_same_delete_button(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();
     git(path, &["switch", "-c", "topic"]);
@@ -118,18 +119,13 @@ fn unmerged_local_branch_requires_explicit_force_confirmation(cx: &mut TestAppCo
 
     ui.context_menu("branch-tree-1-false-topic");
     ui.click("delete-branch-false-topic");
-    ui.click("confirm-delete-branch");
-    assert_eq!(git(path, &["rev-parse", "topic"]), tip);
-
-    ui.context_menu("branch-tree-1-false-topic");
-    ui.click("delete-branch-false-topic");
-    ui.click("request-force-delete-branch");
+    assert!(ui.cx.debug_bounds("unmerged-branch-note").is_some());
     ui.click("cancel-delete-branch");
     assert_eq!(git(path, &["rev-parse", "topic"]), tip);
 
     ui.context_menu("branch-tree-1-false-topic");
     ui.click("delete-branch-false-topic");
-    ui.click("request-force-delete-branch");
+    assert!(ui.cx.debug_bounds("unmerged-branch-note").is_some());
     assert_eq!(git(path, &["rev-parse", "topic"]), tip);
     ui.click("confirm-delete-branch");
     assert_eq!(git(path, &["branch", "--list", "topic"]), "");
@@ -268,7 +264,7 @@ fn remote_branch_update_and_confirmed_deletion_preserve_local_branch(cx: &mut Te
     );
     ui.context_menu("branch-tree-1-true-origin/topic");
     ui.click("delete-branch-true-origin/topic");
-    assert!(ui.cx.debug_bounds("request-force-delete-branch").is_none());
+    assert!(ui.cx.debug_bounds("unmerged-branch-note").is_none());
     assert!(!git(remote.path(), &["branch", "--list", "topic"]).is_empty());
     ui.click("confirm-delete-branch");
     assert_eq!(git(remote.path(), &["branch", "--list", "topic"]), "");

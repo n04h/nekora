@@ -137,7 +137,6 @@ enum PanelSide {
     Inspector,
 }
 
-#[derive(Clone)]
 struct GitActionMenu {
     tab_id: usize,
     position: Point<Pixels>,
@@ -146,6 +145,7 @@ struct GitActionMenu {
     branch: Option<(String, bool)>,
     delete_branches: Vec<(String, bool)>,
     confirmation: Option<Operation>,
+    merge_check: Option<Task<()>>,
     worktree: Option<git::Worktree>,
     diff_hunk: Option<diff_view::DiffHunkTarget>,
 }

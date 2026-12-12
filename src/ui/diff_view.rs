@@ -1194,6 +1194,7 @@ impl Nekora {
                         branch: None,
                         delete_branches: Vec::new(),
                         confirmation: None,
+                        merge_check: None,
                         worktree: None,
                         diff_hunk: Some(target),
                     });

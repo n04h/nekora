@@ -2212,15 +2212,7 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
     } else {
         if update {
             let local = resolve_commit(path, local_ref)?;
-            let ancestor = |a: &str, b: &str| -> Result<bool> {
-                let output = command(path, &["merge-base", "--is-ancestor", a, b]).output()?;
-                match output.status.code() {
-                    Some(0) => Ok(true),
-                    Some(1) => Ok(false),
-                    _ => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
-                }
-            };
-            if !ancestor(&local, &target)? && !ancestor(&target, &local)? {
+            if !is_ancestor(path, &local, &target)? && !is_ancestor(path, &target, &local)? {
                 bail!(tr!(
                     "The local and remote branches have diverged. Merge or rebase them before updating.",
                     "ローカルとリモートの履歴が分岐しています。上書きせず更新を中止しました。マージまたはrebaseで統合してください"
@@ -2254,6 +2246,35 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
             "Switched to {local_name}",
             "{local_name} に切り替えました"
         ))
+    }
+}
+
+fn is_ancestor(path: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let output = command(path, &["merge-base", "--is-ancestor", ancestor, descendant]).output()?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+    }
+}
+
+pub fn local_branch_deletion_mode(path: &Path, name: &str, oid: &str) -> Result<BranchDeletion> {
+    // Like git branch -d, compare with the upstream when it resolves, otherwise with HEAD.
+    let base = match resolve_commit(path, &format!("{name}@{{upstream}}")) {
+        Ok(upstream) => upstream,
+        Err(_) => {
+            let head = command(path, &["rev-parse", "--verify", "--quiet", "HEAD"]).output()?;
+            if head.status.code() == Some(1) {
+                // An unborn HEAD contains no commits.
+                return Ok(BranchDeletion::ForceLocal);
+            }
+            String::from_utf8(checked_stdout(head)?)?
+        }
+    };
+    if is_ancestor(path, oid, base.trim_end())? {
+        Ok(BranchDeletion::Local)
+    } else {
+        Ok(BranchDeletion::ForceLocal)
     }
 }
 
@@ -2315,14 +2336,12 @@ fn delete_branch(
                 "使用中のブランチは削除できません。別のブランチへ切り替えてください（他のワークツリーも含みます）"
             ));
         }
-        if mode == BranchDeletion::ForceLocal {
-            text(path, &["branch", "-D", "--", name])?;
+        let flag = if mode == BranchDeletion::ForceLocal {
+            "-D"
         } else {
-            text(path, &["branch", "-d", "--", name]).with_context(|| tr!(
-                "Could not delete the branch. To discard unmerged commits, choose Force Delete in the deletion dialog.",
-                "ブランチを削除できませんでした。未マージのコミットが不要な場合は、削除ダイアログで「強制削除の確認へ」を選んでください。"
-            ))?;
-        }
+            "-d"
+        };
+        text(path, &["branch", flag, "--", name])?;
         Ok(tr_format!(
             "Deleted local branch {name}",
             "ローカルブランチ {name} を削除しました"
