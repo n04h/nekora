@@ -13,6 +13,8 @@ trap 'rm -rf "$run_dir"' EXIT
 app="$run_dir/Nekora.app"
 ditto dist/Nekora.app "$app"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier jp.n04h.nekora.e2e.${run_dir##*.}" "$app/Contents/Info.plist"
+# Keep session files isolated even when XCTest omits the --no-session launch argument.
+/usr/libexec/PlistBuddy -c "Add :LSEnvironment:HOME string $run_dir" "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 export TEST_RUNNER_NEKORA_APP_PATH="$app"
 # /usr/bin/git invokes xcrun, which cannot run inside the Xcode test runner.
