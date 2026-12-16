@@ -6,6 +6,12 @@ use crate::git::{self, BranchDeletion, Operation};
 use crate::i18n::{tr, tr_format};
 use gpui::{prelude::*, *};
 
+#[derive(Default)]
+pub(super) struct LocalBranchFolder {
+    targets: Vec<git::LocalBranchDeletion>,
+    in_use: Vec<String>,
+}
+
 impl Nekora {
     pub(super) fn open_worktree_actions(
         &mut self,
@@ -23,6 +29,7 @@ impl Nekora {
             oid: target.head.clone(),
             branch: None,
             delete_branches: vec![],
+            local_folder: None,
             confirmation: None,
             merge_check: None,
             worktree: Some(target),
@@ -325,6 +332,7 @@ impl Nekora {
             title,
             oid,
             delete_branches: branch.clone().into_iter().collect(),
+            local_folder: None,
             branch,
             confirmation: None,
             merge_check: None,
@@ -362,7 +370,45 @@ impl Nekora {
         }
     }
 
-    fn prepare_branch_deletion(&mut self, branch: &git::Branch, cx: &mut Context<Self>) {
+    pub(super) fn open_local_folder_actions(
+        &mut self,
+        tab_id: usize,
+        folder: &str,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self
+            .current()
+            .filter(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.repo.as_ref())
+        else {
+            return;
+        };
+        let prefix = format!("{folder}/");
+        let mut selection = LocalBranchFolder::default();
+        for branch in &repo.branches {
+            if branch.remote || !branch.name.starts_with(&prefix) {
+                continue;
+            }
+            if branch.name == repo.branch
+                || repo.worktrees.iter().any(|tree| tree.branch == branch.name)
+            {
+                selection.in_use.push(branch.name.clone());
+            } else {
+                selection.targets.push(git::LocalBranchDeletion {
+                    name: branch.name.clone(),
+                    expected_oid: branch.oid.clone(),
+                    unmerged: false,
+                });
+            }
+        }
+        self.open_git_actions(tab_id, prefix, String::new(), None, position, cx);
+        if let Some(menu) = &mut self.git_action_menu {
+            menu.local_folder = Some(selection);
+        }
+    }
+
+    fn prepare_branch_deletion(&mut self, mut op: Operation, cx: &mut Context<Self>) {
         let Some(repo) = self.current().and_then(|tab| tab.repo.as_ref()) else {
             return;
         };
@@ -370,22 +416,39 @@ impl Nekora {
         let Some(menu) = &mut self.git_action_menu else {
             return;
         };
-        menu.confirmation = Some(Operation::DeleteBranch {
-            name: branch.name.clone(),
-            expected_oid: branch.oid.clone(),
-            mode: if branch.remote {
-                BranchDeletion::Remote
-            } else {
-                BranchDeletion::Local
-            },
-        });
-        if branch.remote {
+        if matches!(
+            op,
+            Operation::DeleteBranch {
+                mode: BranchDeletion::Remote,
+                ..
+            }
+        ) {
+            menu.confirmation = Some(op);
             return;
         }
-        let (name, oid) = (branch.name.clone(), branch.oid.clone());
-        let check = cx
-            .background_executor()
-            .spawn(async move { git::local_branch_deletion_mode(&path, &name, &oid) });
+        menu.confirmation = Some(op.clone());
+        let check = cx.background_executor().spawn(async move {
+            match &mut op {
+                Operation::DeleteBranch {
+                    name,
+                    expected_oid,
+                    mode,
+                } => {
+                    *mode = git::local_branch_deletion_mode(&path, name, expected_oid)?;
+                }
+                Operation::DeleteLocalBranches(branches) => {
+                    for branch in branches {
+                        branch.unmerged = git::local_branch_deletion_mode(
+                            &path,
+                            &branch.name,
+                            &branch.expected_oid,
+                        )? == BranchDeletion::ForceLocal;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            Ok::<_, anyhow::Error>(op)
+        });
         // Closing the menu drops the task, so its result cannot affect another dialog.
         menu.merge_check = Some(cx.spawn(async move |weak, cx| {
             let result = check.await;
@@ -395,11 +458,7 @@ impl Nekora {
                 };
                 menu.merge_check = None;
                 match result {
-                    Ok(checked_mode) => {
-                        if let Some(Operation::DeleteBranch { mode, .. }) = &mut menu.confirmation {
-                            *mode = checked_mode;
-                        }
-                    }
+                    Ok(checked) => menu.confirmation = Some(checked),
                     Err(error) => {
                         this.git_action_menu = None;
                         this.notice = Some(Notice::new(error.to_string(), true, cx));
@@ -446,6 +505,59 @@ impl Nekora {
                     details,
                     "rebase",
                     tr!("Rebase", "リベースする"),
+                )
+            }
+            Operation::DeleteLocalBranches(branches) => {
+                let mut list = column()
+                    .id("folder-branch-list")
+                    .max_h(rems(16.))
+                    .overflow_y_scroll()
+                    .gap(rems(0.5))
+                    .children(branches.iter().map(|branch| {
+                        let oid = &branch.expected_oid;
+                        column().flex_none().child(branch.name.clone()).child(
+                            row()
+                                .gap(rems(0.5))
+                                .child(muted(oid[..oid.len().min(7)].to_owned()))
+                                .when(branch.unmerged, |s| {
+                                    s.child(
+                                        muted(tr!("Unmerged", "未マージ"))
+                                            .text_color(rgb(0xff9292)),
+                                    )
+                                }),
+                        )
+                    }));
+                if let Some(folder) = &menu.local_folder {
+                    list = list.children(folder.in_use.iter().map(|name| {
+                        muted(tr_format!(
+                            "{name} (checked out, kept)",
+                            "{name}（使用中のため除外）"
+                        ))
+                        .flex_none()
+                    }));
+                }
+                let details = column().gap(rems(0.75))
+                    .child(tr_format!(
+                        "Local branches to delete under {}: {}",
+                        "{} 配下のローカルブランチを{}件削除します。",
+                        menu.title, branches.len()
+                    ))
+                    .child(list)
+                    .when(menu.merge_check.is_some(), |s| s.child(muted(tr!("Checking merge status…", "マージ状態を確認中…"))))
+                    .when(branches.iter().any(|b| b.unmerged), |s| s.child(
+                        super::identified(div(), "unmerged-branch-note").child(tr!(
+                            "Deleting unmerged branches may make their commits unreachable.",
+                            "未マージのブランチを削除すると、そのコミットを参照できなくなる場合があります。"
+                        ))
+                    ));
+                (
+                    tr!(
+                        "Delete local branches?",
+                        "ローカルブランチを一括削除しますか？"
+                    ),
+                    details,
+                    "delete-local-branches",
+                    tr!("Delete", "削除する"),
                 )
             }
             Operation::DeleteBranch {
@@ -598,6 +710,64 @@ impl Nekora {
         };
         let ready = !tab.busy && !tab.loading;
         let progress = repo.cherry_pick_in_progress || repo.rebase_in_progress;
+        if let Some(folder) = &menu.local_folder {
+            let count = folder.targets.len();
+            let enabled = ready && !progress && count > 0;
+            let targets = folder.targets.clone();
+            let contents = column()
+                .flex_none()
+                .gap(rems(4. / 16.))
+                .child(
+                    column()
+                        .px(px(10.))
+                        .py(rems(0.5))
+                        .gap(rems(0.25))
+                        .child(muted(tr!(
+                            "Local Branch Folder",
+                            "ローカルブランチのフォルダ"
+                        )))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(menu.title.clone()),
+                        )
+                        .when(!folder.in_use.is_empty(), |s| {
+                            s.child(muted(tr_format!(
+                                "Checked out and excluded: {}",
+                                "使用中の{}件は削除対象外です",
+                                folder.in_use.len()
+                            )))
+                        }),
+                )
+                .child(div().h(px(1.)).bg(rgb(LINE)))
+                .child(
+                    button(
+                        "delete-local-branches",
+                        &tr_format!(
+                            "Delete Branches in Folder ({count})…",
+                            "配下のブランチを一括削除（{count}件）…"
+                        ),
+                        "git-branch",
+                    )
+                    .text_color(rgb(0xff9292))
+                    .h_auto()
+                    .min_h(rems(28. / 16.))
+                    .py(rems(4. / 16.))
+                    .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if enabled {
+                            this.prepare_branch_deletion(
+                                Operation::DeleteLocalBranches(targets.clone()),
+                                cx,
+                            );
+                            window.focus(&this.focus);
+                            cx.notify();
+                        }
+                    })),
+                );
+            return self.git_action_popup(menu, window, 166., contents, cx);
+        }
         let stash = repo.stashes.iter().find(|stash| stash.oid == menu.oid);
         let search_results = self
             .history_search
@@ -733,7 +903,15 @@ impl Nekora {
                     .find(|branch| branch.name == *name && branch.remote == *remote)?;
                 let used = !remote && repo.worktrees.iter().any(|tree| tree.branch == *name);
                 let enabled = ready && !progress && !used;
-                let branch = branch.clone();
+                let op = Operation::DeleteBranch {
+                    name: branch.name.clone(),
+                    expected_oid: branch.oid.clone(),
+                    mode: if branch.remote {
+                        BranchDeletion::Remote
+                    } else {
+                        BranchDeletion::Local
+                    },
+                };
                 Some(
                     button(
                         SharedString::from(format!("delete-branch-{remote}-{name}")),
@@ -761,7 +939,7 @@ impl Nekora {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         if enabled {
-                            this.prepare_branch_deletion(&branch, cx);
+                            this.prepare_branch_deletion(op.clone(), cx);
                             window.focus(&this.focus);
                             cx.notify();
                         }
@@ -801,6 +979,115 @@ impl Nekora {
                 ))
             })
             .collect();
+        let height = 166.
+            + actions.len() as f32 * 32.
+            + delete_actions.len() as f32 * 36.
+            + if show_in_graph { 32. } else { 0. }
+            + worktree_buttons.len() as f32 * 52.;
+        let id = menu.tab_id;
+        let oid = menu.oid.clone();
+        let reveal_oid = oid.clone();
+        let contents = column()
+            .flex_none()
+            .gap(rems(4. / 16.))
+            .child(
+                column()
+                    .px(px(10.))
+                    .py(rems(8. / 16.))
+                    .gap(rems(4. / 16.))
+                    .child(muted(if stash.is_some() {
+                        tr!("Stash", "スタッシュ")
+                    } else {
+                        match menu.branch {
+                            Some((_, true)) => tr!("Remote Branch", "リモートブランチ"),
+                            Some((_, false)) => tr!("Local Branch", "ローカルブランチ"),
+                            None => tr!("Commit / Tag", "コミット / タグ"),
+                        }
+                    }))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(menu.title.clone()),
+                    )
+                    .child(muted(tr_format!(
+                        "{} · Apply to: {}",
+                        "{} · 適用先: {}",
+                        &menu.oid[..menu.oid.len().min(7)],
+                        branch_label(&repo.branch)
+                    ))),
+            )
+            .child(div().h(px(1.)).bg(rgb(LINE)))
+            .when(show_in_graph, |menu| {
+                menu.child(
+                    button(
+                        "reveal-search-result",
+                        tr!("Show in Graph", "グラフで表示"),
+                        "git-branch",
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.git_action_menu = None;
+                        this.jump_to_commit(id, reveal_oid.clone(), cx);
+                        window.focus(&this.focus);
+                    })),
+                )
+            })
+            .children(
+                actions
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, icon, op, enabled))| {
+                        button(("git-action", index), label, icon)
+                            .min_h(rems(28. / 16.))
+                            .h_auto()
+                            .py(rems(4. / 16.))
+                            .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if enabled {
+                                    if matches!(op, Operation::Rebase { .. }) {
+                                        if let Some(menu) = &mut this.git_action_menu {
+                                            menu.confirmation = Some(op.clone());
+                                            cx.notify();
+                                        }
+                                    } else {
+                                        this.operate(id, op.clone(), cx);
+                                    }
+                                }
+                            }))
+                    }),
+            )
+            .when(!delete_actions.is_empty(), |s| {
+                s.child(div().h(px(1.)).bg(rgb(LINE)))
+            })
+            .children(delete_actions)
+            .when(!worktree_buttons.is_empty(), |s| {
+                s.child(div().h(px(1.)).bg(rgb(LINE)))
+            })
+            .children(worktree_buttons)
+            .child(
+                button(
+                    "copy-action-oid",
+                    tr!("Copy Commit SHA", "コミットSHAをコピー"),
+                    "copy",
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
+                    this.git_action_menu = None;
+                    cx.notify();
+                })),
+            );
+        self.git_action_popup(menu, window, height, contents, cx)
+    }
+
+    fn git_action_popup(
+        &self,
+        menu: &GitActionMenu,
+        window: &Window,
+        height: f32,
+        contents: Div,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let scale = f32::from(window.rem_size()) / 16.;
         let viewport = window.viewport_size();
         let width = 380_f32.min(f32::from(viewport.width) - 24.);
@@ -808,19 +1095,8 @@ impl Nekora {
             .clamp(12., (f32::from(viewport.width) - width - 12.).max(12.));
         let y = f32::from(menu.position.y).clamp(
             50.,
-            (f32::from(viewport.height)
-                - (166.
-                    + actions.len() as f32 * 32.
-                    + delete_actions.len() as f32 * 36.
-                    + if show_in_graph { 32. } else { 0. }
-                    + worktree_buttons.len() as f32 * 52.)
-                    * scale
-                - 12.)
-                .max(50.),
+            (f32::from(viewport.height) - height * scale - 12.).max(50.),
         );
-        let id = menu.tab_id;
-        let oid = menu.oid.clone();
-        let reveal_oid = oid.clone();
         div()
             .id("git-actions-dismiss-layer")
             .absolute()
@@ -855,92 +1131,7 @@ impl Nekora {
                     .shadow_lg()
                     .occlude()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        column()
-                            .px(px(10.))
-                            .py(rems(8. / 16.))
-                            .gap(rems(4. / 16.))
-                            .child(muted(if stash.is_some() {
-                                tr!("Stash", "スタッシュ")
-                            } else {
-                                match menu.branch {
-                                    Some((_, true)) => tr!("Remote Branch", "リモートブランチ"),
-                                    Some((_, false)) => tr!("Local Branch", "ローカルブランチ"),
-                                    None => tr!("Commit / Tag", "コミット / タグ"),
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(menu.title.clone()),
-                            )
-                            .child(muted(tr_format!(
-                                "{} · Apply to: {}",
-                                "{} · 適用先: {}",
-                                &menu.oid[..menu.oid.len().min(7)],
-                                branch_label(&repo.branch)
-                            ))),
-                    )
-                    .child(div().h(px(1.)).bg(rgb(LINE)))
-                    .when(show_in_graph, |menu| {
-                        menu.child(
-                            button(
-                                "reveal-search-result",
-                                tr!("Show in Graph", "グラフで表示"),
-                                "git-branch",
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.git_action_menu = None;
-                                    this.jump_to_commit(id, reveal_oid.clone(), cx);
-                                    window.focus(&this.focus);
-                                },
-                            )),
-                        )
-                    })
-                    .children(actions.into_iter().enumerate().map(
-                        |(index, (label, icon, op, enabled))| {
-                            button(("git-action", index), label, icon)
-                                .min_h(rems(28. / 16.))
-                                .h_auto()
-                                .py(rems(4. / 16.))
-                                .when(!enabled, |s| s.opacity(0.4).cursor_default().tab_index(-1))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if enabled {
-                                        if matches!(op, Operation::Rebase { .. }) {
-                                            if let Some(menu) = &mut this.git_action_menu {
-                                                menu.confirmation = Some(op.clone());
-                                                cx.notify();
-                                            }
-                                        } else {
-                                            this.operate(id, op.clone(), cx);
-                                        }
-                                    }
-                                }))
-                        },
-                    ))
-                    .when(!delete_actions.is_empty(), |s| {
-                        s.child(div().h(px(1.)).bg(rgb(LINE)))
-                    })
-                    .children(delete_actions)
-                    .when(!worktree_buttons.is_empty(), |s| {
-                        s.child(div().h(px(1.)).bg(rgb(LINE)))
-                    })
-                    .children(worktree_buttons)
-                    .child(
-                        button(
-                            "copy-action-oid",
-                            tr!("Copy Commit SHA", "コミットSHAをコピー"),
-                            "copy",
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
-                            this.git_action_menu = None;
-                            cx.notify();
-                        })),
-                    )
+                    .child(contents)
                     .child(
                         button("dismiss-git-actions", tr!("Close", "閉じる"), "x").on_click(
                             cx.listener(|this, _, _, cx| {

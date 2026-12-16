@@ -1193,6 +1193,7 @@ impl Nekora {
                         oid: String::new(),
                         branch: None,
                         delete_branches: Vec::new(),
+                        local_folder: None,
                         confirmation: None,
                         merge_check: None,
                         worktree: None,

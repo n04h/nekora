@@ -1921,6 +1921,38 @@ fn delete_local_branch_preserves_files_and_rejects_current_unmerged_and_stale_re
 }
 
 #[test]
+fn local_branch_folder_validates_all_tips_and_worktrees_before_deleting() {
+    let dir = fixture();
+    let path = dir.path();
+    commit(path, "base", "base", "base");
+    let original = resolve_commit(path, "HEAD").unwrap();
+    let mut targets = Vec::new();
+    for name in ["codex/first", "codex/second"] {
+        run(path, &["branch", name]).unwrap();
+        targets.push(LocalBranchDeletion {
+            name: name.into(),
+            expected_oid: original.clone(),
+            unmerged: false,
+        });
+    }
+    let op = Operation::DeleteLocalBranches(targets);
+    commit(path, "next", "next", "next");
+    run(path, &["branch", "-f", "codex/second", "HEAD"]).unwrap();
+    assert!(operate(path, &op).is_err());
+    assert_eq!(resolve_commit(path, "codex/first").unwrap(), original);
+    assert_eq!(
+        resolve_commit(path, "codex/second").unwrap(),
+        resolve_commit(path, "HEAD").unwrap()
+    );
+
+    run(path, &["branch", "-f", "codex/second", &original]).unwrap();
+    run(path, &["switch", "codex/second"]).unwrap();
+    assert!(operate(path, &op).is_err());
+    assert_eq!(resolve_commit(path, "codex/first").unwrap(), original);
+    assert_eq!(resolve_commit(path, "codex/second").unwrap(), original);
+}
+
+#[test]
 fn branch_deletion_checks_the_upstream_then_falls_back_to_head() {
     let d = fixture();
     let p = d.path();

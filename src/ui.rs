@@ -144,6 +144,7 @@ struct GitActionMenu {
     oid: String,
     branch: Option<(String, bool)>,
     delete_branches: Vec<(String, bool)>,
+    local_folder: Option<context_menu::LocalBranchFolder>,
     confirmation: Option<Operation>,
     merge_check: Option<Task<()>>,
     worktree: Option<git::Worktree>,
@@ -1618,7 +1619,7 @@ impl Nekora {
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             if let Some(oid) = &oid {
                                 cx.stop_propagation();
                                 this.jump_to_commit(id, oid.clone(), cx);
@@ -1630,6 +1631,10 @@ impl Nekora {
                                     event.position,
                                     cx,
                                 );
+                            } else if !remote {
+                                cx.stop_propagation();
+                                this.open_local_folder_actions(id, &branch_name, event.position, cx);
+                                window.focus(&this.focus);
                             }
                         }),
                     )

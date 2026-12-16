@@ -923,8 +923,9 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
             } else if !r.ends_with("/HEAD") {
                 branches.push(Branch {
                     name: r
-                        .trim_start_matches("refs/heads/")
-                        .trim_start_matches("refs/remotes/")
+                        .strip_prefix("refs/heads/")
+                        .or_else(|| r.strip_prefix("refs/remotes/"))
+                        .unwrap_or(r)
                         .into(),
                     oid: oid.into(),
                     remote: r.starts_with("refs/remotes/"),
@@ -1905,6 +1906,13 @@ pub enum BranchDeletion {
 }
 
 #[derive(Clone, Debug)]
+pub struct LocalBranchDeletion {
+    pub name: String,
+    pub expected_oid: String,
+    pub unmerged: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum Operation {
     Fetch,
     Pull,
@@ -1917,6 +1925,7 @@ pub enum Operation {
         mode: BranchDeletion,
         expected_oid: String,
     },
+    DeleteLocalBranches(Vec<LocalBranchDeletion>),
     Worktree {
         target: Worktree,
         action: WorktreeAction,
@@ -2003,6 +2012,7 @@ pub fn operate(path: &Path, op: &Operation) -> Result<String> {
             mode,
             expected_oid,
         } => delete_branch(path, name, *mode, expected_oid),
+        Operation::DeleteLocalBranches(branches) => delete_local_branches(path, branches),
         Operation::Worktree { target, action } => operate_worktree(path, target, action),
         Operation::CheckoutCommit(oid) => {
             let oid = resolve_commit(path, oid)?;
@@ -2469,6 +2479,78 @@ pub fn local_branch_deletion_mode(path: &Path, name: &str, oid: &str) -> Result<
     } else {
         Ok(BranchDeletion::ForceLocal)
     }
+}
+
+fn validate_local_branch_deletions<'a>(
+    path: &Path,
+    branches: impl Iterator<Item = &'a LocalBranchDeletion>,
+) -> Result<()> {
+    ensure_no_git_operation(
+        path,
+        tr!(
+            "Finish the Git operation in progress before deleting branches.",
+            "進行中のGit操作を完了してからブランチを削除してください。"
+        ),
+    )?;
+    let refs = text(
+        path,
+        &[
+            "for-each-ref",
+            "--format=%(refname:strip=2)%09%(objectname)",
+            "refs/heads",
+        ],
+    )?;
+    let tips: HashMap<_, _> = refs
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect();
+    let trees = worktrees(path)?;
+    for branch in branches {
+        let name = &branch.name;
+        if tips.get(name.as_str()).copied() != Some(branch.expected_oid.as_str())
+            || trees.iter().any(|tree| tree.branch == *name)
+        {
+            bail!(tr_format!(
+                "{name} changed or is checked out. Refresh and try again.",
+                "{name} は変更されたか使用中です。更新してから削除し直してください。"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn delete_local_branches(path: &Path, branches: &[LocalBranchDeletion]) -> Result<String> {
+    // Check the entire confirmed set before deleting anything. Never expand the
+    // folder again here, since new branches may have appeared since confirmation.
+    validate_local_branch_deletions(path, branches.iter())?;
+
+    // Keep Git's own worktree protections and branch configuration cleanup.
+    // Only branches explicitly marked unmerged in the dialog may use -D.
+    let mut deleted = 0;
+    for (unmerged, flag) in [(false, "-d"), (true, "-D")] {
+        let group = branches.iter().filter(|b| b.unmerged == unmerged);
+        let names: Vec<_> = group.clone().map(|b| b.name.as_str()).collect();
+        if names.is_empty() {
+            continue;
+        }
+        if deleted > 0 {
+            // The previous Git command (including its hooks) may have changed refs.
+            validate_local_branch_deletions(path, group)?;
+        }
+        let mut args = vec!["branch", flag, "--"];
+        args.extend_from_slice(&names);
+        if let Err(error) = run(path, &args) {
+            bail!(tr_format!(
+                "Some branches may already have been deleted. Check the branch list.\n{error}",
+                "一部のブランチは削除済みの可能性があります。一覧を確認してください。\n{error}"
+            ));
+        }
+        deleted += names.len();
+    }
+    Ok(tr_format!(
+        "Local branches deleted: {deleted}",
+        "ローカルブランチを{deleted}件削除しました"
+    ))
 }
 
 fn delete_branch(

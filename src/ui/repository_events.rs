@@ -404,6 +404,7 @@ impl Nekora {
                                 Operation::Redo(_) => tr!("Restored the commit.", "コミットを復元しました。"),
                                 Operation::UpdateLocalFromRemote(_)
                                 | Operation::DeleteBranch { .. }
+                                | Operation::DeleteLocalBranches(_)
                                 | Operation::Worktree { .. }
                                 | Operation::DiscardHunk { .. } => &output,
                                 _ => tr!("Done", "完了しました"),

@@ -108,6 +108,80 @@ fn branch_tree_cherry_pick_checkout_and_delete(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn local_branch_folder_deletes_only_confirmed_unused_descendants(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let tree = tempfile::tempdir().unwrap();
+    git(path, &["branch", "codex/merged"]);
+    git(path, &["branch", "codex-old/keep"]);
+    git(path, &["update-ref", "refs/remotes/codex/merged", "HEAD"]);
+    git(
+        path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "codex/linked",
+            tree.path().to_str().unwrap(),
+        ],
+    );
+    git(path, &["switch", "-c", "codex/nested/topic"]);
+    git(path, &["commit", "--allow-empty", "-m", "unmerged"]);
+    git(path, &["switch", "-c", "codex/current", "main"]);
+    let mut ui = Workspace::open(cx, &[path]);
+
+    ui.context_menu("branch-tree-1-true-codex");
+    assert!(ui.cx.debug_bounds("delete-local-branches").is_none());
+    ui.context_menu("branch-tree-1-false-codex");
+    assert!(ui.cx.debug_bounds("git-action-0").is_none());
+    ui.click("delete-local-branches");
+    assert!(ui.cx.debug_bounds("unmerged-branch-note").is_some());
+    ui.click("cancel-delete-local-branches");
+    assert!(git::run(path, &["rev-parse", "--verify", "refs/heads/codex/merged"]).is_ok());
+    assert!(
+        git::run(
+            path,
+            &["rev-parse", "--verify", "refs/heads/codex/nested/topic"]
+        )
+        .is_ok()
+    );
+
+    ui.context_menu("branch-tree-1-false-codex");
+    ui.click("delete-local-branches");
+    git(path, &["branch", "codex/added-later"]);
+    ui.click("confirm-delete-local-branches");
+    assert_eq!(
+        git(
+            path,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/remotes"
+            ]
+        ),
+        "refs/heads/codex-old/keep\nrefs/heads/codex/added-later\nrefs/heads/codex/current\nrefs/heads/codex/linked\nrefs/heads/main\nrefs/remotes/codex/merged"
+    );
+}
+
+#[gpui::test]
+fn local_branch_folder_disables_deletion_when_all_in_use(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    git(path, &["switch", "-c", "codex/current"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.context_menu("branch-tree-1-false-codex");
+    ui.click("delete-local-branches");
+    assert!(
+        ui.cx
+            .debug_bounds("confirm-delete-local-branches")
+            .is_none()
+    );
+    ui.click("dismiss-git-actions");
+    assert_eq!(git(path, &["branch", "--show-current"]), "codex/current");
+}
+
+#[gpui::test]
 fn unmerged_local_branch_shows_note_and_uses_the_same_delete_button(cx: &mut TestAppContext) {
     let dir = repository();
     let path = dir.path();
