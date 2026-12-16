@@ -1665,10 +1665,11 @@ impl Nekora {
                 column()
                     .child(self.section("tags", tr!("Tags", "タグ"), repo.tags.len(), cx))
                     .when(!self.collapsed.contains("tags"), |s| {
-                        s.children(repo.tags.iter().enumerate().map(|(i, (name, oid))| {
-                            let oid = oid.clone();
-                            let name = name.clone();
+                        s.children(repo.tags.iter().enumerate().map(|(i, tag)| {
+                            let oid = tag.oid.clone();
+                            let name = tag.name.clone();
                             let click_oid = oid.clone();
+                            let target = tag.target.clone();
                             button(("tag", i), &name, "tag")
                                 .pl(px(18.))
                                 .rounded_none()
@@ -1683,7 +1684,7 @@ impl Nekora {
                                         this.open_git_actions(
                                             id,
                                             name.clone(),
-                                            oid.clone(),
+                                            target.clone(),
                                             None,
                                             event.position,
                                             cx,

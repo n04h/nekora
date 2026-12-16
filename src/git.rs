@@ -50,6 +50,12 @@ pub struct Branch {
     pub remote: bool,
 }
 #[derive(Clone, Debug)]
+pub struct Tag {
+    pub name: String,
+    pub oid: String,
+    pub target: String,
+}
+#[derive(Clone, Debug)]
 pub struct Stash {
     pub name: String,
     pub oid: String,
@@ -182,7 +188,7 @@ pub struct Repository {
     pub commits: Vec<Commit>,
     pub history_cursor: Option<HistoryCursor>,
     pub branches: Vec<Branch>,
-    pub tags: Vec<(String, String)>,
+    pub tags: Vec<Tag>,
     pub stashes: Vec<Stash>,
     pub worktrees: Vec<Worktree>,
     pub changes: Arc<[FileChange]>,
@@ -848,9 +854,12 @@ pub fn load_with_history(path: &Path, range: Range<usize>) -> Result<Repository>
         let mut fields = line.split('\t');
         if let (Some(r), Some(peeled), Some(oid)) = (fields.next(), fields.next(), fields.next()) {
             if let Some(name) = r.strip_prefix("refs/tags/") {
-                // Sidebar actions (including Copy Commit SHA) target the commit.
-                let target = if peeled.is_empty() { oid } else { peeled };
-                tags.push((name.into(), target.into()));
+                // Keep the tag object's ID for sidebar actions and group by its target in the graph.
+                tags.push(Tag {
+                    name: name.into(),
+                    oid: oid.into(),
+                    target: if peeled.is_empty() { oid } else { peeled }.into(),
+                });
             } else if !r.ends_with("/HEAD") {
                 branches.push(Branch {
                     name: r
@@ -2268,6 +2277,9 @@ fn checkout_remote(path: &Path, name: &str, update: bool) -> Result<String> {
                 && let Ok(head) = resolve_commit(path, "HEAD")
             {
                 if fast_forward && local != target {
+                    // read-tree trusts the index stat cache. Refresh timestamps without
+                    // staging content so a touch alone cannot block a safe switch.
+                    run(path, &["update-index", "-q", "--refresh"])?;
                     run(
                         path,
                         &["read-tree", "--dry-run", "-m", "-u", &head, &target],
