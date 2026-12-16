@@ -14,7 +14,7 @@ use crate::{
     file_tree::{self, Group as FileGroup, View as FileView},
     git::{self, Detail, Operation, Repository, Selection},
     input::TextInput,
-    state::{PanelWidths, Session},
+    state::{PanelWidths, SaveOutcome, Session},
 };
 use async_channel::Sender;
 use diff_view::PatchState;
@@ -582,20 +582,28 @@ impl Nekora {
     }
 
     fn persist_session(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(path) = self.session_path.as_deref()
-            && let Err(e) = self.session.save_to(path)
-        {
-            self.notice = Some(Notice::new(
+        let Some(path) = self.session_path.as_deref() else {
+            return true;
+        };
+        let (message, saved) = match self.session.save_to(path) {
+            Ok(SaveOutcome::Saved) => return true,
+            Ok(SaveOutcome::DraftConflict) => (
+                tr!(
+                    "Another window changed the same draft. Copy your unsaved draft before reopening.",
+                    "別のウィンドウで変更された下書きは保存できませんでした。入力内容をコピーしてから開き直してください。"
+                ).into(),
+                true,
+            ),
+            Err(e) => (
                 tr_format!(
                     "Could not save the session: {e}",
                     "セッションを保存できません: {e}"
                 ),
-                true,
-                cx,
-            ));
-            return false;
-        }
-        true
+                false,
+            ),
+        };
+        self.notice = Some(Notice::new(message, true, cx));
+        saved
     }
     fn request_open(
         &mut self,

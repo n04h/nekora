@@ -1,4 +1,4 @@
-use crate::i18n::{LanguagePreference, tr};
+use crate::i18n::LanguagePreference;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -12,6 +12,12 @@ pub struct Recent {
     pub subject: String,
     pub opened: i64,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    DraftConflict,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
@@ -160,33 +166,37 @@ impl Session {
         );
         self.recent.truncate(20);
     }
-    fn merge_into(&self, base: &Self, disk: &mut Self) -> anyhow::Result<()> {
-        for path in base.commit_drafts.keys().chain(self.commit_drafts.keys()) {
-            let old = base.commit_drafts.get(path);
-            let new = self.commit_drafts.get(path);
-            if old == new || disk.commit_drafts.get(path) == new {
-                continue;
-            }
-            anyhow::ensure!(
-                disk.commit_drafts.get(path) == old,
-                "{}",
-                tr!(
-                    "Another window changed the same draft. Copy your draft before reopening.",
-                    "別のウィンドウで同じ下書きが変更されました。下書きをコピーしてから開き直してください。"
-                )
-            );
-            if let Some(draft) = new {
-                disk.commit_drafts.insert(path.clone(), draft.clone());
-            } else {
+    fn merge_into(&self, base: &Self, disk: &mut Self) -> SaveOutcome {
+        let mut outcome = SaveOutcome::Saved;
+        // Closing a tab or clearing its input may only remove our own version.
+        for (path, old) in &base.commit_drafts {
+            if !self.commit_drafts.contains_key(path) && disk.commit_drafts.get(path) == Some(old) {
                 disk.commit_drafts.remove(path);
             }
+        }
+        for (path, draft) in &self.commit_drafts {
+            let old = base.commit_drafts.get(path);
+            let saved = disk.commit_drafts.get(path);
+            if old == Some(draft) || saved == Some(draft) {
+                continue;
+            }
+            if saved != old {
+                outcome = SaveOutcome::DraftConflict;
+                continue;
+            }
+            disk.commit_drafts.insert(path.clone(), draft.clone());
         }
         if self.tabs != base.tabs {
             disk.tabs
                 .retain(|p| !base.tabs.contains(p) || self.tabs.contains(p));
-            for path in &self.tabs {
-                if !base.tabs.contains(path) && !disk.tabs.contains(path) {
-                    disk.tabs.push(path.clone());
+            // Repositories can finish loading out of order. Insert each new tab
+            // before its next visible neighbor, keeping other windows' tabs intact.
+            let mut next = disk.tabs.len();
+            for path in self.tabs.iter().rev() {
+                if let Some(index) = disk.tabs.iter().position(|p| p == path) {
+                    next = index;
+                } else if !base.tabs.contains(path) {
+                    disk.tabs.insert(next, path.clone());
                 }
             }
         }
@@ -215,29 +225,29 @@ impl Session {
         if self.file_view != base.file_view {
             disk.file_view = self.file_view;
         }
-        Ok(())
+        outcome
     }
 
-    pub fn save_to(&mut self, path: &Path) -> anyhow::Result<()> {
+    pub fn save_to(&mut self, path: &Path) -> anyhow::Result<SaveOutcome> {
         let directory = path.parent().expect("session path has a directory");
         std::fs::create_dir_all(directory)?;
         // Lock the stable directory inode: persist replaces the session file itself.
         let lock = std::fs::File::open(directory)?;
         lock.lock()?;
         let mut disk;
-        let contents = if let Some(base) = &self.baseline {
+        let (contents, outcome) = if let Some(base) = &self.baseline {
             disk = Self::read(path)?;
-            self.merge_into(base, &mut disk)?;
-            &disk
+            let outcome = self.merge_into(base, &mut disk);
+            (&disk, outcome)
         } else {
-            &*self
+            (&*self, SaveOutcome::Saved)
         };
         let mut snapshot = tempfile::NamedTempFile::new_in(directory)?;
         std::io::Write::write_all(&mut snapshot, &serde_json::to_vec_pretty(contents)?)?;
         snapshot.persist(path)?;
         self.baseline = None;
         self.baseline = Some(Box::new(self.clone()));
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -298,7 +308,7 @@ mod tests {
         first.commit_drafts.insert("/repo".into(), "one".into());
         second.commit_drafts.insert("/repo".into(), "two".into());
         first.save_to(&path).unwrap();
-        assert!(second.save_to(&path).is_err());
+        assert_eq!(second.save_to(&path).unwrap(), SaveOutcome::DraftConflict);
         assert_eq!(
             Session::load_from(&path).commit_drafts[Path::new("/repo")],
             "one"
@@ -307,6 +317,66 @@ mod tests {
         std::fs::write(&path, b"{").unwrap();
         assert!(Session::load_from(&path).save_to(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    }
+
+    #[test]
+    fn conflicting_draft_does_not_block_other_saves_or_delete_the_newer_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let a = Path::new("/a");
+        let b = Path::new("/b");
+        let mut first = Session::load_from(&path);
+        first.tabs = vec![a.into(), b.into()];
+        first.commit_drafts.insert(a.into(), "shared".into());
+        first.save_to(&path).unwrap();
+        let mut second = Session::load_from(&path);
+        first.commit_drafts.insert(a.into(), "newer".into());
+        first.save_to(&path).unwrap();
+
+        second.commit_drafts.insert(a.into(), "local".into());
+        second.commit_drafts.insert(b.into(), "independent".into());
+        second.language = LanguagePreference::Japanese;
+        assert_eq!(second.save_to(&path).unwrap(), SaveOutcome::DraftConflict);
+        let saved = Session::load_from(&path);
+        assert_eq!(saved.commit_drafts[a], "newer");
+        assert_eq!(second.commit_drafts[a], "local");
+        assert_eq!(saved.commit_drafts[b], "independent");
+        assert_eq!(saved.language, LanguagePreference::Japanese);
+
+        second.tabs.remove(0);
+        second.commit_drafts.remove(a);
+        assert_eq!(second.save_to(&path).unwrap(), SaveOutcome::Saved);
+        second.commit_drafts.insert(b.into(), "after close".into());
+        assert_eq!(second.save_to(&path).unwrap(), SaveOutcome::Saved);
+        let saved = Session::load_from(&path);
+        assert_eq!(saved.commit_drafts[a], "newer");
+        assert_eq!(saved.commit_drafts[b], "after close");
+        second.commit_drafts.remove(b);
+        second.save_to(&path).unwrap();
+        assert!(!Session::load_from(&path).commit_drafts.contains_key(b));
+    }
+
+    #[test]
+    fn tabs_follow_display_order_even_when_the_second_repository_loads_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let mut session = Session::load_from(&path);
+        session.tabs = vec!["/second".into()];
+        session.save_to(&path).unwrap();
+        session.tabs.insert(0, "/first".into());
+        session.save_to(&path).unwrap();
+        assert_eq!(Session::load_from(&path).tabs, session.tabs);
+
+        let mut other = Session::load_from(&path);
+        other.tabs.remove(0);
+        other.tabs.push("/other".into());
+        other.save_to(&path).unwrap();
+        session.tabs.insert(1, "/middle".into());
+        session.save_to(&path).unwrap();
+        assert_eq!(
+            Session::load_from(&path).tabs,
+            ["/middle", "/second", "/other"].map(PathBuf::from)
+        );
     }
 
     #[test]
