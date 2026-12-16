@@ -191,24 +191,27 @@ impl HunkPatch {
 
             // Pair replacements the same way as Split. Selecting either side applies
             // that pair once, while excess additions and deletions stand on their own.
-            let mut before = run.iter().filter(|row| row.sign == source_sign);
-            let mut after = run.iter().filter(|row| row.sign == target_sign);
-            loop {
-                let old = before.next();
-                let new = after.next();
-                if old.is_none() && new.is_none() {
-                    break;
-                }
-                let old_selected = old.is_some_and(|row| selected.remove(&row.offset));
-                let new_selected = new.is_some_and(|row| selected.remove(&row.offset));
-                source.extend(old.map(|row| row.line));
-                let result = if old_selected || new_selected {
-                    new
-                } else {
-                    old
-                };
-                target.extend(result.map(|row| row.line));
-            }
+            let before: Vec<_> = run.iter().filter(|row| row.sign == source_sign).collect();
+            let after: Vec<_> = run.iter().filter(|row| row.sign == target_sign).collect();
+            crate::diff::align_replacements(
+                &before,
+                &after,
+                |row| {
+                    // Match str::lines in the preview without changing the patch bytes.
+                    row.line.text.strip_suffix('\r').unwrap_or(row.line.text)
+                },
+                |old, new| {
+                    let old_selected = old.is_some_and(|row| selected.remove(&row.offset));
+                    let new_selected = new.is_some_and(|row| selected.remove(&row.offset));
+                    source.extend(old.map(|row| row.line));
+                    let result = if old_selected || new_selected {
+                        new
+                    } else {
+                        old
+                    };
+                    target.extend(result.map(|row| row.line));
+                },
+            );
         }
         ensure!(
             selected.is_empty(),

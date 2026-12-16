@@ -25,6 +25,8 @@ actions!(
         SelectAll,
         Home,
         End,
+        LineStart,
+        LineEnd,
         ShowCharacterPalette,
         Paste,
         Cut,
@@ -89,6 +91,21 @@ impl TextInput {
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.content.len(), cx);
+    }
+
+    fn line_start(&mut self, _: &LineStart, _: &mut Window, cx: &mut Context<Self>) {
+        let start = self.content[..self.cursor_offset()]
+            .rfind('\n')
+            .map_or(0, |i| i + 1);
+        self.move_to(start, cx);
+    }
+
+    fn line_end(&mut self, _: &LineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        let cursor = self.cursor_offset();
+        let end = self.content[cursor..]
+            .find('\n')
+            .map_or(self.content.len(), |i| cursor + i);
+        self.move_to(end, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -731,6 +748,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::line_start))
+            .on_action(cx.listener(Self::line_end))
             .on_action(cx.listener(Self::show_character_palette))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
@@ -795,8 +814,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-v", Paste, Some("TextInput")),
         KeyBinding::new("cmd-c", Copy, Some("TextInput")),
         KeyBinding::new("cmd-x", Cut, Some("TextInput")),
-        KeyBinding::new("cmd-left", Home, Some("TextInput")),
-        KeyBinding::new("cmd-right", End, Some("TextInput")),
+        KeyBinding::new("cmd-left", LineStart, Some("TextInput")),
+        KeyBinding::new("cmd-right", LineEnd, Some("TextInput")),
         KeyBinding::new("home", Home, Some("TextInput")),
         KeyBinding::new("end", End, Some("TextInput")),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some("TextInput")),

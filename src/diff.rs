@@ -462,7 +462,12 @@ pub fn split_rows(lines: &[DiffLine]) -> Vec<SplitRow> {
                     }
                     i += 1;
                 }
-                align_replacements(&mut rows, lines, &old, &new);
+                align_replacements(
+                    &old,
+                    &new,
+                    |i| &lines[i].text,
+                    |left, right| rows.push(SplitRow::Pair(left, right)),
+                );
                 rows.extend(notes.into_iter().map(SplitRow::Meta));
             }
             ' ' => {
@@ -478,17 +483,23 @@ pub fn split_rows(lines: &[DiffLine]) -> Vec<SplitRow> {
     rows
 }
 
-fn align_replacements(rows: &mut Vec<SplitRow>, lines: &[DiffLine], old: &[usize], new: &[usize]) {
+/// Split and partial staging must agree on which edits form a replacement.
+pub(crate) fn align_replacements<'a, T: Copy>(
+    old: &[T],
+    new: &[T],
+    text: impl Fn(T) -> &'a str,
+    mut emit: impl FnMut(Option<T>, Option<T>),
+) {
     let (shorter, longer, reversed) = if old.len() <= new.len() {
         (old, new, false)
     } else {
         (new, old, true)
     };
-    let pair = |short, long| {
+    let mut pair = |short, long| {
         if reversed {
-            SplitRow::Pair(Some(long), short)
+            emit(Some(long), short)
         } else {
-            SplitRow::Pair(short, Some(long))
+            emit(short, Some(long))
         }
     };
     let mut cursor = 0;
@@ -498,26 +509,30 @@ fn align_replacements(rows: &mut Vec<SplitRow>, lines: &[DiffLine], old: &[usize
         let extra = (longer.len() - cursor) - (shorter.len() - index);
         let mut next = cursor;
         if extra > 0 {
-            let text = &lines[line].text;
-            let mut best = shared_edges(text, &lines[longer[cursor]].text);
+            let current = text(line);
+            let mut best = shared_edges(current, text(longer[cursor]));
             for (i, &candidate) in longer
                 .iter()
                 .enumerate()
                 .skip(cursor + 1)
                 .take(extra.min(4))
             {
-                let score = shared_edges(text, &lines[candidate].text);
+                let score = shared_edges(current, text(candidate));
                 if score >= 8 && score > best {
                     best = score;
                     next = i;
                 }
             }
         }
-        rows.extend(longer[cursor..next].iter().map(|&line| pair(None, line)));
-        rows.push(pair(Some(line), longer[next]));
+        for &extra in &longer[cursor..next] {
+            pair(None, extra);
+        }
+        pair(Some(line), longer[next]);
         cursor = next + 1;
     }
-    rows.extend(longer[cursor..].iter().map(|&line| pair(None, line)));
+    for &extra in &longer[cursor..] {
+        pair(None, extra);
+    }
 }
 
 fn shared_edges(left: &str, right: &str) -> usize {

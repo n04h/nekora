@@ -317,6 +317,24 @@ fn tag_menu_copies_sha_and_checks_out_detached(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn qa_sidebar_copies_the_annotated_tags_commit_sha(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path();
+    let tagged = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["tag", "-a", "v1", "-m", "release"]);
+    git(path, &["commit", "--allow-empty", "-m", "next"]);
+    let mut ui = Workspace::open(cx, &[path]);
+    ui.context_menu("tag-0");
+    ui.click("copy-action-oid");
+    assert_eq!(
+        ui.cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some(tagged.as_str()),
+        "Copy Commit SHA returned the tag object {}",
+        git(path, &["rev-parse", "refs/tags/v1"])
+    );
+}
+
+#[gpui::test]
 fn remote_branch_update_and_confirmed_deletion_preserve_local_branch(cx: &mut TestAppContext) {
     let dir = repository();
     let remote = bare_repository();

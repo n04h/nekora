@@ -693,12 +693,9 @@ impl Nekora {
         let commit_input = cx.new(|cx| {
             TextInput::new(tr!("Describe your changes…", "変更内容を入力…"), cx).multiline()
         });
-        if let Some(draft) = self.session.commit_drafts.get(&path) {
-            commit_input.update(cx, |input, _| input.set_content(draft));
-        }
         cx.observe(&commit_input, move |this, input, cx| {
             if this.session_path.is_some()
-                && let Some(tab) = this.tabs.iter().find(|t| t.id == id)
+                && let Some(tab) = this.tabs.iter().find(|t| t.id == id && t.repo.is_some())
             {
                 let content = input.read(cx).content.as_ref();
                 let saved = this.session.commit_drafts.get(&tab.path);
@@ -1684,6 +1681,7 @@ impl Nekora {
                             let oid = tag.oid.clone();
                             let name = tag.name.clone();
                             let click_oid = oid.clone();
+                            let target = tag.target.clone();
                             button(("tag", i), &name, "tag")
                                 .pl(px(18.))
                                 .rounded_none()
@@ -1698,7 +1696,7 @@ impl Nekora {
                                         this.open_git_actions(
                                             id,
                                             name.clone(),
-                                            oid.clone(),
+                                            target.clone(),
                                             None,
                                             event.position,
                                             cx,

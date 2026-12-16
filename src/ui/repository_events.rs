@@ -88,6 +88,13 @@ impl Nekora {
                 }
                 tab.loading = false;
                 tab.path = repo.path.clone();
+                // The folder chosen by the user can be a subdirectory of this worktree.
+                if tab.repo.is_none()
+                    && let Some(draft) = self.session.commit_drafts.get(&repo.path)
+                {
+                    tab.commit_input
+                        .update(cx, |input, _| input.set_content(draft));
+                }
                 let selected = if follow_head
                     || (background
                         && tab.selection == Some(Selection::Working)
