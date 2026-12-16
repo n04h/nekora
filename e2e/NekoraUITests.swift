@@ -39,6 +39,26 @@ final class NekoraUITests: XCTestCase {
         button.click()
     }
 
+    func testDoubleClickTabBarBackgroundZoomsAndRestoresWindow() throws {
+        let app = try launch()
+        let window = app.windows["Nekora"]
+        let screen = try XCTUnwrap(NSScreen.main)
+        let original = window.frame
+        try XCTSkipIf(original.width >= screen.visibleFrame.width && original.height >= screen.visibleFrame.height,
+                      "The window already fills the display")
+
+        func doubleClickHeader(at x: CGFloat) {
+            window.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: 22)).doubleClick()
+        }
+
+        doubleClickHeader(at: 108) // Home button
+        XCTAssertEqual(window.frame, original)
+        doubleClickHeader(at: 650) // After the add button
+        XCTAssertEqual(window.frame.size, screen.visibleFrame.size)
+        doubleClickHeader(at: 180) // Between Home and the tab strip
+        XCTAssertEqual(window.frame, original)
+    }
+
     func testOpenAndCancelRepositoryPicker() throws {
         let app = try launch(language: "ja-JP")
         let window = app.windows["Nekora"]

@@ -1225,25 +1225,25 @@ impl Nekora {
             .bg(rgb(BG))
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(
-                div()
-                    .w(px(88.))
-                    .h_full()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move()),
-            )
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 {
+                    if !window.is_fullscreen() {
+                        window.zoom_window();
+                    }
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .child(div().w(px(88.)))
             .child(
                 button("home", "", "home")
+                    .block_mouse_except_scroll()
                     .w(px(40.))
                     .justify_center()
                     .when(self.active.is_none(), |s| s.bg(rgb(SELECT)))
                     .on_click(cx.listener(|this, _, w, cx| this.home(&GoHome, w, cx))),
             )
-            .child(
-                div()
-                    .w(px(116.))
-                    .h_full()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move()),
-            )
+            .child(div().w(px(116.)))
             .child(
                 row()
                     .id("tabs")
@@ -1265,6 +1265,7 @@ impl Nekora {
                                     .into()
                             });
                         identified(row(), ("tab", id))
+                            .block_mouse_except_scroll()
                             .w(px(220.))
                             .h_full()
                             .flex_none()
@@ -1295,9 +1296,12 @@ impl Nekora {
                             )
                     }))
                     .child(
-                        button("new-tab", "", "plus").ml(px(8.)).on_click(
-                            cx.listener(|this, _, w, cx| this.pick(&OpenRepository, w, cx)),
-                        ),
+                        button("new-tab", "", "plus")
+                            .block_mouse_except_scroll()
+                            .ml(px(8.))
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.pick(&OpenRepository, w, cx)),
+                            ),
                     ),
             )
     }
