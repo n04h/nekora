@@ -34,6 +34,20 @@ impl Nekora {
         };
         match result {
             Ok(repo) => {
+                if !self.ensure_tab_trusted(id, cx) {
+                    return;
+                }
+                // Only remember an approved identity once Git has successfully
+                // opened that same worktree. A recent path alone is never consent.
+                let tab = &self.tabs[index];
+                if tab.repo.is_none()
+                    && tab.path == repo.path
+                    && let Some(identity) = &tab.identity
+                {
+                    self.session
+                        .trusted_repositories
+                        .insert(repo.path.clone(), identity.clone());
+                }
                 if let Some(existing) = self
                     .tabs
                     .iter()
@@ -260,7 +274,7 @@ impl Nekora {
         revision: u64,
         cx: &mut Context<Self>,
     ) {
-        if self.active != Some(id) || !self.query.is_empty() {
+        if self.active != Some(id) || !self.query.is_empty() || !self.ensure_tab_trusted(id, cx) {
             return;
         }
         let Some(tab) = self

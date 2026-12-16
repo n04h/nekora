@@ -15,6 +15,7 @@ use crate::{
     git::{self, Detail, Operation, Repository, Selection},
     input::TextInput,
     state::{PanelWidths, SaveOutcome, Session},
+    trust::RepositoryIdentity,
 };
 use async_channel::Sender;
 use diff_view::PatchState;
@@ -78,6 +79,7 @@ enum HistoryPageLoad {
 struct Tab {
     id: usize,
     path: PathBuf,
+    identity: Option<RepositoryIdentity>,
     repo: Option<Repository>,
     graph: history::HistoryGraph,
     history_revision: u64,
@@ -178,6 +180,7 @@ impl Notice {
 }
 
 pub struct Nekora {
+    window: AnyWindowHandle,
     tabs: Vec<Tab>,
     active: Option<usize>,
     next_id: usize,
@@ -494,6 +497,7 @@ impl Nekora {
         })
         .detach();
         let mut app = Self {
+            window: window.window_handle(),
             tabs: vec![],
             active: None,
             next_id: 1,
@@ -628,11 +632,7 @@ impl Nekora {
                     continue;
                 }
             };
-            if let Some(tab) = self.tabs.iter().find(|tab| tab.path == path) {
-                self.git_action_menu = None;
-                self.active = Some(tab.id);
-                self.restore_focus = true;
-            } else if !pending.contains(&path) {
+            if !pending.contains(&path) {
                 pending.push(path);
             }
         }
@@ -643,13 +643,37 @@ impl Nekora {
 
         // A tab can start Git on activation or refresh. Create it only after consent.
         cx.spawn_in(window, async move |weak, cx| {
-            for path in pending {
-                let prompt = weak.update_in(cx, |_, window, cx| {
+            for selected in pending {
+                // Resolve each checkout just before opening it. Other prompts may
+                // have been waiting for user input for an arbitrary time.
+                let (path, identity) = RepositoryIdentity::discover(&selected)
+                    .map(|(root, id)| (root.to_owned(), Some(id)))
+                    .unwrap_or((selected, None));
+                let prompt = weak.update_in(cx, |this, window, cx| {
+                    if let Some(tab) = this.tabs.iter().find(|tab| tab.path == path) {
+                        let id = tab.id;
+                        if this.ensure_tab_trusted(id, cx) {
+                            this.git_action_menu = None;
+                            this.active = Some(id);
+                            this.restore_focus = true;
+                            cx.notify();
+                        }
+                        return None;
+                    }
+                    if identity.is_some() && this.session.trusted_repositories.get(&path) == identity.as_ref() {
+                        this.open_trusted(path.clone(), identity.clone(), cx);
+                        return None;
+                    }
+                    let remember = if identity.is_some() && this.session_path.is_some() {
+                        tr!(" Nekora will remember this checkout.", " この作業コピーへの信頼を記憶します。")
+                    } else {
+                        ""
+                    };
                     let detail = tr_format!(
-                        "Git settings in this checkout can run programs as your user. Open it only if you trust its source.\n\n{path:?}",
-                        "この作業コピーの Git 設定によって、利用者の権限でプログラムが実行されることがあります。提供元を信頼できる場合のみ開いてください。\n\n{path:?}"
+                        "Git settings in this checkout can run programs as your user. Open it only if you trust its source.{remember}\n\n{path:?}",
+                        "この作業コピーの Git 設定によって、利用者の権限でプログラムが実行されることがあります。提供元を信頼できる場合のみ開いてください。{remember}\n\n{path:?}"
                     );
-                    window.prompt(
+                    Some(window.prompt(
                         PromptLevel::Warning,
                         tr!("Trust this repository?", "このリポジトリを信頼しますか？"),
                         Some(&detail),
@@ -658,13 +682,18 @@ impl Nekora {
                             PromptButton::new(tr!("Trust and Open", "信頼して開く")),
                         ],
                         cx,
-                    )
+                    ))
                 });
                 let Ok(prompt) = prompt else { break };
+                let Some(prompt) = prompt else { continue };
                 let Ok(answer) = prompt.await else { break };
-                let _ = weak.update(cx, |this, cx| {
+                let _ = weak.update_in(cx, |this, window, cx| {
                     if answer == 1 {
-                        this.open_trusted(path, cx);
+                        if RepositoryIdentity::read(&path) != identity {
+                            this.request_open([path], window, cx);
+                        } else {
+                            this.open_trusted(path, identity, cx);
+                        }
                     } else if let Some(index) = this
                         .session
                         .tabs
@@ -681,7 +710,39 @@ impl Nekora {
         .detach();
     }
 
-    fn open_trusted(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    // A checkout can be replaced while a tab is still open. Discard the old
+    // view and ask again, without replaying the action against a different repo.
+    fn ensure_tab_trusted(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        let tab = &self.tabs[index];
+        if tab.identity.is_none() || RepositoryIdentity::read(&tab.path) == tab.identity {
+            return true;
+        }
+        let mut tab = self.tabs.remove(index);
+        tab.patch.release_texture(cx);
+        self.git_action_menu = None;
+        if self.active == Some(id) {
+            self.active = None;
+        }
+        let window = self.window;
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = app.update(cx, |this, cx| this.request_open([tab.path], window, cx));
+            });
+        });
+        cx.notify();
+        false
+    }
+
+    fn open_trusted(
+        &mut self,
+        path: PathBuf,
+        identity: Option<RepositoryIdentity>,
+        cx: &mut Context<Self>,
+    ) {
         self.git_action_menu = None;
         self.restore_focus = true;
         if let Some(t) = self.tabs.iter().find(|t| t.path == path) {
@@ -723,6 +784,7 @@ impl Nekora {
         self.tabs.push(Tab {
             id,
             path,
+            identity,
             repo: None,
             graph: history::HistoryGraph::default(),
             history_revision: 0,
@@ -807,6 +869,9 @@ impl Nekora {
         }
     }
     fn load_repository(&mut self, id: usize, background: bool, cx: &mut Context<Self>) {
+        if !self.ensure_tab_trusted(id, cx) {
+            return;
+        }
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             if tab.loading || tab.busy {
                 return;
@@ -853,6 +918,9 @@ impl Nekora {
         }
     }
     fn choose(&mut self, id: usize, selection: Selection, cx: &mut Context<Self>) {
+        if !self.ensure_tab_trusted(id, cx) {
+            return;
+        }
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.restore_file = None;
             tab.preserve_diff_scroll = false;
@@ -933,6 +1001,9 @@ impl Nekora {
         }
     }
     fn choose_file(&mut self, id: usize, index: usize, staged: bool, cx: &mut Context<Self>) {
+        if !self.ensure_tab_trusted(id, cx) {
+            return;
+        }
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             let Some(file) = tab
                 .detail
@@ -1023,6 +1094,9 @@ impl Nekora {
     }
     fn operate(&mut self, id: usize, op: Operation, cx: &mut Context<Self>) {
         self.git_action_menu = None;
+        if !self.ensure_tab_trusted(id, cx) {
+            return;
+        }
         if let Operation::Worktree { target, action } = &op {
             let target_open = self
                 .tabs

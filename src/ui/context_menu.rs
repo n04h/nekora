@@ -409,6 +409,12 @@ impl Nekora {
     }
 
     fn prepare_branch_deletion(&mut self, mut op: Operation, cx: &mut Context<Self>) {
+        if !self
+            .active
+            .is_some_and(|id| self.ensure_tab_trusted(id, cx))
+        {
+            return;
+        }
         let Some(repo) = self.current().and_then(|tab| tab.repo.as_ref()) else {
             return;
         };

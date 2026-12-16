@@ -464,6 +464,9 @@ impl Nekora {
             .first()
             .filter(|commit| commit.oid == WORKING_OID && commit.matches_search(&query))
             .cloned();
+        if !self.ensure_tab_trusted(tab_id, cx) {
+            return;
+        }
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
         let worker_query = query.clone();

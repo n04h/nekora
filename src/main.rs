@@ -9,6 +9,7 @@ mod image_preview;
 mod input;
 mod markdown_preview;
 mod state;
+mod trust;
 mod ui;
 #[cfg(feature = "sparkle")]
 mod updater;

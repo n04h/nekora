@@ -105,7 +105,11 @@ impl Nekora {
     }
 
     fn open_ai(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session_path.is_none() {
+        if self.session_path.is_none()
+            || !self
+                .active
+                .is_some_and(|id| self.ensure_tab_trusted(id, cx))
+        {
             return;
         }
         let previous = self.ai_window;
@@ -308,11 +312,9 @@ impl Nekora {
             }
         }
         self.choose_file(id, file, staged, cx);
-        let tab = self
-            .tabs
-            .iter_mut()
-            .find(|tab| tab.id == id)
-            .expect("current tab");
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return false;
+        };
         tab.patch.ai_evidence = Some(evidence.clone());
         true
     }
@@ -393,13 +395,18 @@ impl AiWindow {
         let Phase::Draft { text, patch, .. } = &self.phase else {
             return;
         };
+        let trusted = self
+            .workspace
+            .update(cx, |app, cx| app.ensure_tab_trusted(self.origin.tab, cx))
+            .unwrap_or(false);
         let (text, patch) = (text.clone(), patch.clone());
         let path = self.origin.path.clone();
         self.phase = Phase::Applying;
         let window = window.window_handle();
         Self::work(
             move || {
-                let current = Input::staged(&path).is_ok_and(|input| input.text == patch.text);
+                let current =
+                    trusted && Input::staged(&path).is_ok_and(|input| input.text == patch.text);
                 (text, patch, current)
             },
             move |this, (text, patch, current), cx| {

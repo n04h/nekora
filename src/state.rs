@@ -1,4 +1,4 @@
-use crate::i18n::LanguagePreference;
+use crate::{i18n::LanguagePreference, trust::RepositoryIdentity};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -23,6 +23,8 @@ pub enum SaveOutcome {
 pub struct Session {
     pub recent: Vec<Recent>,
     pub tabs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_repositories: BTreeMap<PathBuf, RepositoryIdentity>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub commit_drafts: BTreeMap<PathBuf, String>,
     #[serde(default)]
@@ -137,6 +139,17 @@ impl Session {
                 .flatten()
                 .filter_map(|item| item.as_str().map(PathBuf::from))
                 .collect(),
+            trusted_repositories: data["trusted_repositories"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, id)| {
+                    Some((
+                        PathBuf::from(key),
+                        RepositoryIdentity::deserialize(id).ok()?,
+                    ))
+                })
+                .collect(),
             commit_drafts: data["commit_drafts"]
                 .as_object()
                 .into_iter()
@@ -168,6 +181,12 @@ impl Session {
     }
     fn merge_into(&self, base: &Self, disk: &mut Self) -> SaveOutcome {
         let mut outcome = SaveOutcome::Saved;
+        for (path, identity) in &self.trusted_repositories {
+            if base.trusted_repositories.get(path) != Some(identity) {
+                disk.trusted_repositories
+                    .insert(path.clone(), identity.clone());
+            }
+        }
         // Closing a tab or clearing its input may only remove our own version.
         for (path, old) in &base.commit_drafts {
             if !self.commit_drafts.contains_key(path) && disk.commit_drafts.get(path) == Some(old) {

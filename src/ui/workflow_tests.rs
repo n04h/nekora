@@ -49,6 +49,16 @@ impl<'a> Workspace<'a> {
         session_path: Option<PathBuf>,
     ) -> Self {
         cx.update(crate::bind_keys);
+        let mut ui = Self::launch(cx, paths, session_path);
+        while ui.cx.cx.has_pending_prompt() {
+            ui.cx.cx.simulate_prompt_answer("Trust and Open");
+            ui.cx.run_until_parked();
+        }
+        ui.ready();
+        ui
+    }
+
+    fn launch(cx: &'a mut TestAppContext, paths: &[&Path], session_path: Option<PathBuf>) -> Self {
         let paths = paths.iter().map(|p| p.to_path_buf()).collect();
         let session = session_path
             .as_deref()
@@ -57,14 +67,8 @@ impl<'a> Workspace<'a> {
         let (view, cx) =
             cx.add_window_view(|window, cx| Nekora::new(paths, session, session_path, window, cx));
         cx.simulate_resize(size(px(1440.), px(960.)));
-        let mut ui = Self { view, cx };
-        ui.cx.run_until_parked();
-        while ui.cx.cx.has_pending_prompt() {
-            ui.cx.cx.simulate_prompt_answer("Trust and Open");
-            ui.cx.run_until_parked();
-        }
-        ui.ready();
-        ui
+        cx.run_until_parked();
+        Self { view, cx }
     }
 
     fn read<R>(&self, f: impl FnOnce(&Nekora) -> R) -> R {
@@ -152,6 +156,121 @@ fn restored_tabs_wait_for_trust_before_starting_git(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.cx.read(|cx| view.read(cx).tabs.is_empty()));
     assert!(Session::load_from(&session_path).tabs.is_empty());
+    assert!(
+        Session::load_from(&session_path)
+            .trusted_repositories
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+fn repository_trust_survives_restart_and_normal_git_changes(cx: &mut TestAppContext) {
+    cx.update(crate::bind_keys);
+    let repo = repository();
+    let child = repo.path().join("src");
+    fs::create_dir(&child).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let session = state.path().join("session.json");
+    let mut first = Workspace::launch(cx, &[&child], Some(session.clone()));
+    assert!(first.cx.cx.has_pending_prompt());
+    assert!(first.read(|app| app.tabs.is_empty()));
+    first.cx.cx.simulate_prompt_answer("Trust and Open");
+    first.ready();
+    assert_eq!(Session::load_from(&session).trusted_repositories.len(), 1);
+    git(repo.path(), &["switch", "-c", "topic"]);
+    git(
+        repo.path(),
+        &["commit", "--allow-empty", "-m", "new commit"],
+    );
+
+    let mut restored = Workspace::launch(cx, &[], Some(session.clone()));
+    assert!(!restored.cx.cx.has_pending_prompt());
+    restored.ready();
+    assert!(restored.read(|app| app.current().unwrap().repo.as_ref().unwrap().branch == "topic"));
+    restored.cx.simulate_keystrokes("cmd-w");
+    restored.ready();
+    assert!(Session::load_from(&session).tabs.is_empty());
+    let mut reopened = Workspace::launch(cx, &[&child], Some(session));
+    assert!(!reopened.cx.cx.has_pending_prompt());
+    reopened.ready();
+    assert_eq!(reopened.read(|app| app.tabs.len()), 1);
+}
+
+#[gpui::test]
+fn repository_trust_requires_new_consent_after_git_directory_replacement(cx: &mut TestAppContext) {
+    let repo = repository();
+    let other = repository();
+    let state = tempfile::tempdir().unwrap();
+    let session = state.path().join("session.json");
+    Workspace::open_with_session(cx, &[repo.path()], Some(session.clone()));
+    let marker = repo.path().join(".git");
+    fs::rename(&marker, state.path().join("previous")).unwrap();
+    fs::rename(other.path().join(".git"), &marker).unwrap();
+    let mut restored = Workspace::launch(cx, &[], Some(session.clone()));
+    assert!(restored.cx.cx.has_pending_prompt());
+    assert!(restored.read(|app| app.tabs.is_empty()));
+    restored.cx.cx.simulate_prompt_answer("Trust and Open");
+    restored.ready();
+    assert_eq!(restored.read(|app| app.tabs.len()), 1);
+    let mut again = Workspace::launch(cx, &[], Some(session));
+    assert!(!again.cx.cx.has_pending_prompt());
+    again.ready();
+    assert_eq!(again.read(|app| app.tabs.len()), 1);
+}
+
+#[gpui::test]
+fn linked_worktree_has_its_own_trust_and_sessions_merge_approvals(cx: &mut TestAppContext) {
+    let repo = repository();
+    let state = tempfile::tempdir().unwrap();
+    let linked = state.path().join("linked");
+    git(
+        repo.path(),
+        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+    );
+    let session = state.path().join("session.json");
+    let mut stale = Session::load_from(&session);
+    Workspace::open_with_session(cx, &[repo.path()], Some(session.clone()));
+    let mut ui = Workspace::launch(cx, &[&linked], Some(session.clone()));
+    assert!(ui.cx.cx.has_pending_prompt());
+    ui.cx.cx.simulate_prompt_answer("Trust and Open");
+    ui.ready();
+    stale.appearance.font_size = 16;
+    stale.save_to(&session).unwrap();
+    assert_eq!(Session::load_from(&session).trusted_repositories.len(), 2);
+    let mut reopened = Workspace::launch(cx, &[repo.path(), &linked], Some(session));
+    assert!(!reopened.cx.cx.has_pending_prompt());
+    reopened.ready();
+    assert_eq!(reopened.read(|app| app.tabs.len()), 2);
+}
+
+#[gpui::test]
+fn repository_trust_rechecks_on_prompt_answer_and_tab_refresh(cx: &mut TestAppContext) {
+    cx.update(crate::bind_keys);
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("checkout");
+    fs::rename(repository().path(), &path).unwrap();
+    let replace = |name: &str| {
+        fs::rename(&path, parent.path().join(name)).unwrap();
+        fs::rename(repository().path(), &path).unwrap();
+    };
+    let mut ui = Workspace::launch(cx, &[&path], None);
+    assert!(ui.cx.cx.has_pending_prompt());
+    replace("previous");
+    ui.cx.cx.simulate_prompt_answer("Trust and Open");
+    ui.cx.run_until_parked();
+    assert!(ui.cx.cx.has_pending_prompt());
+    assert!(ui.read(|app| app.tabs.is_empty()));
+    ui.cx.cx.simulate_prompt_answer("Trust and Open");
+    ui.ready();
+    assert_eq!(ui.read(|app| app.tabs.len()), 1);
+    replace("second");
+    ui.cx.simulate_keystrokes("cmd-r");
+    ui.cx.run_until_parked();
+    assert!(ui.cx.cx.has_pending_prompt());
+    assert!(ui.read(|app| app.tabs.is_empty()));
+    ui.cx.cx.simulate_prompt_answer("Cancel");
+    ui.ready();
+    assert!(ui.read(|app| app.tabs.is_empty()));
 }
 
 #[gpui::test]
